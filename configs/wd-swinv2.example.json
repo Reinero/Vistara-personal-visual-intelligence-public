@@ -1,0 +1,37 @@
+{
+  "adapter_id": "onnx-tagger-v1",
+  "default_thresholds": {
+    "character": 0.85,
+    "general": 0.35,
+    "rating": 0.5
+  },
+  "format_version": 1,
+  "labels": {
+    "path": "selected_tags.csv",
+    "sha256": "298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217"
+  },
+  "license_ref": "https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/blob/627aef95638667ddcaa3ac8ae625e88ea5b02f51/README.md (Apache-2.0)",
+  "output_dimension": 10861,
+  "output_type": "probabilities",
+  "preprocess": {
+    "alpha": "WHITE",
+    "color": "BGR",
+    "exif": "TRANSPOSE",
+    "layout": "NHWC",
+    "normalization": "RAW255",
+    "resize": "PAD_BICUBIC",
+    "size": 448
+  },
+  "revision": "627aef95638667ddcaa3ac8ae625e88ea5b02f51",
+  "runtime": "onnxruntime-cpu-v1",
+  "runtime_versions": {
+    "Pillow": "12.3.0",
+    "numpy": "2.4.6",
+    "onnxruntime": "1.31.0"
+  },
+  "tagger_id": "SmilingWolf-wd-swinv2-tagger-v3",
+  "weights": {
+    "path": "model.onnx",
+    "sha256": "e6774bff34d43bd49f75a47db4ef217dce701c9847b546523eb85ff6dbba1db1"
+  }
+}

@@ -25,6 +25,58 @@ uv run --no-sync python .
 
 仓库已包含可运行的前端静态资源。基础浏览无需模型权重。
 
+## 配置本地模型
+
+首次使用可以只安装基础环境，先从 **Setting** 添加几张图片试用。按目录、文件格式和大小筛选、查看原图、收藏与评分都可直接使用。以下两种模型功能可以独立安装。下载后在本机推理，扫描结果写入 PVI 图库。
+
+### 自动标签（WD SwinV2，Windows CPU）
+
+1. 在仓库根目录执行 `uv sync --locked --python 3.11 --no-dev --extra tagger`。
+2. 从 [WD SwinV2 v3 固定版本](https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/tree/627aef95638667ddcaa3ac8ae625e88ea5b02f51) 下载 `model.onnx` 和 `selected_tags.csv`。把两个文件放在 `%LOCALAPPDATA%\PVI-models\tags\wd-swinv2\`。模型约 467 MB，登记时会校验文件 SHA-256。
+3. 在仓库根目录执行以下命令。适用于首次启用模型的图库。已有 `models.json` 时应保留原配置。
+
+```powershell
+$tagRoot = Join-Path $env:LOCALAPPDATA 'PVI-models\tags'
+$wdRoot = Join-Path $tagRoot 'wd-swinv2'
+$installedModels = Join-Path $tagRoot 'models.json'
+if (Test-Path -LiteralPath $installedModels) { throw "已有模型配置：$installedModels" }
+$manifest = Join-Path $wdRoot 'manifest.json'
+Copy-Item ./configs/wd-swinv2.example.json -Destination $manifest -ErrorAction Stop
+@{
+    manifests = @($manifest)
+    model_processes = @{ enabled = $false }
+    model_device_policy = 'FIXED'
+    wd_allow_mixed_cuda = $false
+} | ConvertTo-Json | Set-Content -Encoding utf8 $installedModels
+```
+
+4. 若 PVI 已运行，等待任务结束后用 `uv run --no-sync pvi stop` 停止本机默认项目，再以 `uv run --no-sync python .` 重新打开。进入 **Home → 标签 → 扫描**，点「启用本机已安装模型」。等待词表就绪后，选中 WD 和一个小合集，扫描结束后用生成的标签筛选图片。
+
+### 动漫人物聚类（DeepGHS / CCIP，Windows CPU）
+
+把下列文件下载到 `%LOCALAPPDATA%\PVI-models\people\weights\`，以右栏路径保存。程序只接受这组固定版本，配置时会校验四个权重的 SHA-256。
+
+| 来源文件 | 相对保存路径 |
+| --- | --- |
+| [动漫脸检测 v1.4_s](https://huggingface.co/deepghs/anime_face_detection/blob/784dc4c0bb692351ddcdbe6131a050b17d3025d5/face_detect_v1.4_s/model.onnx) | `face_detect_v1.4_s/model.onnx` |
+| [动漫人物检测 v1.3_s](https://huggingface.co/deepghs/anime_person_detection/blob/e39c744c22432ad01f91dd254fe2b02c8d878b8c/person_detect_v1.3_s/model.onnx) | `anime_person_detection/model.onnx` |
+| [CCIP 特征模型](https://huggingface.co/deepghs/ccip_onnx/blob/eb2acdd29af1703388d3d0c04221add322bc9110/ccip-caformer-24-randaug-pruned/model_feat.onnx) | `ccip_onnx/model_feat.onnx` |
+| [CCIP 距离模型](https://huggingface.co/deepghs/ccip_onnx/blob/eb2acdd29af1703388d3d0c04221add322bc9110/ccip-caformer-24-randaug-pruned/model_metrics.onnx) | `ccip_onnx/model_metrics.onnx` |
+
+在仓库根目录执行：
+
+```powershell
+$peopleRoot = Join-Path $env:LOCALAPPDATA 'PVI-models\people'
+$peopleEnv = Join-Path $peopleRoot '.venv'
+$peoplePython = Join-Path $peopleEnv 'Scripts\python.exe'
+$weights = Join-Path $peopleRoot 'weights'
+uv venv --python 3.11 $peopleEnv
+uv pip install --python $peoplePython 'numpy==1.26.4' 'scipy==1.17.1' 'scikit-learn==1.7.2' 'Pillow==13.0.0' 'onnxruntime==1.32.0'
+& $peoplePython -m pvi_core.people.configure --weights $weights --face (Join-Path $weights 'face_detect_v1.4_s\model.onnx')
+```
+
+从 **Home → 人物** 扫描小合集，查看候选组并手动命名。功能面向动漫插画，按外观相似度分组。遮挡、画风变化或长相相似的不同角色都可能造成漏检、误分或合并。
+
 ## 开发与维护
 
 ```powershell
@@ -36,7 +88,7 @@ uv run pytest tests/test_project_home.py tests/test_szuru_delivery.py
 
 正式客户端基于 Szurubooru。适配源和构建脚本位于 [apps/szuru-preview](apps/szuru-preview/)，产物位于 [services/webui/public](services/webui/public/)。如需重新构建，请安装 Node.js 和 npm，再用 PowerShell 执行 `./apps/szuru-preview/build.ps1 -Checkout <Szurubooru 源码目录>`，脚本会固定上游版本。
 
-本地配置示例见 [configs/local.example.toml](configs/local.example.toml)。需要接入 MCP 客户端时，安装可选依赖（`uv sync --locked --extra agent`），启动 PVI 后使用 `uv run pvi agent connection --config <配置文件>` 获取连接配置。
+本地配置示例见 [configs/local.example.toml](configs/local.example.toml)。需要接入 MCP 客户端时，安装可选依赖（`uv sync --locked --extra agent`，使用 WD 时同时保留 `--extra tagger`），启动 PVI 后使用 `uv run --no-sync pvi agent connection --config <配置文件>` 获取连接配置。
 
 ## 许可证
 
