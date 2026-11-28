@@ -1,0 +1,272 @@
+"use strict";
+
+const {element, button, select, get, scopes, termsOf, replaceTerms} = require("./pvi_browse.js");
+
+const templates = [
+    ["$tag:", "加入标签", "长发"], ["$-tag:", "排除标签", "武器"],
+    ["$folder:", "筛选文件夹", "黑暗精灵"], ["$-folder:", "排除文件夹", "黑暗精灵/壁纸"],
+    ["$name:", "筛选文件名", "portrait"], ["$-name:", "排除文件名", "portrait"],
+    ["$date:", "筛选导入日期", "2026-11-19"], ["$-date:", "排除导入日期", "2026-11-19..2026-11-21"],
+    ["$score:", "筛选个人评分", ">=4"], ["$-score:", "排除个人评分", "4"],
+    ["$favorite:", "筛选收藏", "yes"], ["$-favorite:", "排除收藏", "yes"],
+    ["$tagged:yes", "仅已打标", ""], ["$tagged:no", "仅未打标", ""],
+    ["$-tagged:yes", "排除已打标", ""], ["$-tagged:no", "排除未打标", ""],
+];
+
+function tokens(value, finish) {
+    let word = "", quoted = false, escaped = false;
+    const ready = [];
+    for (const c of value) {
+        if (c === '"' && !escaped) quoted = !quoted;
+        if (/\s/.test(c) && !quoted) {
+            if (word) ready.push(word);
+            word = "";
+        } else word += c;
+        escaped = quoted && c === "\\" && !escaped;
+    }
+    if (finish) {
+        if (quoted) throw new Error("请闭合双引号。");
+        if (word) ready.push(word);
+        word = "";
+    }
+    return {ready, remainder: word};
+}
+
+function unquote(value) {
+    return value[0] === '"' ? JSON.parse(value) : value;
+}
+
+function calendarDate(value) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error("日期使用 YYYY-MM-DD，可用 .. 连接起止日期。");
+    const [year, month, day] = value.split("-").map(Number);
+    const date = new Date(0);
+    date.setFullYear(year, month - 1, day);
+    date.setHours(0, 0, 0, 0);
+    if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) {
+        throw new Error("日期无效，请核对年月日。");
+    }
+    return date;
+}
+
+function parseWord(word) {
+    const command = word[0] === "$" ? /^\$(-?)(tag|folder|name|date|score|favorite|tagged):(.+)$/i.exec(word) : null;
+    if (word[0] === "$" && !command) throw new Error("请输入完整命令，或从高级搜索选择模板。");
+    const field = command ? command[2].toLowerCase() : "tag";
+    const value = unquote(command ? command[3] : word).normalize("NFC").trim();
+    if (!value || [...value].length > 128) throw new Error("每项条件必须为 1–128 字。");
+    const term = {field, value, group: command && command[1] ? "exclude" : "include"};
+    if (field === "date") {
+        const parts = value.split("..");
+        const start = calendarDate(parts[0]), end = calendarDate(parts[1] || parts[0]);
+        if (parts.length > 2 || (parts.length === 2 && !parts[1]) || end < start) throw new Error("日期范围无效。");
+        end.setDate(end.getDate() + 1);
+        term.start = start.toISOString();
+        term.before = end.toISOString();
+    }
+    if (field === "score" && !/^(?:[<>]=?|=)?[1-5]$/.test(value)) throw new Error("评分使用 1–5，也可以输入 >=4 等条件。");
+    if (["tagged", "favorite"].includes(field) && !["yes", "no"].includes(value)) throw new Error("请填写 yes 或 no。");
+    return term;
+}
+
+function labelOf(term) {
+    if (["tag", "raw_tag", "canonical"].includes(term.field)) return (term.group === "exclude" ? "排除 " : "") + term.value;
+    const names = {folder: "文件夹", name: "文件名", date: "导入日期", score: "个人评分"};
+    if (term.field in names) return (term.group === "exclude" ? "排除 " : "") + names[term.field] + " " + term.value;
+    const yes = term.value === "yes";
+    const value = term.field === "favorite" ? (yes ? "已收藏" : "未收藏") : (yes ? "已打标" : "未打标");
+    return (term.group === "exclude" ? "排除 " : "") + value;
+}
+
+function installHomeSearch(host, form, draft, parameters, navigate, browseVersion) {
+    const applied = termsOf(parameters);
+    let pending = [], options = [], active = -1, generation = 0, composing = false, timer;
+    const source = select("模型范围", scopes, parameters.source);
+    const mode = select("匹配方式", {AND: "全部满足", OR: "任一满足"}, parameters.mode);
+    const layout = element("div", "", {class: "pvi-home-entry"});
+    const chips = element("div", "", {class: "pvi-draft-chips", "aria-label": "待搜索标签"});
+    const menu = element("ul", "", {id: "pvi-home-suggestions", class: "pvi-command-menu", role: "listbox", "aria-label": "搜索候选", hidden: ""});
+    const appliedChips = element("div", "", {class: "pvi-conditions", "aria-label": "当前筛选"});
+    const error = element("p", "", {role: "alert"});
+    const more = element("details", "", {class: "pvi-search-disclosure"});
+    const summary = element("summary", "筛选");
+    const filterPanel = element("div", "", {class: "pvi-search-filter-panel"});
+    filterPanel.append(mode.wrapper, button("高级搜索", () => {
+        more.open = false;
+        enterCommands();
+    }));
+    more.append(summary, filterPanel);
+    more.addEventListener("keydown", event => {
+        if (event.key !== "Escape" || !more.open) return;
+        event.preventDefault();
+        more.open = false;
+        summary.focus();
+    });
+    layout.append(chips, draft, menu);
+    form.prepend(layout);
+    form.append(source.wrapper, more);
+    host.append(appliedChips, error);
+    draft.setAttribute("aria-label", "输入标签");
+    draft.setAttribute("role", "combobox");
+    draft.setAttribute("aria-autocomplete", "list");
+    draft.setAttribute("aria-controls", menu.id);
+    draft.setAttribute("autocomplete", "off");
+    draft.placeholder = "中文、别名或英文原词";
+
+    const go = next => navigate(replaceTerms({source: source.input.value, mode: mode.input.value}, next));
+    function addPending(items) {
+        const next = [...pending, ...items];
+        if (applied.length + next.length > 12) throw new Error("最多十二项筛选。");
+        pending = next;
+        drawChips();
+    }
+    function drawChips() {
+        chips.replaceChildren();
+        for (const [index, term] of pending.entries()) {
+            const chip = element("span", labelOf(term), {class: "pvi-chip"});
+            chip.append(button("×", () => {pending.splice(index, 1); drawChips(); draft.focus();}, "移除待搜索 " + term.value));
+            chips.append(chip);
+        }
+    }
+    function showMenu(entries) {
+        options = entries;
+        active = -1;
+        menu.replaceChildren();
+        menu.hidden = !entries.length;
+        draft.setAttribute("aria-expanded", String(!menu.hidden));
+        draft.removeAttribute("aria-activedescendant");
+        for (const [index, entry] of entries.entries()) {
+            const row = element("li", "", {id: "pvi-command-" + index, role: "option", "aria-selected": "false"});
+            const label = element("span", entry.label);
+            if (entry.icon) label.prepend(element("i", "", {class: entry.icon, "aria-hidden": "true"}), " ");
+            row.append(label);
+            if (entry.detail) row.append(element("small", entry.detail));
+            row.addEventListener("pointerdown", e => e.preventDefault());
+            row.addEventListener("click", entry.action);
+            menu.append(row);
+        }
+    }
+    function enterCommands() {
+        if (!draft.value.startsWith("$")) draft.value = "$";
+        draft.focus();
+        suggestions();
+    }
+    function suggestions() {
+        clearTimeout(timer);
+        const revision = ++generation;
+        const query = draft.value.trim();
+        if (query.startsWith("$")) {
+            const prefix = query.split(":")[0].toLowerCase();
+            showMenu(templates.filter(([value]) => value.startsWith(prefix)).map(([value, label, example]) => ({
+                label: value + (example || ""), detail: label,
+                action: () => {
+                    draft.value = value;
+                    draft.focus();
+                    showMenu([]);
+                },
+            })));
+            return;
+        }
+        const advanced = {label: "高级搜索", icon: "fa fa-search", action: enterCommands};
+        showMenu([advanced]);
+        if (!query || query[0] === '"') return;
+        timer = setTimeout(async () => {
+            try {
+                const params = {source: source.input.value, q: query};
+                const version = browseVersion();
+                if (version) params.home_view = version;
+                const result = await get("pvi/tag-index", params);
+                if (generation !== revision || !draft.isConnected || document.activeElement !== draft) return;
+                showMenu([advanced, ...result.items.slice(0, 8).map(row => ({
+                    label: row.raw_tag, detail: [row.name, ...row.aliases].filter(Boolean).join(" · "),
+                    action: () => {
+                        try {
+                            addPending([{value: row.value, field: row.field, group: "include"}]);
+                            draft.value = "";
+                            draft.focus();
+                            showMenu([]);
+                        } catch (err) {
+                            error.textContent = err.message;
+                        }
+                    },
+                }))]);
+            } catch (_) {
+                // The search itself reports service and validation failures.
+            }
+        }, 220);
+    }
+    function onInput() {
+        if (composing) return;
+        error.textContent = "";
+        try {
+            const parsed = tokens(draft.value, false);
+            if (parsed.ready.length) {
+                addPending(parsed.ready.map(parseWord));
+                draft.value = parsed.remainder;
+                if (!parsed.remainder) {
+                    clearTimeout(timer);
+                    ++generation;
+                    showMenu([]);
+                    return;
+                }
+            }
+        } catch (err) {
+            error.textContent = err.message;
+        }
+        suggestions();
+    }
+    draft.addEventListener("compositionstart", () => {composing = true;});
+    draft.addEventListener("compositionend", () => {composing = false; onInput();});
+    draft.addEventListener("input", event => {if (!event.isComposing) onInput();});
+    draft.addEventListener("focus", suggestions);
+    host.addEventListener("focusout", event => {
+        if (!host.contains(event.relatedTarget)) {
+            ++generation;
+            showMenu([]);
+        }
+    });
+    draft.addEventListener("keydown", event => {
+        if (event.isComposing || composing || event.keyCode === 229) return;
+        if (event.key === "Escape") {
+            ++generation;
+            showMenu([]);
+        } else if (options.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+            event.preventDefault();
+            active = event.key === "ArrowDown" ? (active + 1) % options.length : (Math.max(0, active) + options.length - 1) % options.length;
+            for (const [index, row] of Array.from(menu.children).entries()) row.setAttribute("aria-selected", String(index === active));
+            draft.setAttribute("aria-activedescendant", menu.children[active].id);
+            menu.children[active].scrollIntoView({block: "nearest"});
+        } else if (event.key === "Enter" && active >= 0) {
+            event.preventDefault();
+            options[active].action();
+        } else if (event.key === "Backspace" && !draft.value && pending.length) {
+            pending.pop();
+            drawChips();
+        }
+    });
+    form.addEventListener("submit", event => {
+        event.preventDefault();
+        if (composing) return;
+        try {
+            addPending(tokens(draft.value, true).ready.map(parseWord));
+            const next = [...applied, ...pending];
+            const unique = new Map(next.map(term => [JSON.stringify([term.field, term.value, term.group, term.start, term.before]), term]));
+            go([...unique.values()]);
+        } catch (err) {
+            error.textContent = err.message;
+        }
+    });
+    for (const [index, term] of applied.entries()) {
+        const chip = element("span", labelOf(term), {class: "pvi-chip"});
+        chip.append(button("×", () => go(applied.filter((_, i) => i !== index)), "移除 " + term.value));
+        appliedChips.append(chip);
+    }
+
+    function applyScope() {
+        if (!pending.length && !draft.value.trim()) go(applied);
+    }
+    source.input.addEventListener("change", applyScope);
+    mode.input.addEventListener("change", applyScope);
+    drawChips();
+}
+
+module.exports = {installHomeSearch};

@@ -1,0 +1,171 @@
+"""Loopback transport for the tag workstation. Only named PVI operations are exposed."""
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import urlencode
+from uuid import UUID
+
+from fastapi import Request
+from pydantic import BaseModel, Field
+
+
+class Command(BaseModel, extra="forbid"):
+    action: str
+    identity: UUID | None = None
+    body: dict = Field(default_factory=dict)
+    query: dict = Field(default_factory=dict)
+
+
+ROUTES = {
+    "collection": ("WRITE", "/api/collections/local"),
+    "collection_preview": ("POST", "/api/collections/lifecycle/preview"),
+    "collection_confirm": ("WRITE", "/api/collections/lifecycle/confirm"),
+    "collection_receipts": ("GET", "/api/collections/lifecycle"),
+    "collection_receipt": ("GET", "/api/collections/lifecycle/{id}"),
+    "collection_retry": ("WRITE", "/api/collections/lifecycle/{id}/retry"),
+    "job": ("GET", "/api/jobs/{id}"),
+    "pause_scan": ("WRITE", "/api/ingest/batches/{id}/pause"),
+    "people_scan": ("WRITE", "/api/people/scan"),
+    "people_import": ("WRITE", "/api/people/import"),
+    "people_move_dirs": ("POST", "/api/people/move/directories"),
+    "people_move_preview": ("POST", "/api/people/move/preview"),
+    "people_move_confirm": ("WRITE", "/api/people/move/confirm"),
+    "people_edit": ("WRITE", "/api/people/edit"),
+    "files": ("GET", "/api/assets/{id}/file-actions"),
+    "rename": ("WRITE", "/api/assets/{id}/rename-file"),
+    "aliases": ("GET", "/api/tags/user-aliases"),
+    "alias_preview": ("POST", "/api/tags/user-aliases/preview"),
+    "alias_add": ("WRITE", "/api/tags/user-aliases"),
+    "alias_retract": ("WRITE", "/api/tags/user-aliases/{id}/retract"),
+    "libraries": ("GET", "/api/libraries"),
+    "options": ("GET", "/api/ingest/options"),
+    "installed_models": ("WRITE", "/api/ingest/installed-models"),
+    "register": ("WRITE", "/api/libraries"),
+    "browse": ("POST", "/api/libraries/{id}/browse"),
+    "prepare": ("WRITE", "/api/ingest/preparations"),
+    "preparation": ("GET", "/api/ingest/preparations/{id}"),
+    "estimate": ("POST", "/api/ingest/preparations/{id}/estimate"),
+    "queue": ("WRITE", "/api/ingest/batches"),
+    "recent": ("GET", "/api/ingest/workstation/batches"),
+    "batch": ("GET", "/api/ingest/batches/{id}"),
+    "items": ("GET", "/api/ingest/batches/{id}/items"),
+    "retry": ("WRITE", "/api/ingest/batches/{id}/retry"),
+    "review": ("POST", "/api/ingest/batches/{id}/publish-preview"),
+    "publish": ("WRITE", "/api/ingest/batches/{id}/publish"),
+    "job_items": ("GET", "/api/jobs/{id}/items"),
+}
+
+
+def register_workstation(app, pvi, host, error):
+    @app.post("/api/pvi/workstation")
+    def workstation(command: Command, request: Request):
+        if request.headers.get("origin") != f"http://{host}":
+            raise error(403, "仅本机图库页面可以操作任务。")
+        if command.action == "pick_folder":
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-m", "services.webui.workstation", "--pick-folder"],
+                    capture_output=True,
+                    encoding="utf-8",
+                    timeout=120,
+                    check=True,
+                    env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                )
+            except (OSError, subprocess.SubprocessError):
+                raise error(503, "无法打开系统目录选择器，请输入绝对路径。") from None
+            return {"folder": result.stdout.rstrip("\r\n")}
+        if command.action not in ROUTES:
+            if command.action in {"candidates", "save_candidates", "confirm_raw_name"}:
+                fp, label = command.query.get("fp", ""), command.query.get("label", "")
+                if not re.fullmatch("[a-f0-9]{64}", str(fp)) or not re.fullmatch(
+                    "[A-Za-z0-9_.-]{1,128}", str(label)
+                ):
+                    raise error(422, "词条身份无效。")
+                path = f"/api/tags/predictors/{fp}/candidate-names/{label}"
+                if command.action == "candidates":
+                    return pvi.read(path)
+                try:
+                    key = str(UUID(request.headers.get("idempotency-key", "")))
+                except ValueError:
+                    raise error(422, "缺少操作标识。") from None
+                if command.action == "confirm_raw_name":
+                    path = f"/api/tags/predictors/{fp}/confirmed-name/{label}"
+                return pvi.read(path, command.body, operation=key)
+            if command.action == "reveal" and command.identity:
+                files = pvi.read(f"/api/assets/{command.identity}/file-actions")["files"]
+                row = next((f for f in files if f["file_id"] == command.body.get("file_id")), None)
+                if not row:
+                    raise error(404, "登记文件已不可用。")
+                try:
+                    reveal_file(row["path"])
+                except OSError as exc:
+                    raise error(503, "Windows 文件管理器未能定位该文件。") from exc
+                return {"opened": True}
+            raise error(422, "未知工作站操作。")
+        if command.action == "register":
+            path_value = command.body.get("root")
+            if not isinstance(path_value, str) or not Path(path_value).is_absolute():
+                raise error(422, "请选择本机目录或输入绝对路径。")
+        method, path = ROUTES[command.action]
+        if "{id}" in path:
+            if not command.identity:
+                raise error(422, "缺少任务或图库身份。")
+            path = path.format(id=command.identity)
+        key = None
+        if method == "WRITE":
+            try:
+                key = str(UUID(request.headers.get("idempotency-key", "")))
+            except ValueError:
+                raise error(422, "缺少有效的操作标识。") from None
+        if command.action == "queue" and command.body.get("mode") != "IMPORT_ONLY" and not (
+            command.body.get("mode") == "IMPORT_AND_TAGS"
+            and isinstance(command.body.get("expected_source_context"), dict)
+            and command.body["expected_source_context"].get("review_sources")
+        ):
+            raise error(422, "工作站需要显式预检模型和手动发布。")
+        if command.query:
+            path += "?" + urlencode(command.query)
+        result = pvi.read(
+            path,
+            None if method == "GET" else command.body,
+            operation=key,
+            timeout=180 if command.action in {"estimate", "queue", "review", "publish", "retry", "installed_models", "people_move_confirm"} else 30,
+        )
+        return result
+
+
+def reveal_file(path):
+    import ctypes
+
+    initialized = False
+    item = ctypes.c_void_p()
+    try:
+        try:
+            ctypes.oledll.ole32.CoInitializeEx(None, 2)
+            initialized = True
+        except OSError as exc:
+            if exc.winerror != -2147417850:  # Thread already initialized in another apartment.
+                raise
+        ctypes.oledll.shell32.SHParseDisplayName(ctypes.c_wchar_p(path), None, ctypes.byref(item), 0, None)
+        ctypes.oledll.shell32.SHOpenFolderAndSelectItems(item, 0, None, 0)
+    finally:
+        if item.value:
+            ctypes.windll.ole32.CoTaskMemFree(item)
+        if initialized:
+            ctypes.windll.ole32.CoUninitialize()
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--pick-folder"]:
+    import tkinter as tk
+    from tkinter.filedialog import askdirectory
+
+    window = tk.Tk()
+    window.withdraw()
+    window.attributes("-topmost", True)
+    try:
+        print(askdirectory(parent=window, title="选择要登记的本机图库文件夹", mustexist=True))
+    finally:
+        window.destroy()

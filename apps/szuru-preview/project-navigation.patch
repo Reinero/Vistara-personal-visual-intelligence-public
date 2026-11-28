@@ -1,0 +1,13 @@
+diff --git a/client/js/models/top_navigation.js b/client/js/models/top_navigation.js
+--- a/client/js/models/top_navigation.js
++++ b/client/js/models/top_navigation.js
+@@ -96,4 +96,8 @@ function _makeTopNavigation() {
+     return ret;
+ }
+ 
+-module.exports = _makeTopNavigation();
++const navigation = _makeTopNavigation();
++navigation.get("tags").title = "Setting";
++navigation.get("tags").url = "setting";
++navigation.get("tags").accessKey = null;
++module.exports = navigation;

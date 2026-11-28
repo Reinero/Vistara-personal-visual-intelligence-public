@@ -1,0 +1,248 @@
+from datetime import datetime
+from typing import Literal
+
+from fastapi import Query, Request
+from pydantic import Field, model_validator
+
+from pvi_core.assets.query_types import BrowseQuery
+from pvi_core.assets.scope_types import relative_path
+from pvi_core.kernel.navigation import MAX_CATALOG_OFFSET
+from pvi_core.kernel.tag_types import require
+from pvi_core.kernel.time_bounds import utc_nanoseconds
+from pvi_core.platform.config import StrictModel
+from pvi_core.taxonomy.multi_source_query import prepare
+from pvi_core.workflows.browse_tag_index import browse_tag_index
+from pvi_core.workflows.catalog_query import CatalogQuery
+from pvi_core.workflows.catalog_query_types import CatalogRequest
+from services.api.home_read_view import HomeReadView
+
+
+class OrganizationWrite(StrictModel):
+    expected_revision: int = Field(ge=0, strict=True)
+    favorite: bool = Field(strict=True)
+    note: str = Field(max_length=4000)
+
+
+class OrganizationUndo(StrictModel):
+    expected_revision: int = Field(ge=1, strict=True)
+    event_id: str = Field(min_length=1)
+
+
+class FeedbackWrite(StrictModel):
+    expected_revision: int = Field(ge=0, strict=True)
+    rating: int | None = Field(default=None, ge=1, le=5, strict=True)
+    favorite: bool | None = Field(default=None, strict=True)
+
+    @model_validator(mode="after")
+    def validate_change(self):
+        if not self.model_fields_set & {"rating", "favorite"}:
+            raise ValueError("rating or favorite is required")
+        if "favorite" in self.model_fields_set and self.favorite is None:
+            raise ValueError("favorite must be a boolean")
+        return self
+
+
+def feedback_state(event):
+    return {key: event.get(key) for key in ("asset_id", "revision", "rating", "favorite")}
+
+
+def register_local_browse(app, c, mutate):
+    from services.api.gallery_files import register_gallery_files
+
+    register_gallery_files(app, c, mutate)
+    combined = CatalogQuery(c.store, c.assets, c.tag_projection)
+    home = HomeReadView(c.store)
+
+    @app.post("/api/browse/query")
+    def query(body: CatalogRequest):
+        with c.store.read() as tx:
+            result = combined.execute(tx, body.model_dump(mode="json"))
+        if result["canonical_text"]:
+            c.evaluation_workflows.record_development_searches([body.filter_query, result["canonical_text"]])
+        with c.store.read() as tx:
+            combined.verify_result(tx, result)
+        return result
+
+    @app.post("/api/browse/home")
+    def home_query(body: CatalogRequest, view: str | None = Query(None, max_length=160)):
+        require(not body.cursor and not body.filters.people_group, "HOME_VIEW_QUERY_INVALID", status=422)
+        with home.open(view) as (tx, snapshot):
+            result = combined.execute(tx, body.model_dump(mode="json"))
+        if result["canonical_text"]:
+            c.evaluation_workflows.record_development_searches([body.filter_query, result["canonical_text"]])
+        return dict(result, home_view=snapshot)
+
+    @app.get("/api/browse/home-view")
+    def home_view(view: str = Query(..., max_length=160)):
+        with home.open(view) as (_, snapshot):
+            return snapshot
+
+    @app.get("/api/browse/assets/{asset_id}/published-tags")
+    def published_tags(asset_id: str, projection_id: str, source_id: str | None = None):
+        with c.store.read() as tx:
+            asset = c.assets.detail(tx, asset_id)
+            require(not asset["hidden"], "NOT_FOUND", status=404)
+            pointer = c.tags.sources.pointer(tx)
+            require(pointer["projection_id"] == projection_id, "QUERY_CONTEXT_CHANGED")
+            prediction = {
+                "selection": "FIXED_SOURCES" if source_id else "ALL_ACTIVE",
+                "source_ids": [source_id] if source_id else [],
+                "support": "ANY",
+            }
+
+            _, ids, _ = c.tag_projection.resolve_scope(tx, 3, "EFFECTIVE", prediction, True)
+            projection = c.tag_governance.projection(tx, paged=True)
+            data = projection["data"]
+            if load := projection.get("load_assets"):
+                data = load([asset_id])
+
+            def one_asset(view):
+                return {
+                    **view,
+                    "assets": {asset_id: view["assets"][asset_id]} if asset_id in view["assets"] else {},
+                }
+
+            require(projection.get("format_version") == 3, "SOURCE_SET_UPGRADE_REQUIRED")
+            view = prepare(
+                {
+                    **data,
+                    "confirmed_view": one_asset(data["confirmed_view"]),
+                    "source_views": {sid: one_asset(item) for sid, item in data["source_views"].items()},
+                },
+                ids,
+                prediction,
+            )
+            concepts = {item["concept_id"]: item for item in data["concepts"]}
+            return {
+                "asset_id": asset_id,
+                "projection_version": projection_id,
+                "source_set_id": pointer["source_set_id"],
+                "sources": [
+                    {
+                        "source_id": sid,
+                        "coverage": "READY" if row.get("ready") else row.get("coverage_state", "UNPROCESSED"),
+                        "tags": [
+                            {
+                                "raw_tag": item["raw_tag"],
+                                "concept": concepts.get(item["concept_id"]),
+                                "category": item["category"],
+                                "score": item.get("score"),
+                            }
+                            for item in row.get("predicted", [])
+                        ],
+                    }
+                    for sid, entry in view["source_views"].items()
+                    for row in [entry["assets"].get(asset_id, {})]
+                ],
+            }
+
+    @app.get("/api/browse/tag-index")
+    def tag_index(
+        projection_id: str,
+        source: str = "any",
+        asset_id: str | None = None,
+        q: str = Query("", max_length=128),
+        cursor: str | None = Query(None, max_length=100),
+        limit: int = Query(40, ge=1, le=100),
+        home_view: str | None = Query(None, max_length=160),
+    ):
+        if home_view:
+            require(not asset_id, "HOME_VIEW_QUERY_INVALID", status=422)
+            with home.open(home_view) as (tx, snapshot):
+                return dict(browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit),
+                            home_view=snapshot)
+        with c.store.read() as tx:
+            return browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit)
+
+    @app.post("/api/browse/assets")
+    def browse(body: BrowseQuery):
+        with c.store.read() as tx:
+            return c.assets.browse(tx, body.model_dump())
+
+    @app.get("/api/browse/directories")
+    def directories(
+        library_id: str,
+        directory: str = "",
+        cursor: str | None = None,
+        limit: int = Query(50, ge=1, le=200),
+        q: str = Query("", max_length=128),
+    ):
+        from pvi_core.kernel.types import PVIError
+
+        try:
+            directory = relative_path(directory)
+        except ValueError as exc:
+            raise PVIError("INVALID_DIRECTORY", "请选择图库内目录", 422) from exc
+        with c.store.read() as tx:
+            return c.assets.directories(tx, library_id, directory, cursor, limit, q)
+
+    @app.get("/api/browse/personal")
+    def personal(
+        view: Literal["favorites", "rated", "history"] = "favorites",
+        sort: Literal["recent", "highest", "lowest"] = "recent",
+        rating: int | None = Query(None, ge=1, le=5),
+        start: datetime | None = None,
+        before: datetime | None = None,
+        cursor: str | None = Query(None, max_length=128),
+        limit: int = Query(42, ge=1, le=200),
+        page_offset: int | None = Query(None, ge=0, le=MAX_CATALOG_OFFSET),
+    ):
+        from pvi_core.kernel.types import PVIError
+
+        try:
+            first = utc_nanoseconds(start) if start else None
+            last = utc_nanoseconds(before) if before else None
+            if first is not None and last is not None and first >= last:
+                raise ValueError("empty range")
+        except ValueError as exc:
+            raise PVIError("INVALID_DATE_RANGE", "请选择有效的日期区间。", 422) from exc
+        require(view == "history" or start is None and before is None, "INVALID_DATE_RANGE", status=422)
+        with c.store.read() as tx:
+            require(page_offset is None or cursor is None and page_offset % limit == 0,
+                    "INVALID_PAGE_OFFSET", status=422)
+            return c.assets.personal_library(tx, view, sort, rating, start, before, cursor, limit, page_offset)
+
+    @app.get("/api/assets/{asset_id}/organization")
+    def organization(asset_id: str):
+        with c.store.read() as tx:
+            return c.assets.organization(tx, asset_id)
+
+    @app.get("/api/assets/{asset_id}/feedback")
+    def feedback(asset_id: str):
+        with c.store.read() as tx:
+            return feedback_state(c.assets.organization(tx, asset_id))
+
+    @app.post("/api/assets/{asset_id}/feedback")
+    def write_feedback(asset_id: str, body: FeedbackWrite, request: Request):
+        fields = body.model_dump(exclude_unset=True, exclude={"expected_revision"})
+        return mutate(
+            request,
+            lambda tx: (
+                200,
+                feedback_state(c.assets.organize(tx, asset_id, expected=body.expected_revision, **fields)),
+            ),
+        )
+
+    @app.post("/api/assets/{asset_id}/organization")
+    def save(asset_id: str, body: OrganizationWrite, request: Request):
+        return mutate(
+            request,
+            lambda tx: (
+                200,
+                c.assets.organize(
+                    tx, asset_id, expected=body.expected_revision, favorite=body.favorite, note=body.note
+                ),
+            ),
+        )
+
+    @app.post("/api/assets/{asset_id}/organization/undo")
+    def undo(asset_id: str, body: OrganizationUndo, request: Request):
+        return mutate(
+            request,
+            lambda tx: (
+                200,
+                c.assets.organize(tx, asset_id, expected=body.expected_revision, undo_event=body.event_id),
+            ),
+        )
+
+    return home

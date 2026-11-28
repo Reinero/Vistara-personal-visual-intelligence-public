@@ -1,0 +1,16 @@
+config_version = 1
+data_dir = "%LOCALAPPDATA%/PVI"
+[modules]
+vision_tagger = false
+collections = false
+evaluation_annotation = true
+evaluation_compute = true
+evaluation_sealed_execution = false
+vision = true
+[encoder]
+preset = "chinese-clip"
+weights_path = "%LOCALAPPDATA%/PVI-models/chinese-clip"
+device = "cpu"
+experimental = true
+batch_size = 4
+cpu_threads = 4

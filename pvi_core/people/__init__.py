@@ -1,0 +1,1 @@
+"""Local illustration people organization."""

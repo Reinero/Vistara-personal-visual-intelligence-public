@@ -1,0 +1,406 @@
+"""Read-only continuous navigation composed from catalog and collection ports."""
+
+import hashlib
+import io
+import time
+from threading import BoundedSemaphore
+
+from PIL import Image
+
+from pvi_core.assets.query_types import BrowseFilters
+from pvi_core.collections.mixed_rule import base_only
+from pvi_core.kernel.navigation import NavigationTokens
+from pvi_core.kernel.tag_types import canonical, checksum, require
+from pvi_core.kernel.types import PVIError
+
+MEDIA_BUDGET = 128 * 1024**2
+ORIGINAL_SUPPORTED_BYTES = 32 * 1024**2
+MIME = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}
+
+
+class BrowseNavigation:
+    def __init__(self, store, assets, manual, albums):
+        self.store, self.assets, self.manual, self.albums = store, assets, manual, albums
+        self.tokens = NavigationTokens()
+        self.slots = BoundedSemaphore(2)
+
+    def stamp(self, tx, origin):
+        value = {k: self.store.revision(tx, k) for k in ("catalog", "asset_user", "capability")}
+        value.update(store_id=self.store.local_user(tx), boot_epoch=self.store.epoch(tx))
+        if origin["kind"] == "MANUAL_ALBUM":
+            value["album"] = self.manual.navigation_revision(tx, origin["album_id"])
+        elif origin["kind"] == "QUERY" and (
+            origin.get("uses_tags")
+            or origin.get("order_by_tags")
+            or origin.get("tag_status")
+            or origin.get("label_presence")
+            or (origin.get("filter_query") or "").strip()
+        ):
+            self.albums.tags.available()
+            value.update(self.albums.stamp(tx))
+            for field in ("projection", "source_set"):
+                expected = origin.get(f"expected_{field}_id")
+                require(
+                    expected is None or value[field] == expected,
+                    "NAVIGATION_STALE",
+                    "已发布标签已更新，请返回图库重新搜图",
+                )
+            alias_revision = origin.get("expected_tag_aliases_revision")
+            if alias_revision is not None:
+                value["tag_aliases"] = self.store.revision(tx, "tag_aliases")
+                require(
+                    value["tag_aliases"] == alias_revision,
+                    "NAVIGATION_STALE",
+                    "标签别名已更新，请返回图库重新搜图",
+                )
+        elif origin["kind"] == "SMART_ALBUM":
+            self.albums.collections.available()
+            album = self.albums.collections.get(tx, origin["album_id"])
+            if not base_only(album["definition"]):
+                self.albums.tags.available()
+            require(album["state"] == "ACTIVE", "NAVIGATION_STALE", "相册已归档")
+            value.update(self.albums.stamp(tx, album["definition"]))
+            value.update(album=album["revision"], query_schema=album["definition"]["query_schema_version"])
+        return value
+
+    def assert_stamp(self, tx, origin, expected):
+        current = self.stamp(tx, origin)
+        require(current["store_id"] == expected["store_id"], "NAVIGATION_CONTEXT_INVALID", status=403)
+        require(current == expected, "NAVIGATION_STALE", "结果集已变化，请刷新")
+
+    def window(self, tx, body):
+        origin = body["origin"]
+        navigation = {k: body[k] for k in ("action", "current_asset_id")}
+        filters = BrowseFilters().model_dump() | {"cursor": None, "limit": 3}
+        if origin["kind"] == "CATALOG":
+            filters.update(BrowseFilters.model_validate(origin["filters"]).model_dump())
+            return self.assets.browse_navigation(tx, filters, navigation)
+        if origin["kind"] == "QUERY":
+            result = self.albums.catalog_query.execute(tx, origin, navigation=navigation)
+            self.albums.catalog_query.verify_result(tx, result)
+            return result
+        if origin["kind"] == "MANUAL_ALBUM":
+            result = self.manual.members(tx, origin["album_id"], "VISIBLE", None, 3, navigation)
+        else:
+            album = self.albums.collections.get(tx, origin["album_id"])
+            self.albums.validate_saved(tx, album)
+            result = self.albums.execute(tx, album["definition"], navigation=navigation)
+            self.albums.verify_result(tx, result)
+            result["total_count"] = result["count"]
+            # Even an include_hidden smart album cannot grant hidden-media access.
+            require(not any(a.get("hidden") for a in result["items"]), "NAVIGATION_CURRENT_UNAVAILABLE")
+            if album["definition"]["version"] == 3:
+                return result
+            filters["library_ids"] = self.albums.scope(tx, album["definition"])[0]
+        selected = []
+        for item in result["items"]:
+            one = self.assets.browse_navigation(
+                tx, filters, {"action": "OPEN", "current_asset_id": item["asset_id"]}
+            )
+            selected.append(one["items"][one["position"] - one["window_start"]])
+        return result | {"items": selected}
+
+    @staticmethod
+    def describe(raw):
+        try:
+            with Image.open(io.BytesIO(raw)) as image:
+                require(
+                    image.format in MIME and getattr(image, "n_frames", 1) == 1, "MEDIA_DESCRIPTION_INVALID"
+                )
+                require(image.width * image.height * 4 <= MEDIA_BUDGET, "MEDIA_RESOURCE_LIMIT")
+                result = {"width": image.width, "height": image.height, "format": image.format}
+                image.verify()
+                return result
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise PVIError("MEDIA_DESCRIPTION_INVALID", "媒体描述无效", 409) from exc
+
+    def preview_content(self, asset_id):
+        try:
+            return self.assets.thumbnail(asset_id)
+        except OSError as exc:
+            raise PVIError("THUMBNAIL_NOT_READY", "预览缓存已不可读，请重新读取", 404) from exc
+
+    def preview(self, asset_id):
+        try:
+            raw = self.preview_content(asset_id)
+        except PVIError as exc:
+            if exc.code == "THUMBNAIL_NOT_READY":
+                return {
+                    "available": False,
+                    "width": None,
+                    "height": None,
+                    "format": None,
+                    "limited": None,
+                }, None
+            raise
+        description = self.describe(raw)
+        return {"available": True, **description, "limited": True, "byte_size": len(raw)}, hashlib.sha256(
+            raw
+        ).hexdigest()
+
+    def navigate(self, body):
+        origin = body["origin"]
+        context = self.tokens.open(body["context"], "navigation") if body["context"] else None
+        if context:
+            require(
+                context["query_hash"] == checksum(origin)
+                and context["current_anchor"] == body["current_asset_id"],
+                "NAVIGATION_CONTEXT_INVALID",
+                status=403,
+            )
+        with self.store.read() as tx:
+            stamp = self.stamp(tx, origin)
+            if context:
+                require(
+                    context["stamp"]["store_id"] == stamp["store_id"],
+                    "NAVIGATION_CONTEXT_INVALID",
+                    status=403,
+                )
+                require(context["stamp"] == stamp, "NAVIGATION_STALE")
+            if origin["kind"] not in {"CATALOG", "QUERY"}:
+                require(origin["expected_album_revision"] == stamp["album"], "NAVIGATION_STALE")
+            result = self.window(tx, body)
+        expires = context["expires_at"] if context else time.time() + 1800
+        position, start = result["position"], result["window_start"]
+        rows = []
+        for index, item in enumerate(result["items"], start):
+            rows.append(self.present(item, origin, stamp, expires, index == position))
+        with self.store.read() as tx:
+            self.assert_stamp(tx, origin, stamp)
+        current = rows[position - start]
+        context = self.tokens.seal(
+            "navigation",
+            {
+                "stamp": stamp,
+                "query_hash": checksum(origin),
+                "current_anchor": current["asset_id"],
+                "expires_at": expires,
+                "version": 1,
+            },
+        )
+        return {
+            "version": 1,
+            "context": context,
+            "origin_kind": origin["kind"],
+            "read_revision": checksum(stamp),
+            "current": current,
+            "previous": rows[position - start - 1] if position else None,
+            "next": rows[position - start + 1] if position + 1 < result["total_count"] else None,
+            "at_first": position == 0,
+            "at_last": position + 1 == result["total_count"],
+            "total_count": result["total_count"],
+        }
+
+    def present(self, item, origin, stamp, expires, original_allowed=False):
+        public = {
+            k: item[k]
+            for k in (
+                "asset_id",
+                "file_id",
+                "file_revision",
+                "library_id",
+                "library_revision",
+                "width",
+                "height",
+                "format",
+                "display_name",
+            )
+        }
+        public["qualification_key"] = checksum(
+            {
+                "stamp": stamp,
+                "api_epoch": self.tokens.api_epoch,
+                "origin": checksum(origin),
+                "asset": item["asset_id"],
+                "sha": item["sha256"],
+                "file": item["file_id"],
+                "file_revision": item["file_revision"],
+                "library_revision": item["library_revision"],
+            }
+        )
+        public["original_byte_size"] = item["size"]
+        public["original_supported"] = (
+            item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES and item["size"] <= 32 * 1024**2
+        )
+        preview, digest = self.preview(item["asset_id"])
+        public["renditions"] = {
+            name: self.assets.rendition_metadata(item["sha256"], name) for name in ("fit1600", "fit2560")
+        }
+        if digest:
+            preview["content_hash"] = digest
+        public.update(anchor=item["asset_id"], preview=preview)
+        public["media_key"] = checksum(
+            {
+                "stamp": stamp,
+                "api_epoch": self.tokens.api_epoch,
+                "origin": checksum(origin),
+                "file": public,
+                "sha256": item["sha256"],
+                "preview_sha256": digest,
+            }
+        )
+        # Media carries only IDs and watermarks, never filters or paths.
+        ticket = {
+            "stamp": stamp,
+            "origin": (
+                {
+                    "kind": "QUERY",
+                    "uses_tags": bool(
+                        origin.get("order_by_tags")
+                        or origin.get("tag_status")
+                        or origin.get("label_presence")
+                        or (origin.get("filter_query") or "").strip()
+                    ),
+                    **(
+                        {"expected_tag_aliases_revision": stamp["tag_aliases"]}
+                        if "tag_aliases" in stamp
+                        else {}
+                    ),
+                }
+                if origin["kind"] == "QUERY"
+                else {k: v for k, v in origin.items() if k != "filters"}
+            ),
+            "expires_at": expires,
+            "media_schema_version": 2,
+            "file": {
+                k: public[k]
+                for k in (
+                    "asset_id",
+                    "file_id",
+                    "file_revision",
+                    "library_id",
+                    "library_revision",
+                    "width",
+                    "height",
+                    "format",
+                )
+            },
+            "sha256": item["sha256"],
+            "preview_sha256": digest,
+            "renditions": {
+                name: {"state": meta["state"], "meta_hash": checksum(meta)}
+                for name, meta in public["renditions"].items()
+            },
+            "variants": ["preview", "fit1600", "fit2560", "original"]
+            if original_allowed
+            else ["preview", "fit1600", "fit2560"],
+        }
+        public["media_ticket"] = self.tokens.seal("media", ticket)
+        return public
+
+    def qualify(self, origin, ids, original_allowed=False):
+        filters = BrowseFilters().model_dump() | {"cursor": None, "limit": 64}
+        with self.store.read() as tx:
+            stamp = self.stamp(tx, origin)
+            if origin["kind"] == "CATALOG":
+                filters.update(BrowseFilters.model_validate(origin["filters"]).model_dump())
+                rows = self.assets.browse_candidates(tx, filters, ids)["items"]
+            elif origin["kind"] == "QUERY":
+                result = self.albums.catalog_query.execute(tx, origin, candidate_ids=ids)
+                self.albums.catalog_query.verify_result(tx, result)
+                rows = result["items"]
+            else:
+                require(origin["expected_album_revision"] == stamp["album"], "NAVIGATION_STALE")
+                if origin["kind"] == "MANUAL_ALBUM":
+                    candidates = self.manual.members(
+                        tx, origin["album_id"], "VISIBLE", None, 64, candidate_ids=ids
+                    )["items"]
+                else:
+                    album = self.albums.collections.get(tx, origin["album_id"])
+                    self.albums.validate_saved(tx, album)
+                    result = self.albums.execute(tx, album["definition"], candidate_ids=ids)
+                    self.albums.verify_result(tx, result)
+                    candidates = [a for a in result["items"] if not a.get("hidden")]
+                    filters["library_ids"] = self.albums.scope(tx, album["definition"])[0]
+                rows = (
+                    candidates
+                    if origin["kind"] == "SMART_ALBUM" and album["definition"]["version"] == 3
+                    else (
+                        self.assets.browse_candidates(tx, filters, [a["asset_id"] for a in candidates])[
+                            "items"
+                        ]
+                        if candidates
+                        else []
+                    )
+                )
+        items = [self.present(item, origin, stamp, time.time() + 1800, original_allowed) for item in rows]
+        with self.store.read() as tx:
+            self.assert_stamp(tx, origin, stamp)
+        found = {item["asset_id"] for item in items}
+        return {
+            "read_revision": checksum(stamp),
+            "items": items,
+            "unavailable_ids": [i for i in ids if i not in found],
+        }
+
+    def open_media(self, ticket):
+        value = self.tokens.open(ticket, "media")
+        require(
+            type(value.get("media_schema_version")) is int and value["media_schema_version"] == 2,
+            "MEDIA_TICKET_VERSION_UNSUPPORTED",
+            "媒体票据版本已变化，请重新读取浏览资格",
+            409,
+        )
+        return value
+
+    def preparation_input(self, tx, ticket, recipe):
+        value = self.open_media(ticket)
+        require(
+            recipe in value["variants"] and recipe in {"fit1600", "fit2560"},
+            "NAVIGATION_CONTEXT_INVALID",
+            status=403,
+        )
+        self.assert_stamp(tx, value["origin"], value["stamp"])
+        self.assets.navigation_file(tx, value["file"], value["sha256"])
+        return value["file"], value["sha256"]
+
+    def media(self, ticket, variant):
+        value = self.open_media(ticket)
+        require(variant in value["variants"], "NAVIGATION_CONTEXT_INVALID", status=403)
+        item = value["file"]
+        require(self.slots.acquire(blocking=False), "MEDIA_BUSY", status=429)
+        try:
+            with self.store.read() as tx:
+                self.assert_stamp(tx, value["origin"], value["stamp"])
+                binding = self.assets.navigation_file(tx, item, value["sha256"])
+            if variant == "original":
+                require(
+                    item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES, "MEDIA_RESOURCE_LIMIT"
+                )
+            # Verify precisely this source copy even for a cached thumbnail. No invalidation writes.
+            raw = self.assets.navigation_content(binding)
+            if variant == "preview":
+                raw = self.preview_content(item["asset_id"])
+                require(hashlib.sha256(raw).hexdigest() == value["preview_sha256"], "NAVIGATION_STALE")
+            if variant in {"fit1600", "fit2560"}:
+                meta = value["renditions"][variant]
+                require(meta["state"] == "READY", "RENDITION_NOT_READY", "屏幕预览尚未准备", 409)
+                raw, current = self.assets.rendition_content(value["sha256"], variant)
+                require(checksum(current) == meta["meta_hash"], "NAVIGATION_STALE")
+            require(len(raw) <= 32 * 1024**2, "MEDIA_RESOURCE_LIMIT")
+            description = self.describe(raw)
+            expected = (
+                current
+                if variant in {"fit1600", "fit2560"}
+                else description  # preview bytes already matched the signed digest
+                if variant == "preview"
+                else item
+            )
+            # Original EXIF orientation can swap display dimensions; pixel count remains identical.
+            require(
+                description["format"] == expected["format"]
+                and (description["width"], description["height"])
+                in {(expected["width"], expected["height"]), (expected["height"], expected["width"])}
+                if variant == "original"
+                else all(description[k] == expected[k] for k in description),
+                "MEDIA_DESCRIPTION_INVALID",
+            )
+            with self.store.read() as tx:
+                self.assert_stamp(tx, value["origin"], value["stamp"])
+                self.assets.navigation_file(tx, item, value["sha256"])
+            metadata = canonical(
+                {"asset_id": item["asset_id"], "file_id": item["file_id"], "variant": variant, **description}
+            )
+            return raw, MIME[description["format"]], metadata
+        finally:
+            self.slots.release()

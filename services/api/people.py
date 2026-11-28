@@ -1,0 +1,321 @@
+"""Authenticated gallery people observations, scans and reversible organization."""
+
+import json
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+
+from fastapi import Query, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import Field, field_validator
+from sqlalchemy import bindparam, text
+
+from pvi_core.assets.scope_types import relative_path
+from pvi_core.kernel.types import PVIError
+from pvi_core.people.ann import ELIGIBLE, PeopleCandidates, parse_pointer
+from pvi_core.people.catalog import VISIBLE, VISIBLE_FILE_ROWS, Catalog, current, restrict_state
+from pvi_core.platform.config import StrictModel
+from services.worker.people_scan import runtime
+
+
+class Album(StrictModel):
+    library: str
+    directory: str = ""
+    _path = field_validator("directory")(relative_path)
+
+
+class Scan(StrictModel):
+    library: str | None = None
+    max_new: int | None = Field(default=None, ge=1, le=10000)
+    scopes: list[Album] | None = Field(default=None, min_length=1, max_length=200)
+
+
+class Import(StrictModel):
+    preparation_id: str
+    expected_revision: int
+    manifest_hash: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class Edit(StrictModel):
+    version: str
+    action: Literal["save-group", "save-candidates", "skip", "stash", "merge", "undo"]
+    face: str = ""
+    group: str = ""
+    name: str = Field(default="", max_length=120)
+    mode: str = "standard"
+    members: list[str] = Field(default_factory=list, max_length=33)
+
+
+PEOPLE_PAGE = 96
+
+
+def indexed_page_context(tx):
+    sql = tx.connection
+    raw = sql.execute(text("SELECT value FROM app_state WHERE name='people_ann_active'")).scalar()
+    if raw is None:
+        return False, None
+    count = sql.execute(text("SELECT COALESCE(max(position)+1,0) FROM people_faces")).scalar_one()
+    size, revision = sql.execute(text("SELECT length(distances),revision FROM people_index")).one()
+    if size == 4 * count**2:
+        return True, None
+    try:
+        generation = parse_pointer(raw)["generation"]
+    except (TypeError, ValueError) as exc:
+        raise PVIError("PEOPLE_INDEX_INVALID", "候选索引无法读取，请重建。", 409) from exc
+    catalog = sql.execute(text("SELECT value FROM revisions WHERE name='catalog'")).scalar_one()
+    watermark = sql.execute(text("SELECT COALESCE(max(seq),0) FROM people_face_changes")).scalar_one()
+    edits = sql.execute(text("SELECT COALESCE(max(rev),0) FROM people_edits")).scalar_one()
+    return True, f"{generation}:{revision}:{catalog}:{watermark}:{edits}"
+
+
+def indexed_people_view(tx, version, after, face):
+    sql = tx.connection
+    if face:
+        eligible = sql.execute(
+            text(f"SELECT 1 FROM people_faces p WHERE p.id=:face AND {ELIGIBLE}"), {"face": face}
+        ).scalar()
+        if eligible is None:
+            raise PVIError("NOT_FOUND", "人物已不可用", 404)
+        _, state, _ = current(tx)
+        saved = next(
+            (
+                dict(key=key, name=group["name"], size=len(group["items"]))
+                for key, group in state["groups"].items()
+                if face in group["items"]
+            ),
+            None,
+        )
+        return {"version": version, "choices": [], "candidate_index_available": True, "saved_group": saved}
+    rows = sql.execute(
+        text(
+            f"SELECT p.position,p.id,p.asset_id FROM people_faces p WHERE p.position>:after AND {ELIGIBLE} "
+            "ORDER BY p.position LIMIT :limit"
+        ),
+        {"after": after, "limit": PEOPLE_PAGE + 1},
+    ).all()
+    page = rows[:PEOPLE_PAGE]
+    previous = sql.execute(text("SELECT previous FROM people_edits ORDER BY rev DESC LIMIT 1")).scalar()
+    return {
+        "version": version,
+        "indexed_page": True,
+        "after": after,
+        "next_after": page[-1].position if len(rows) > PEOPLE_PAGE else None,
+        "faces": [{"id": row.id, "asset": row.asset_id} for row in page],
+        "groups": [],
+        "step": 0,
+        "steps": 0,
+        "canUndo": previous is not None and previous >= 0,
+        "pending": [],
+        "skipped": [],
+    }
+
+
+def edit_indexed_people(tx, req, version):
+    if req.version != version:
+        raise PVIError("REVISION_CONFLICT", "图库或整理组已变化，请刷新重试", 409)
+    sql = tx.connection
+    revision, state, prior = current(tx)
+    previous, group = revision, None
+    if req.action == "undo":
+        if prior < 0:
+            raise PVIError("NO_UNDO", "没有可撤销的整理", 409)
+        state, previous = {"groups": {}, "skipped": []}, -1
+        if prior:
+            row = sql.execute(
+                text("SELECT state,previous FROM people_edits WHERE rev=:r"), {"r": prior}
+            ).one()
+            old = json.loads(row.state)
+            ids = [*old["skipped"], *(i for item in old["groups"].values() for i in item["items"])]
+            existing = set(
+                sql.execute(
+                    text("SELECT id FROM people_faces WHERE id IN (SELECT value FROM json_each(:ids))"),
+                    {"ids": json.dumps(ids)},
+                ).scalars()
+            )
+            state, previous = restrict_state(old, existing), row.previous
+    elif req.action == "save-group" and req.group in state["groups"] and req.name.strip():
+        group = req.group
+        state["groups"][group]["name"] = req.name.strip()
+    elif req.action == "save-candidates" and req.face in req.members and req.name.strip():
+        members = set(req.members)
+        selection = text(f"SELECT p.id FROM people_faces p WHERE p.id IN :ids AND {ELIGIBLE}")
+        selection = selection.bindparams(bindparam("ids", expanding=True))
+        visible = set(sql.execute(selection, {"ids": req.members}).scalars())
+        if (
+            len(members) != len(req.members)
+            or members != visible
+            or any(members.intersection(item["items"]) for item in state["groups"].values())
+        ):
+            raise PVIError("MEMBER_CHANGED", "候选已整理或不可用，请重新选择。", 409)
+        group = uuid4().hex
+        state["groups"][group] = {"name": req.name.strip(), "items": req.members}
+        state["skipped"] = [i for i in state["skipped"] if i not in members]
+    else:
+        raise PVIError("GROUP_INVALID", "请选择可用人物并填写组名。", 422)
+    sql.execute(
+        text("INSERT INTO people_edits VALUES(:rev,:state,:previous)"),
+        {"rev": revision + 1, "state": json.dumps(state, ensure_ascii=False), "previous": previous},
+    )
+    return {"revision": revision + 1, "group": group}
+
+
+def register_people(app, c, mutate):
+    candidates = PeopleCandidates(c.settings.data_dir)
+
+    @app.get("/api/people/neighbors")
+    def neighbors(face: str = Query(min_length=1, max_length=256), limit: int = Query(32, ge=1, le=100)):
+        with c.store.read() as tx:
+            return candidates.search(tx, face, limit)
+
+    @app.get("/api/people")
+    def view(
+        mode: str = "standard",
+        face: str = "",
+        after: int = Query(-1, ge=-1),
+        page_version: str = Query("", max_length=160),
+    ):
+        with c.store.read() as tx:
+            indexed, version = indexed_page_context(tx)
+            if version:
+                out = indexed_people_view(tx, version, after if page_version == version else -1, face)
+                if face:
+                    return out
+            else:
+                data = Catalog(tx)
+                if face:
+                    return dict(
+                        version=data.version,
+                        choices=data.recommendations(face),
+                        candidate_index_available=indexed,
+                    )
+                out = data.view(mode)
+            latest = tx.connection.execute(
+                text(
+                    "SELECT job_id FROM jobs WHERE kind='people.scan' ORDER BY created_at DESC,job_id DESC LIMIT 1"
+                )
+            ).scalar()
+            if latest:
+                job = c.jobs.get(tx, latest)
+                out["job"] = dict(
+                    id=latest,
+                    state=job["state"],
+                    counts=job["checkpoint"],
+                    error=job["error"] if "error" in job else None,
+                )
+                out["batch"] = []
+                if out["pending"]:
+                    ids = set(
+                        tx.connection.execute(
+                            text("SELECT asset_id FROM people_scans WHERE job_id=:j"), {"j": latest}
+                        ).scalars()
+                    )
+                    out["batch"] = [i for i in out["pending"] if data.assets[i] in ids]
+            else:
+                out.update(job=None, batch=[])
+            batch = tx.connection.execute(
+                text("SELECT batch_id FROM people_imports ORDER BY rowid DESC LIMIT 1")
+            ).scalar()
+            if batch:
+                summary = c.scoped_ingest.summary(tx, batch)
+                out["ingest"] = dict(id=batch, state=summary["ingest_state"])
+            return out
+
+    @app.get("/api/people/portrait/{face}")
+    def portrait(face: str):
+        with c.store.read() as tx:
+            raw = tx.connection.execute(
+                text(
+                    f"SELECT p.portrait FROM people_faces p WHERE p.id=:id "
+                    f"AND EXISTS(SELECT 1 {VISIBLE_FILE_ROWS} AND f.asset_id=p.asset_id)"
+                ),
+                {"id": face},
+            ).scalar()
+            if raw is None:
+                raise PVIError("NOT_FOUND", "人物不可用", 404)
+            return Response(raw, media_type="image/jpeg")
+
+    @app.post("/api/people/scan")
+    def scan(body: Scan, request: Request):
+        runtime()
+
+        def action(tx):
+            selected = set()
+            scopes = body.scopes or ([Album(library=body.library)] if body.library else [])
+            for scope in scopes:
+                lib = c.assets.library(tx, scope.library)
+                prefix = (Path(lib["root"]) / scope.directory).as_posix().rstrip("/") + "/"
+                clause = """ AND f.library_id=:lib AND
+                    substr(pvi_casefold(replace(f.normalized_path,char(92),'/')),1,length(:prefix))=:prefix"""
+                selected.update(
+                    tx.connection.execute(
+                        text(VISIBLE + clause), {"lib": scope.library, "prefix": prefix.casefold()}
+                    ).scalars()
+                )
+            ids = sorted(selected if scopes else tx.connection.execute(text(VISIBLE)).scalars())
+            if not ids:
+                raise PVIError("NO_ASSETS", "请先加入图库原图。", 422)
+            if body.max_new is not None:
+                seen = set(tx.connection.execute(text("SELECT asset_id FROM people_scans")).scalars())
+                ids = [aid for aid in ids if aid not in seen][: body.max_new]
+            job = c.jobs.submit_people(tx, {"assets": ids})
+            return 202, {"job_id": job["job_id"]}
+
+        return mutate(request, action)
+
+    @app.get("/api/people/preflight/{identity}")
+    def preflight(identity: str):
+        with c.store.read() as tx:
+            prep = c.scopes.preparation(tx, identity)
+            ready = c.scopes.get(tx, identity)
+            if ready["state"] != "READY":
+                return {"state": ready["state"], "error": ready.get("error")}
+            manifest = c.scopes.manifest(prep)
+            hashes = {r["sha256"] for r in manifest["items"]}
+            known = set(
+                tx.connection.execute(
+                    text(
+                        "SELECT sha256 FROM assets JOIN people_scans USING(asset_id) "
+                        "WHERE sha256 IN (SELECT value FROM json_each(:hashes))"
+                    ),
+                    {"hashes": json.dumps(sorted(hashes))},
+                ).scalars()
+            )
+            fresh = hashes - known
+            return dict(
+                state="READY",
+                new=len(fresh),
+                duplicate=len(manifest["items"]) - len(fresh),
+                counts=ready["counts"],
+                revision=prep["revision"],
+                manifest_hash=prep["manifest_hash"],
+            )
+
+    @app.post("/api/people/import")
+    def import_images(body: Import, request: Request):
+        runtime()
+        key = request.headers.get("idempotency-key", "")
+        replay = c.store.replay(request.method, request.url.path, key, request.state.payload)
+        if replay:
+            return JSONResponse(replay[1], status_code=replay[0])
+        manifest = c.scoped_ingest.validated(body.preparation_id)
+
+        def action(tx):
+            result = c.scopes.accept(
+                tx, body.preparation_id, body.expected_revision, body.manifest_hash, manifest
+            )
+            tx.connection.execute(text("INSERT INTO people_imports VALUES(:id)"), {"id": result["batch_id"]})
+            return 202, result
+
+        return mutate(request, action)
+
+    @app.post("/api/people/edit")
+    def edit(body: Edit, request: Request):
+        def action(tx):
+            _, version = indexed_page_context(tx)
+            if version:
+                return 200, edit_indexed_people(tx, body, version)
+            if body.action == "save-candidates":
+                raise PVIError("GROUP_INVALID", "当前视图使用原有人物组操作。", 422)
+            return 200, Catalog(tx).edit(tx, body)
+
+        return mutate(request, action)

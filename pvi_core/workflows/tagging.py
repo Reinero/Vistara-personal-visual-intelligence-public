@@ -1,0 +1,799 @@
+"""M2-A cross-owner orchestration; drafts store results without activating search."""
+
+import errno
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import time
+from traceback import extract_tb
+
+from pvi_core.kernel.execution_recipes import CPU_FALLBACK_MAX_IMAGES, FALLBACK_ERRORS, validate_device_state
+from pvi_core.kernel.tag_types import canonical, checked, checksum, require
+from pvi_core.kernel.types import PVIError, now, uid
+
+PREDICT = "workflows.tags.predict"
+IMPORT = "workflows.tags.legacy_import"
+BUILD = "tagging-a-v1"
+
+
+class TaggingWorkflows:
+    def __init__(
+        self,
+        store,
+        assets,
+        jobs,
+        vision,
+        taxonomy,
+        data_dir,
+        enabled,
+        factory,
+        runtime_available=True,
+        runtime_check=None,
+        device_check=None,
+    ):
+        self.store, self.assets, self.jobs, self.vision, self.taxonomy = store, assets, jobs, vision, taxonomy
+        self.root, self.enabled, self.factory = data_dir, enabled, factory
+        self.secret = secrets.token_bytes(32)
+        self.runtime_available = runtime_available
+        self.runtime_check = runtime_check
+        self.device_check = device_check
+        self.live_gpu_budget = None
+        self.on_publish = None
+        self.model_processes = None
+
+    def run_isolated(self, job, stopping):
+        with self.store.read() as tx:
+            record = self.vision.run_record(tx, job["payload"]["run_id"])
+            frozen = checked(record["manifest_json"], record["checksum"])
+            manifest = self.vision.manifest(tx, frozen["fingerprint"])
+            wd_overlay = False
+            if manifest["adapter_id"] == "onnx-tagger-v1" and frozen.get("device_execution"):
+                state = self.vision.device_state(tx, record["run_id"])
+                validate_device_state(frozen, state)
+                recipe = self.vision.execution_recipe(tx, state["active_recipe_id"], frozen["fingerprint"])
+                wd_overlay = recipe["runtime_parameters"]["ort_distribution"] == "onnxruntime-gpu"
+        if self.model_processes.run(manifest, job, stopping, wd_overlay=wd_overlay):
+            try:
+                with self.store.read() as tx:
+                    self.jobs.guard(tx, job["job_id"], job["lease_token"])
+            except PVIError as exc:
+                if exc.code == "LEASE_LOST":
+                    return  # The model child committed its terminal state.
+                raise
+            raise PVIError(
+                "MODEL_PROCESS_EXITED", "Model process exited without recording a terminal state", 503
+            )
+        else:
+            # Forced shutdown before the child's next checkpoint. The process
+            # has already exited, so it cannot commit another result.
+            try:
+                with self.store.write() as tx:
+                    self.jobs.finish(
+                        tx,
+                        job["job_id"],
+                        job["lease_token"],
+                        "CANCELLED",
+                        {"code": "TASK_CANCELLED", "message": "Service stopped during prediction"},
+                    )
+            except PVIError as exc:
+                if exc.code != "LEASE_LOST":
+                    raise
+
+    def available(self, predict=False):
+        self.taxonomy.available()
+        if predict:
+            require(self.enabled, "CAPABILITY_DISABLED", "自动预测模块未启用", 503)
+            require(self.runtime_available, "PREDICTOR_UNAVAILABLE", "尚未安装tagger运行依赖", 503)
+
+    def owner(self, kind):
+        return self.vision if kind == PREDICT else self.taxonomy
+
+    def check_admission(self, manifest):
+        if self.runtime_check:
+            self.runtime_check(manifest)
+        return self.device_check(manifest) if self.device_check else None
+
+    def preview(self, data):
+        purpose = data.get("purpose") or ("PREDICT" if data.get("profile_id") else "IMPORT")
+        require((purpose == "IMPORT") == (data.get("profile_id") is None), "VALIDATION_ERROR", status=422)
+        self.available(purpose == "PREDICT")
+        with self.store.read() as tx:
+            if data.get("profile_id"):
+                profile = self.taxonomy.profile(tx, data["profile_id"])
+                self.check_admission(self.vision.manifest(tx, profile["fingerprint"]))
+            revision = self.store.revision(tx)
+            ids = data.get("asset_ids")
+            if ids is None:
+                scope = data["library_scope"]
+                libs = scope["ids"] if scope["mode"] == "FIXED_IDS" else []
+                ids = []
+                cursor = None
+                while True:
+                    page = self.assets.list_assets(
+                        tx, libs, data["include_hidden"], "imported_asc", cursor, 200
+                    )
+                    ids.extend(a["asset_id"] for a in page["items"])
+                    require(len(ids) <= 100000, "SELECTION_TOO_LARGE", status=413)
+                    cursor = page["next_cursor"]
+                    if not cursor:
+                        break
+            info = self.assets.annotation_availability(tx, ids)
+            require(all(a in info for a in ids), "NOT_FOUND", status=404)
+            pool = [
+                {"asset_id": a, "sha256": info[a]["sha256"]}
+                for a in sorted(set(ids))
+                if info[a]["readable"] and (data["include_hidden"] or not info[a]["hidden"])
+            ]
+        require(pool, "SELECTION_EMPTY", "没有可处理的图片", 422)
+        selection = {
+            "format_version": 1,
+            "catalog_revision": revision,
+            "profile_id": data.get("profile_id"),
+            "purpose": purpose,
+            "include_hidden": data["include_hidden"],
+            "library_ids": data["library_scope"]["ids"] if data.get("library_scope") else [],
+            "assets": pool,
+            "expires_at": time.time() + 3600,
+        }
+        identity = uid()
+        folder = self.root / "staging" / "tag-selections"
+        folder.mkdir(parents=True, exist_ok=True)
+        files = sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime)
+        for p in files[:-99]:
+            p.unlink(missing_ok=True)
+        (folder / (identity + ".json")).write_text(canonical(selection), encoding="utf-8")
+        signature = hmac.new(
+            self.secret, (identity + checksum(selection)).encode(), hashlib.sha256
+        ).hexdigest()
+        with self.store.read() as tx:
+            if data.get("profile_id"):
+                profile = self.taxonomy.profile(tx, data["profile_id"])
+                dimension = self.vision.manifest(tx, profile["fingerprint"])["output_dimension"]
+                estimated = len(pool) * (dimension * 24 + 512)
+            else:
+                estimated = len(pool) * 6 * 1024 * 1024
+        return {
+            "estimated_output_bytes": estimated,
+            "estimate_basis": "upper_bound_without_cache_reuse",
+            "excluded_by_reason": {
+                "unavailable": sum(not v["readable"] for v in info.values()),
+                "hidden": sum(
+                    v["readable"] and v["hidden"] and not data["include_hidden"] for v in info.values()
+                ),
+            },
+            "selection_id": identity + "." + signature,
+            "checksum": checksum(selection),
+            "catalog_revision": revision,
+            "count": len(pool),
+            "excluded_count": len(set(ids)) - len(pool),
+            "expires_at": selection["expires_at"],
+        }
+
+    def selection(self, token):
+        try:
+            identity, signature = token.split(".")
+            from uuid import UUID
+
+            UUID(identity)
+            data = json.loads(
+                (self.root / "staging" / "tag-selections" / (identity + ".json")).read_text(encoding="utf-8")
+            )
+            expected = hmac.new(self.secret, (identity + checksum(data)).encode(), hashlib.sha256).hexdigest()
+            require(
+                hmac.compare_digest(expected, signature) and data["expires_at"] > time.time(),
+                "SELECTION_STALE",
+            )
+            return data
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise PVIError("SELECTION_STALE", "预览已过期，请重新预览", 409) from e
+
+    def queue(self, tx, kind, data):
+        self.available(kind == PREDICT)
+        frozen = self.selection(data["selection_id"])
+        return self.queue_frozen_selection(tx, kind, data, frozen)
+
+    def queue_frozen_selection(self, tx, kind, data, frozen, publication_context=None, source_group=False):
+        self.available(kind == PREDICT)
+        require(frozen["catalog_revision"] == self.store.revision(tx), "SELECTION_STALE")
+        require(frozen["purpose"] == ("PREDICT" if kind == PREDICT else "IMPORT"), "SELECTION_STALE")
+        device_plan = None
+        if kind == PREDICT:
+            require(
+                data["expected_catalog_revision"] == frozen["catalog_revision"]
+                and data["profile_id"] == frozen["profile_id"],
+                "SELECTION_STALE",
+            )
+            profile = self.taxonomy.profile(tx, data["profile_id"])
+            require(
+                self.taxonomy.sources.get(tx, profile["model_source_id"])["state"] == "AVAILABLE",
+                "SOURCE_SCOPE_UNAVAILABLE",
+            )
+            manifest = self.vision.manifest(tx, profile["fingerprint"])
+            device_plan = self.check_admission(manifest)
+            # Runtime hashes are also checked by the worker before use; queueing never runs a model.
+            fingerprint = profile["fingerprint"]
+        else:
+            require(frozen["profile_id"] is None, "SELECTION_STALE")
+            profile = None
+            manifest = None
+            fingerprint = None
+        inputs = {
+            "assets": frozen["assets"],
+            "profile_id": profile["profile_id"] if profile else None,
+            "fingerprint": fingerprint,
+            "label_manifest_hash": manifest["labels"]["sha256"] if manifest else None,
+            "formats": sorted(data.get("formats", [])),
+            "include_hidden": frozen["include_hidden"],
+            "library_ids": frozen["library_ids"],
+            "build_id": BUILD,
+            "import_preview": checksum(frozen) if kind == IMPORT else None,
+        }
+        if source_group:
+            inputs.update(
+                format_version=2,
+                publication_context=publication_context,
+                source_registry_revision=self.store.revision(tx, "source_registry"),
+            )
+        if frozen.get("scope_handoff_id"):
+            inputs["scope_handoff_id"] = frozen["scope_handoff_id"]
+        if kind == PREDICT and data.get("cache_only"):
+            inputs["cache_only"] = True
+        if device_plan and "recipes" in device_plan:
+            if device_plan["policy"] == "AUTO" and device_plan["selected_device"] == "cpu":
+                require(
+                    len(inputs["assets"]) <= CPU_FALLBACK_MAX_IMAGES, "MODEL_CPU_FALLBACK_LIMIT", status=422
+                )
+            recipes = {
+                device: self.vision.register_execution_recipe(tx, recipe, fingerprint)
+                for device, recipe in device_plan["recipes"].items()
+            }
+            inputs["device_execution"] = {
+                "policy": device_plan["policy"],
+                "recipes": recipes,
+                "initial_device": device_plan["selected_device"],
+                "initial_reason": device_plan["reason_code"],
+            }
+        digest = checksum(inputs)
+        owner = self.owner(kind)
+        old = owner.find_run(tx, digest)
+        if old:
+            return self.summary(tx, kind, old)
+        rid = uid()
+        job = self.jobs.submit_tagging(
+            tx, kind, {"run_id": rid, **({"payload_version": 2} if source_group else {})}
+        )
+        row = {
+            "run_id": rid,
+            "job_id": job["job_id"],
+            "profile_id": inputs["profile_id"],
+            "manifest_json": canonical(inputs),
+            "checksum": digest,
+            "input_hash": digest,
+            "created_at": now(),
+        }
+        if profile:
+            self.check_overlap(tx, inputs)
+        owner.create_run(tx, row)
+        if "device_execution" in inputs:
+            self.vision.create_device_state(
+                tx, rid, fingerprint, recipes[device_plan["selected_device"]], device_plan["reason_code"]
+            )
+        if profile:
+            for asset in inputs["assets"]:
+                current = self.taxonomy.assignment_view(tx, profile["profile_id"], asset["asset_id"])
+                if not current or current[0]["state"] != "READY":
+                    self.taxonomy.assignment(tx, profile["profile_id"], asset["asset_id"], "PENDING")
+        self.store.audit(tx, "tags.run.queue", rid, {"kind": kind, "count": len(inputs["assets"])})
+        return self.summary(tx, kind, row)
+
+    def summary(self, tx, kind, row):
+        job = self.jobs.get(tx, row["job_id"])
+        data = checked(row["manifest_json"], row["checksum"])
+        result = {
+            "run_id": row["run_id"],
+            "kind": kind,
+            "job_id": job["job_id"],
+            "state": job["state"],
+            "checkpoint": job["checkpoint"],
+            "error": job["error"],
+            "profile_id": row["profile_id"],
+            "created_at": row["created_at"],
+            "asset_count": len(data["assets"]),
+            "search_updated": bool(job["checkpoint"].get("search_updated", False)),
+            "publication": "PENDING_M2_B",
+        }
+        if "device_execution" in data:
+            state = self.vision.device_state(tx, row["run_id"])
+            validate_device_state(data, state)
+            recipe = self.vision.execution_recipe(tx, state["active_recipe_id"], state["fingerprint"])
+            result["device_execution"] = {
+                **data["device_execution"],
+                "current": {
+                    **state,
+                    "device": recipe["device"],
+                    "dtype": recipe["dtype"],
+                    "provider": recipe["provider"],
+                    "placement": recipe["placement"],
+                },
+            }
+            if state["fallback_asset_id"]:
+                events = self.store.audit_history(tx, row["run_id"], ["tags.run.device_fallback"])
+                if events:
+                    result["device_execution"]["current"]["fallback_stage"] = events[0]["data"]["stage"]
+        return result
+
+    def list_runs(self, tx):
+        self.available()
+        return sorted(
+            [self.summary(tx, k, r) for k in (PREDICT, IMPORT) for r in self.owner(k).run_records(tx)],
+            key=lambda x: (x["created_at"], x["run_id"]),
+            reverse=True,
+        )
+
+    def check_overlap(self, tx, inputs, exclude_run=None):
+        selected = {a["asset_id"] for a in inputs["assets"]}
+        for other in self.vision.run_records(tx):
+            if (
+                other["run_id"] != exclude_run
+                and other["profile_id"] == inputs["profile_id"]
+                and self.jobs.get(tx, other["job_id"])["state"] in {"QUEUED", "RUNNING"}
+            ):
+                prior = checked(other["manifest_json"], other["checksum"])
+                require(not selected.intersection(a["asset_id"] for a in prior["assets"]), "PREDICTION_BUSY")
+
+    def retry(self, tx, job, allow_scope=False):
+        kind = job["kind"]
+        self.available(kind == PREDICT)
+        owner = self.owner(kind)
+        row = owner.run_record(tx, job["payload"]["run_id"])
+        require(row["job_id"] == job["job_id"], "JOB_SUPERSEDED")
+        frozen_input = checked(row["manifest_json"], row["checksum"])
+        require(allow_scope or not frozen_input.get("scope_handoff_id"), "SCOPED_TAG_RETRY_REQUIRED")
+        require(frozen_input["build_id"] == BUILD, "HANDLER_UNAVAILABLE")
+        require(job["state"] in {"FAILED", "PARTIAL", "CANCELLED"}, "JOB_NOT_RETRYABLE")
+        if kind == PREDICT:
+            self.check_overlap(tx, checked(row["manifest_json"], row["checksum"]), row["run_id"])
+        if kind == PREDICT:
+            p = self.taxonomy.profile(tx, row["profile_id"])
+            require(
+                self.taxonomy.sources.get(tx, p["model_source_id"])["state"] == "AVAILABLE",
+                "SOURCE_SCOPE_UNAVAILABLE",
+            )
+        new = self.jobs.submit_tagging(
+            tx,
+            kind,
+            {"run_id": row["run_id"], "payload_version": job["payload"].get("payload_version", 1)},
+            job["job_id"],
+        )
+        owner.bind_job(tx, row["run_id"], new["job_id"])
+        self.jobs.copy_successful_items(tx, job["job_id"], new["job_id"])
+        return new
+
+    def asset_tags(self, tx, aid, profile_id, cursor, limit):
+        self.available()
+        asset = self.assets.detail(tx, aid)
+        legacy = self.taxonomy.observations(tx, aid, asset["sha256"])
+        predicted = []
+        coverage = "UNPROCESSED"
+        pid = None
+        if profile_id:
+            profile = self.taxonomy.profile(tx, profile_id)
+            assignment = self.taxonomy.assignment_view(tx, profile_id, aid)
+            if not assignment and profile.get("active_in_source_set", profile.get("active")):
+                cached = self.vision.cached(tx, asset["sha256"], profile["fingerprint"])
+                if cached:
+                    assignment = [{"state": "READY", "prediction_id": cached["prediction_id"]}]
+            if assignment:
+                coverage = assignment[0]["state"]
+                pid = assignment[0]["prediction_id"]
+                if pid:
+                    row = self.vision.prediction(tx, pid)
+                    out = self.vision.validated_output(tx, row, asset, profile["fingerprint"])
+                    m = self.vision.manifest(tx, profile["fingerprint"])
+                    require(
+                        out["fingerprint"] == profile["fingerprint"]
+                        and len(out["scores"]) == len(m["label_data"]),
+                        "TAG_ARTIFACT_INVALID",
+                    )
+                    predicted = [
+                        {
+                            **label,
+                            "score": score,
+                            "origin_kind": "MODEL",
+                            "prediction_id": pid,
+                            "searchable": False,
+                        }
+                        for label, score in zip(m["label_data"], out["scores"], strict=True)
+                    ]
+        signature = checksum([aid, profile_id, pid, [(r["observation_id"]) for r in legacy]])
+        offset = 0
+        if cursor:
+            try:
+                sig, start = cursor.split(":")
+                offset = int(start)
+                require(sig == signature and offset >= 0, "CURSOR_STALE")
+            except (ValueError, TypeError) as e:
+                raise PVIError("INVALID_CURSOR", "分页无效", 400) from e
+        total = max(len(legacy), len(predicted))
+        next_cursor = f"{signature}:{offset + limit}" if offset + limit < total else None
+        return {
+            "confirmed": [],
+            "predicted": predicted[offset : offset + limit],
+            "legacy_observations": legacy[offset : offset + limit],
+            "suppressed": [],
+            "next_cursor": next_cursor,
+            "coverage": coverage,
+            "projection_version": None,
+            "publication": "PENDING_M2_B",
+        }
+
+    def run(self, job, stopping):
+        kind = job["kind"]
+        jid = job["job_id"]
+        token = job["lease_token"]
+        rid = job["payload"]["run_id"]
+        owner = self.owner(kind)
+
+        def guard(tx):
+            state = self.jobs.guard(tx, jid, token)
+            self.available(kind == PREDICT)
+            record = owner.run_record(tx, rid)
+            require(record["job_id"] == jid, "LEASE_LOST")
+            if kind == PREDICT:
+                profile = self.taxonomy.profile(tx, record["profile_id"])
+                require(
+                    self.taxonomy.sources.get(tx, profile["model_source_id"])["state"] == "AVAILABLE",
+                    "CAPABILITY_DISABLED",
+                )
+            require(not stopping.is_set() and not state["cancel_requested"], "TASK_CANCELLED")
+
+        predictor = None
+        execution = None
+        recipe_id = None
+        recipe = None
+        success = 0
+
+        def infer(asset, raw):
+            nonlocal predictor, recipe, recipe_id
+            stage = "LOAD"
+            if execution:
+                with self.store.read() as tx:
+                    guard(tx)
+                    if frozen.get("scope_handoff_id"):
+                        self.scope_asset_guard(tx, frozen, asset)
+            try:
+                resolved_recipe = recipe or m
+                budget = self.live_gpu_budget if resolved_recipe.get("device") == "cuda:0" else None
+                loaded = predictor is None
+                if budget is not None:
+                    budget.check(loading=loaded)
+                if predictor is None:
+                    if self.runtime_check:
+                        self.runtime_check(m)
+                    self.vision.verify(m)
+                    predictor = self.factory(m, execution_recipe=recipe) if execution else self.factory(m)
+                if execution or frozen.get("scope_handoff_id"):
+                    with self.store.read() as tx:
+                        guard(tx)
+                        if frozen.get("scope_handoff_id"):
+                            self.scope_asset_guard(tx, frozen, asset)
+                stage = "INFERENCE"
+                if budget is not None and loaded:
+                    budget.check(loading=False, refresh=True)
+                if hasattr(predictor, "predict_with_evidence"):
+                    scores, evidence = predictor.predict_with_evidence(raw)
+                else:
+                    scores, evidence = predictor.predict(raw), None
+            except PVIError as exc:
+                if not (
+                    execution
+                    and execution["policy"] == "AUTO"
+                    and recipe["device"] == "cuda:0"
+                    and exc.code in FALLBACK_ERRORS
+                ):
+                    raise
+                if callable(getattr(predictor, "close", None)):
+                    predictor.close()
+                predictor = None
+                cpu_id = execution["recipes"]["cpu"]
+                with self.store.write() as tx:
+                    guard(tx)
+                    succeeded = self.jobs.item_counts(tx, jid).get("SUCCEEDED", 0)
+                    if len(frozen["assets"]) - succeeded > CPU_FALLBACK_MAX_IMAGES:
+                        raise PVIError(
+                            "MODEL_CPU_FALLBACK_LIMIT", "CPU fallback capacity exceeded", 409, reason=exc.code
+                        ) from exc
+                    next_recipe = self.vision.execution_recipe(tx, cpu_id, frozen["fingerprint"])
+                    self.vision.switch_to_cpu(tx, rid, recipe_id, cpu_id, exc.code, asset["asset_id"])
+                    self.store.audit(
+                        tx,
+                        "tags.run.device_fallback",
+                        rid,
+                        {
+                            "stage": stage,
+                            "reason": exc.code,
+                            "asset_id": asset["asset_id"],
+                            "from_recipe_id": recipe_id,
+                            "to_recipe_id": cpu_id,
+                        },
+                    )
+                recipe_id, recipe = cpu_id, next_recipe
+                with self.store.read() as tx:
+                    guard(tx)
+                    cached = self.vision.cached(tx, asset["sha256"], frozen["fingerprint"], recipe_id)
+                    if cached:
+                        self.vision.validated_output(tx, cached, asset, frozen["fingerprint"])
+                        return cached, True
+                return infer(asset, raw)
+            if execution:
+                with self.store.read() as tx:
+                    guard(tx)
+            return self.vision.prepare_output(
+                asset,
+                frozen["fingerprint"],
+                m,
+                scores,
+                input_evidence=evidence,
+                execution_recipe_id=recipe_id,
+            ), False
+
+        try:
+            with self.store.read() as tx:
+                guard(tx)
+                row = owner.run_record(tx, rid)
+                frozen = checked(row["manifest_json"], row["checksum"])
+                require(frozen["build_id"] == BUILD, "HANDLER_UNAVAILABLE")
+                require(
+                    (job["payload"].get("payload_version", 1) == 2) == (frozen.get("format_version", 1) == 2),
+                    "HANDLER_UNAVAILABLE",
+                )
+                if frozen.get("format_version") == 2:
+                    require(
+                        "publication_context" in frozen
+                        and type(frozen.get("source_registry_revision")) is int,
+                        "HANDLER_UNAVAILABLE",
+                    )
+                m = self.vision.manifest(tx, frozen["fingerprint"]) if kind == PREDICT else None
+                execution = frozen.get("device_execution")
+                if execution:
+                    state = self.vision.device_state(tx, rid)
+                    validate_device_state(frozen, state)
+                    recipe_id = state["active_recipe_id"]
+                    recipe = self.vision.execution_recipe(tx, recipe_id, frozen["fingerprint"])
+            failed = 0
+            reused = 0
+            last_publish = time.monotonic()
+            published = bool(job["checkpoint"].get("search_updated", False))
+            for asset in frozen["assets"]:
+                if frozen.get("scope_handoff_id"):
+                    with self.store.write() as tx:
+                        guard(tx)
+                        if self.jobs.defer_scan(tx, job, frozen["scope_handoff_id"]):
+                            return
+                aid = asset["asset_id"]
+                with self.store.read() as tx:
+                    guard(tx)
+                    completed = self.jobs.item_state(tx, jid, aid) == "SUCCEEDED"
+                try:
+                    if frozen.get("scope_handoff_id"):
+                        require(getattr(self, "scope_asset_guard", None), "HANDLER_UNAVAILABLE")
+                        with self.store.read() as tx:
+                            self.scope_asset_guard(tx, frozen, asset)
+                    if completed:
+                        if m:
+                            with self.store.read() as tx:
+                                cached = (
+                                    self.vision.run_prediction(tx, rid, aid)
+                                    if execution
+                                    else self.vision.cached(tx, asset["sha256"], frozen["fingerprint"])
+                                )
+                                require(cached, "TAG_ARTIFACT_INVALID")
+                                if execution:
+                                    require(
+                                        cached.get("execution_recipe_id") in execution["recipes"].values(),
+                                        "MODEL_EXECUTION_STATE_INVALID",
+                                    )
+                                self.vision.validated_output(tx, cached, asset, frozen["fingerprint"])
+                        success += 1
+                        reused += 1
+                        continue
+                    with self.store.read() as tx:
+                        availability = self.assets.annotation_availability(tx, [aid]).get(aid, {})
+                        require(
+                            availability.get("readable")
+                            and (frozen["include_hidden"] or not availability.get("hidden", True)),
+                            "ASSET_NOT_AVAILABLE",
+                        )
+                        require(availability["sha256"] == asset["sha256"], "PREDICTION_INPUT_CHANGED")
+                        if frozen["library_ids"]:
+                            files = self.assets.detail(tx, aid)["files"]
+                            require(
+                                any(
+                                    f["enabled"]
+                                    and f["status"] == "AVAILABLE"
+                                    and f["library_id"] in frozen["library_ids"]
+                                    for f in files
+                                ),
+                                "ASSET_NOT_AVAILABLE",
+                            )
+                        catalog = self.store.revision(tx)
+                        cached = (
+                            self.vision.cached(tx, asset["sha256"], frozen["fingerprint"], recipe_id)
+                            if m
+                            else None
+                        )
+                    if m:
+                        require(
+                            cached or not frozen.get("cache_only"),
+                            "PREDICTION_CACHE_MISS",
+                            "所选配方没有完整预测，已跳过推理",
+                        )
+                        raw = self.assets.original(aid)[0]
+                        require(
+                            hashlib.sha256(raw).hexdigest() == asset["sha256"], "PREDICTION_INPUT_CHANGED"
+                        )
+                        if cached:
+                            with self.store.read() as tx:
+                                self.vision.validated_output(tx, cached, asset, frozen["fingerprint"])
+                            output = cached
+                        else:
+                            output, cached = infer(asset, raw)
+                    else:
+                        payload, tags = self.assets.legacy_metadata(
+                            aid, frozen["formats"], frozen["library_ids"]
+                        )
+                    with self.store.write() as tx:
+                        guard(tx)
+                        require(catalog == self.store.revision(tx), "PREDICTION_INPUT_CHANGED")
+                        if frozen.get("scope_handoff_id"):
+                            self.scope_asset_guard(tx, frozen, asset)
+                        if m:
+                            output = self.vision.save(tx, output)
+                            if execution:
+                                self.vision.record_run_prediction(tx, rid, aid, output["prediction_id"])
+                            self.taxonomy.assignment(
+                                tx, frozen["profile_id"], aid, "READY", prediction_id=output["prediction_id"]
+                            )
+                            self.store.bump(tx, "prediction")
+                        else:
+                            self.taxonomy.import_tags(tx, asset, payload, tags)
+                        self.jobs.item(tx, jid, token, aid, "SUCCEEDED", asset_id=aid)
+                    success += 1
+                    if m and cached:
+                        reused += 1
+                except Exception as e:
+                    if isinstance(e, PVIError) and e.code in {
+                        "LEASE_LOST",
+                        "TASK_CANCELLED",
+                        "CAPABILITY_DISABLED",
+                        "MODEL_CPU_FALLBACK_LIMIT",
+                        "MODEL_GPU_PRESSURE",
+                        "MODEL_EXECUTION_STATE_INVALID",
+                    }:
+                        raise
+                    if (isinstance(e, PVIError) and e.code == "PREDICTOR_RESOURCE_EXHAUSTED"
+                            and recipe and recipe["device"] == "cpu"):
+                        raise
+                    code = (
+                        "DISK_FULL"
+                        if isinstance(e, OSError) and e.errno == errno.ENOSPC
+                        else getattr(e, "code", "TAG_ITEM_FAILED")
+                    )
+                    if code == "TAG_ITEM_FAILED" and not failed:
+                        origin = extract_tb(e.__traceback__)[-1]
+                        logging.getLogger(__name__).warning(
+                            "Tagger item failed (%s at %s:%d, OS error %s)", type(e).__name__,
+                            os.path.basename(origin.filename), origin.lineno,
+                            getattr(e, "winerror", getattr(e, "errno", None)),
+                        )
+                    with self.store.write() as tx:
+                        guard(tx)
+                        keep_ready = frozen.get("cache_only") and any(
+                            current["state"] == "READY"
+                            for current in self.taxonomy.assignment_view(tx, frozen["profile_id"], aid)
+                        )
+                        if m and not keep_ready and not (
+                            frozen.get("scope_handoff_id")
+                            and code
+                            in {"PROTECTED_EVALUATION_ASSET", "PROTECTION_UNAVAILABLE", "ASSET_NOT_AVAILABLE"}
+                        ):
+                            self.taxonomy.assignment(
+                                tx,
+                                frozen["profile_id"],
+                                aid,
+                                "UNSUPPORTED"
+                                if code
+                                in {
+                                    "PREDICTION_INPUT_UNSUPPORTED",
+                                    "UNSUPPORTED_FORMAT",
+                                    "FILE_TOO_LARGE",
+                                    "IMAGE_TOO_LARGE",
+                                }
+                                else "FAILED",
+                                code,
+                            )
+                        self.jobs.item(tx, jid, token, aid, "FAILED", code, aid)
+                    failed += 1
+                if (
+                    m
+                    and self.on_publish
+                    and (success and success % 50 == 0 or time.monotonic() - last_publish >= 5)
+                ):
+                    published = bool(self.on_publish(job, frozen["profile_id"], stopping)) or published
+                    last_publish = time.monotonic()
+                with self.store.write() as tx:
+                    guard(tx)
+                    self.jobs.checkpoint(
+                        tx,
+                        jid,
+                        token,
+                        {
+                            **({"reused": reused} if frozen.get("scope_handoff_id") or frozen.get("cache_only") else {}),
+                            "processed": success + failed,
+                            "succeeded": success,
+                            "failed": failed,
+                            "total": len(frozen["assets"]),
+                            "stage": "PREDICT" if m else "IMPORT",
+                            "search_updated": published,
+                        },
+                    )
+            if m and self.on_publish:
+                published = bool(self.on_publish(job, frozen["profile_id"], stopping)) or published
+            with self.store.write() as tx:
+                guard(tx)
+                self.jobs.checkpoint(
+                    tx,
+                    jid,
+                    token,
+                    {
+                        **({"reused": reused} if frozen.get("scope_handoff_id") or frozen.get("cache_only") else {}),
+                        "processed": success + failed,
+                        "succeeded": success,
+                        "failed": failed,
+                        "total": len(frozen["assets"]),
+                        "stage": "PUBLISH",
+                        "search_updated": published,
+                    },
+                )
+                self.jobs.finish(
+                    tx,
+                    jid,
+                    token,
+                    "SUCCEEDED" if not failed else "PARTIAL" if success else "FAILED",
+                    {"code": "TAG_ITEMS_FAILED", "message": "部分图片处理失败，可恢复原输入"}
+                    if failed
+                    else None,
+                )
+        except PVIError as e:
+            if e.code == "LEASE_LOST":
+                raise
+            with self.store.write() as tx:
+                self.jobs.finish(
+                    tx,
+                    jid,
+                    token,
+                    "CANCELLED"
+                    if e.code in {"TASK_CANCELLED", "CAPABILITY_DISABLED"}
+                    else "PARTIAL"
+                    if e.code in {"MODEL_GPU_PRESSURE", "PREDICTOR_RESOURCE_EXHAUSTED"} and success
+                    else "FAILED",
+                    {
+                        "code": e.code,
+                        "message": "标签任务未完成，已完成结果保留",
+                        **(
+                            {"gpu_reason": e.details["reason"]}
+                            if e.code == "MODEL_CPU_FALLBACK_LIMIT"
+                            else {}
+                        ),
+                        **({"gpu_budget": e.details} if e.code == "MODEL_GPU_PRESSURE" else {}),
+                    },
+                )
+        finally:
+            if predictor is not None and callable(getattr(predictor, "close", None)):
+                try:
+                    predictor.close()
+                except Exception:
+                    logging.getLogger(__name__).exception("Tagger cleanup failed after task settlement")

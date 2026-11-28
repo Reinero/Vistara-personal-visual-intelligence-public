@@ -1,0 +1,50 @@
+config_version = 1
+# Runtime data must be outside this repository and outside every source library.
+data_dir = "%LOCALAPPDATA%/PVI"
+# FIXED preserves the registered device. AUTO/GPU_ONLY/CPU_ONLY gate new jobs against it.
+model_device_policy = "FIXED"
+wd_allow_mixed_cuda = false
+
+[api]
+host = "127.0.0.1"
+port = 8765
+origins = ["http://127.0.0.1:5173"]
+
+[modules]
+vision_tagger = false
+collections = false
+evaluation_annotation = true
+evaluation_compute = true
+evaluation_sealed_execution = false
+vision = false
+taxonomy = false
+preferences = false
+provenance = false
+
+[encoder]
+preset = "unselected"
+device = "cpu"
+weights_path = ""
+
+[jobs]
+heartbeat_seconds = 10
+lease_seconds = 60
+max_attempts = 4
+
+[images]
+max_bytes = 104857600
+max_pixels = 40000000
+thumbnail_size = 512
+
+# Disposable display renditions only; independent of model-input caching (P5).
+[display_cache]
+max_bytes = 8589934592 # 8 GiB, positive byte quota; full cache rejects new generation.
+
+
+# Exact CPU inputs for retry/reprocessing hot sets, separate from display previews.
+# Complete prediction outputs are reused first. Enabling does not backfill a library.
+[model_inputs]
+enabled = false
+max_bytes = 1073741824
+max_entries = 256
+ttl_seconds = 604800

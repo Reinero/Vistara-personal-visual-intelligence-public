@@ -1,0 +1,55 @@
+.pvi-tag-comparison {
+  min-width: 0;
+  padding: 0.85rem;
+  border: 1px solid var(--line, #536267);
+  border-radius: 12px;
+}
+.pvi-tag-comparison h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+.pvi-tag-comparison > p,
+.pvi-tag-comparison-source > p {
+  font-size: 0.88rem;
+}
+.pvi-tag-comparison-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+.pvi-tag-comparison-source:only-child {
+  grid-column: 1 / -1;
+}
+.pvi-tag-comparison-source {
+  min-width: 0;
+  padding: 0.55rem;
+  border: 1px solid var(--line, #536267);
+  border-radius: 8px;
+}
+.pvi-tag-comparison-source h3 {
+  margin: 0 0 0.55rem;
+  font-size: 0.92rem;
+  overflow-wrap: anywhere;
+}
+.pvi-tag-comparison-source small {
+  display: block;
+  font-weight: 400;
+  margin-top: 0.2rem;
+}
+.pvi-tag-comparison-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.3rem 0;
+}
+.pvi-tag-comparison-row button {
+  font-size: 0.79rem;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+@media (max-width: 640px) {
+  .pvi-tag-comparison-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

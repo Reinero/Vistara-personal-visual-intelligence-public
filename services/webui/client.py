@@ -1,0 +1,780 @@
+"""Szurubooru desktop client and its session-scoped PVI adapter."""
+
+import asyncio
+import hashlib
+import http.client
+import json
+import re
+import secrets
+from pathlib import Path
+from threading import local
+from time import monotonic
+from typing import Literal
+from unicodedata import normalize
+from urllib.parse import unquote, urlencode, urlsplit
+from uuid import UUID
+
+from fastapi import FastAPI, Query
+from fastapi import Request as BrowserRequest
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+
+from pvi_core.assets.query_types import CatalogClause
+from pvi_core.kernel.navigation import MAX_CATALOG_OFFSET
+
+PAGE_SIZE = 42
+COOKIE = "pvi_szuru_m0"
+MODEL_KEYS = {"SmilingWolf-wd-swinv2-tagger-v3": "wd", "pixai-tagger-v1.0": "pixai"}
+Source = Literal["any", "wd", "pixai", "all"]
+PostSort = Literal["name_asc", "name_desc", "imported_desc", "imported_asc", "tags"]
+MIME = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}
+IDENTITY_FIELDS = (
+    "store_id",
+    "catalog_revision",
+    "capability_revision",
+    "projection_version",
+    "source_set_id",
+    "tag_aliases_revision",
+)
+
+
+class PreviewError(Exception):
+    def __init__(self, status, message, code=None):
+        self.status = status
+        self.message = message
+        self.code = code
+
+
+class TagTerm(BaseModel, extra="forbid"):
+    value: str = Field(min_length=1, max_length=128)
+    field: Literal["tag", "canonical", "raw_tag"] = "tag"
+    group: Literal["include", "refine", "exclude"] = "include"
+
+
+class HomeTerm(TagTerm):
+    field: Literal["tag", "canonical", "raw_tag", "folder", "name", "date", "score", "favorite", "tagged"] = (
+        "tag"
+    )
+    start: str | None = None
+    before: str | None = None
+
+
+class FeedbackChange(BaseModel, extra="forbid"):
+    expected_revision: int = Field(ge=0, strict=True)
+    rating: int | None = Field(default=None, ge=1, le=5, strict=True)
+    favorite: bool | None = Field(default=None, strict=True)
+
+
+class HomeState(BaseModel, extra="forbid"):
+    order: Literal[
+        "name_asc",
+        "name_desc",
+        "path_asc",
+        "path_desc",
+        "created_asc",
+        "created_desc",
+        "modified_asc",
+        "modified_desc",
+        "bytes_asc",
+        "bytes_desc",
+        "format_asc",
+        "format_desc",
+        "rating_asc",
+        "rating_desc",
+        "area_asc",
+        "area_desc",
+        "orientation_asc",
+        "orientation_desc",
+        "imported_asc",
+        "imported_desc",
+        "tags",
+    ] = "imported_desc"
+    tab: Literal["folders", "tags", "dates", "mine"] = "folders"
+    browse_version: str | None = Field(default=None, max_length=160)
+    presence: Literal["", "has_tags", "no_tags"] = ""
+    file_format: Literal["", "JPEG", "PNG", "WEBP"] = ""
+    people_group: str | None = None
+    people_version: str | None = None
+    min_width: int | None = Field(default=None, ge=0)
+    min_bytes: int | None = Field(default=None, ge=0)
+    library: str | None = None
+    directory: str | None = Field(default=None, max_length=1024)
+    recursive: bool = True
+    source: Source = "any"
+    terms: str = ""
+    mode: Literal["AND", "OR"] = "AND"
+    start: str | None = None
+    before: str | None = None
+    unknown: bool = False
+    view: Literal["favorites", "rated", "history"] = "favorites"
+    sort: Literal["recent", "highest", "lowest"] = "recent"
+    rating: int | None = Field(default=None, ge=1, le=5)
+    history_start: str | None = None
+    history_before: str | None = None
+    offset: int = Field(default=0, ge=0, le=MAX_CATALOG_OFFSET)
+
+
+def home_state(serialized):
+    try:
+        state = HomeState.model_validate_json(serialized) if serialized else HomeState()
+    except ValidationError:
+        raise PreviewError(422, "图库导航条件无效。") from None
+    if state.offset % PAGE_SIZE:
+        raise PreviewError(422, "图库分页位置无效。")
+    return state
+
+
+TERMS = TypeAdapter(list[TagTerm])
+HOME_TERMS = TypeAdapter(list[HomeTerm])
+
+
+def parse_terms(query, terms):
+    try:
+        result = (
+            TERMS.validate_json(terms) if terms else [TagTerm(value=query.strip())] if query.strip() else []
+        )
+    except ValidationError:
+        raise PreviewError(422, "标签条件无效。") from None
+    if len(result) > 12 or any(any(ord(char) < 32 for char in term.value) for term in result):
+        raise PreviewError(422, "最多十二项标签条件，标签中不可含控制字符。")
+    return result
+
+
+def expression(terms, mode, resolve):
+    groups = {"include": [], "refine": [], "exclude": []}
+    for term in terms:
+        value = normalize("NFC", term.value.strip())
+        if not value:
+            raise PreviewError(422, "标签不能为空。")
+        field, value = resolve(value) if term.field == "tag" else (term.field, value)
+        groups[term.group].append(f"{field}:{json.dumps(value, ensure_ascii=False)}")
+    parts = groups["include"]
+    if len(parts) > 1:
+        parts = ["(" + f" {mode} ".join(parts) + ")"]
+    return " AND ".join([*parts, *groups["refine"], *(f"NOT {item}" for item in groups["exclude"])])
+
+
+class PVI:
+    def __init__(self, address, token):
+        self.authority = urlsplit(address).netloc
+        self.token = token
+        self.connections = local()
+
+    def _connection(self, timeout):
+        cached = getattr(self.connections, "connection", None)
+        if cached is not None and monotonic() - self.connections.used < 4:
+            cached.timeout = timeout
+            if cached.sock is not None:
+                cached.sock.settimeout(timeout)
+            return cached
+        if cached is not None:
+            cached.close()
+        connection = http.client.HTTPConnection(self.authority, timeout=timeout)
+        self.connections.connection = connection
+        self.connections.used = monotonic()
+        return connection
+
+    def read(self, path, body=None, *, image=False, operation=None, timeout=30):
+        headers = {"Authorization": f"Bearer {self.token}"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        if operation is not None:
+            headers["Idempotency-Key"] = operation
+        data = json.dumps(body).encode() if body is not None else None
+        method = "GET" if body is None else "POST"
+        for attempt in range(2):
+            connection = self._connection(timeout)
+            try:
+                connection.request(method, path, body=data, headers=headers)
+                with connection.getresponse() as reply:
+                    status, mime, raw = reply.status, reply.headers.get_content_type(), reply.read()
+            except (OSError, http.client.HTTPException) as error:
+                connection.close()
+                self.connections.connection = None
+                if attempt == 0 and method == "GET" and isinstance(error, http.client.RemoteDisconnected):
+                    continue
+                raise PreviewError(503, "PVI 服务暂不可用，请检查桌面运行状态。") from None
+            self.connections.used = monotonic()
+            break
+        if 200 <= status < 300:
+            return (raw, mime) if image else json.loads(raw)
+        message, code = "PVI 无法读取该结果。", None
+        try:
+            value = json.loads(raw).get("error", {})
+            message = value.get("message") or message
+            code = value.get("code")
+        except (ValueError, AttributeError):
+            pass
+        if status == 409 and code in {"CURSOR_STALE", "QUERY_CONTEXT_CHANGED", "NAVIGATION_STALE"}:
+            message = f"{message} 请返回 Posts，从第一页重新搜索。"
+        raise PreviewError(status, message, code)
+
+
+def post_record(asset, file_size=None):
+    aid = asset["asset_id"]
+    post = {
+        "id": aid,
+        "type": "image",
+        "thumbnailUrl": f"/media/{aid}/thumbnail",
+        "displayName": asset["display_name"],
+    }
+    if file_size is not None:
+        post.update(
+            contentUrl=f"/media/{aid}/original",
+            canvasWidth=asset["width"],
+            canvasHeight=asset["height"],
+            mimeType=MIME[asset["format"]],
+            fileSize=file_size,
+            creationTime=asset["imported_at"],
+            displayName=asset["display_name"],
+        )
+    return post
+
+
+def query_identity(page, rule):
+    revisions = {field: page.get(field) for field in IDENTITY_FIELDS}
+    if rule["filters"].get("sort", "").startswith("rating_") or any(
+        clause["field"] in {"score", "favorite"} for clause in rule["filters"].get("catalog_clauses", [])
+    ):
+        revisions["asset_user_revision"] = page.get("asset_user_revision")
+    basis = [rule, revisions]
+    return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
+
+
+def create_client(pvi, dist, port, *, launch_token=None):
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    session = secrets.token_urlsafe(32)
+    cookie = COOKIE if port == 48682 else f"{COOKIE}_{port}"
+    host = f"127.0.0.1:{port}"
+    def libraries():
+        data = pvi.read("/api/libraries")
+        return {row["library_id"]: row["display_name"] for row in data["items"] if row["enabled"]}
+
+    def catalog_filters():
+        ids = list(libraries())
+        return {"library_ids": ids if len(ids) <= 50 else [], "sort": "imported_desc"}
+
+    from services.webui.workstation import register_workstation
+    register_workstation(app, pvi, host, PreviewError)
+    capacity = asyncio.Semaphore(12)
+
+    def models():
+        data = pvi.read("/api/tags/predictors?limit=200")
+        return [{"key": MODEL_KEYS.get(row["tagger_id"], row["tagger_id"]), **row} for row in data["items"]]
+
+    def active_models():
+        state = pvi.read("/api/tags/source-set-state")
+        context = pvi.read("/api/ingest/source-context")
+        if not state["valid"] or state["active_source_set_id"] != context["source_set_id"]:
+            raise PreviewError(409, "当前没有可用的活动发布。")
+        registry = {row["fingerprint"]: row for row in models()}
+        active = [{**member, **registry[member["fingerprint"]]} for member in context["members"]]
+        return state["projection_id"], context["source_set_id"], active
+
+    def fixed_scope(source, active):
+        matches = [model["source_id"] for model in active if model["key"] == source]
+        if source not in {"any", "all"} and len(matches) != 1:
+            raise PreviewError(409, "所选模型没有唯一的活动发布。")
+        return matches[0] if matches else source
+
+    def resolve(value, active):
+        match = pvi.read("/api/tags/resolve-name?" + urlencode({"alias": value}))
+        if match["status"] == "AMBIGUOUS":
+            names = "、".join(item["concept"]["slug"] for item in match["matches"])
+            raise PreviewError(422, f"「{value}」有歧义，请选择具体原词：{names}。")
+        if match["status"] in {"RESOLVED", "RAW_RESOLVED"}:
+            return "tag", value
+        targets = set()
+        for model in active:
+            result = pvi.read(
+                f"/api/tags/predictors/{model['fingerprint']}/catalogue?"
+                + urlencode({"q": value, "exact": "true", "match_names": "true", "limit": 200})
+            )
+            targets.update(row["raw_tag"] for row in result["items"])
+        literal = sorted(raw for raw in targets if raw.casefold() == value.casefold())
+        if len(literal) == 1:
+            return "raw_tag", literal[0]
+        if len(targets) == 1:
+            return "raw_tag", targets.pop()
+        if targets:
+            raise PreviewError(422, f"「{value}」对应多个原词，请选择：" + "、".join(sorted(targets)))
+        raise PreviewError(422, f"没有登记标签「{value}」。请修改输入或查词表。")
+
+    def search_rule(query, source, terms, mode, browse_filters=None, tag_status=None):
+        conditions = parse_terms(query, terms)
+        uses_sources = bool(conditions or tag_status in {'ready','not_ready'} or (tag_status and source in {'wd','pixai'}))
+        active = active_models()[2] if uses_sources else []
+        fixed = fixed_scope(source, active) if uses_sources else source
+        source_ids = [fixed] if uses_sources and source not in {"any", "all"} else []
+        lookup_models = [m for m in active if not source_ids or m["source_id"] in source_ids]
+        filter_query = expression(conditions, mode, lambda value: resolve(value, lookup_models))
+        return {
+            "filters": browse_filters if browse_filters is not None else catalog_filters(),
+            "filter_query": filter_query,
+            "label_scope": "PREDICTED" if source == "all" else "EFFECTIVE",
+            "query_schema_version": 3,
+            **({"tag_status": tag_status} if tag_status else {}),
+            "prediction_scope": {
+                "selection": "FIXED_SOURCES" if source_ids else "ALL_ACTIVE",
+                "source_ids": source_ids,
+                "support": "ALL" if source == "all" else "ANY",
+            },
+        }
+
+    def read_page(rule, snapshot, offset=0, *, clamp=False):
+        if not 0 <= offset <= MAX_CATALOG_OFFSET or offset % PAGE_SIZE:
+            raise PreviewError(422, "分页位置无效。")
+        page = pvi.read("/api/browse/query", {**rule, "limit": PAGE_SIZE, "page_offset": offset})
+        identity = query_identity(page, rule)
+        if snapshot and snapshot != identity:
+            raise PreviewError(409, "查询快照已变化，请从第一页重新搜索。")
+        if not clamp and page["page_offset"] != offset:
+            raise PreviewError(404, "该页已不存在。")
+        return page, identity
+
+    def asset(aid):
+        result = pvi.read(f"/api/assets/{aid}")
+        enabled = libraries()
+        files = [file for file in result["files"] if file["enabled"] and file["library_id"] in enabled
+                 and file["status"] == "AVAILABLE"]
+        if result["hidden"] or not files:
+            raise PreviewError(404, "图像不在当前图库。")
+        return result, files[0]
+
+    def error_response(status, message, code=None):
+        body = {"name": "PviPreviewError", "description": message}
+        if status == 409 and code in {"QUERY_CONTEXT_CHANGED", "HOME_VIEW_STALE"}:
+            body["code"] = code
+        return JSONResponse(body, status_code=status)
+
+    @app.exception_handler(PreviewError)
+    async def preview_error(_request, exc):
+        return error_response(exc.status, exc.message, exc.code)
+
+    @app.middleware("http")
+    async def browser_session(request: BrowserRequest, call_next):
+        if request.headers.get("host") != host:
+            return error_response(403, "请使用 PVI 的本机地址。")
+        site = request.headers.get("sec-fetch-site", "none")
+        protected = request.url.path.startswith(("/api/", "/media/"))
+        if protected and (
+            site not in {"none", "same-origin"}
+            or not secrets.compare_digest(request.cookies.get(cookie, ""), session)
+        ):
+            return error_response(401, "会话无效，请重新打开项目。")
+        if protected:
+            async with capacity:
+                response = await call_next(request)
+        else:
+            response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+        )
+        if (
+            launch_token is None
+            and response.headers.get("content-type", "").startswith("text/html")
+            and response.status_code == 200
+            and site in {"none", "same-origin"}
+            and request.headers.get("sec-fetch-mode") == "navigate"
+            and request.headers.get("sec-fetch-dest") == "document"
+        ):
+            response.set_cookie(cookie, session, httponly=True, samesite="strict")
+        return response
+
+    @app.post("/ui-session")
+    def unlock(request: BrowserRequest):
+        if (launch_token is None or request.headers.get("origin") != f"http://{host}"
+                or not secrets.compare_digest(request.headers.get("authorization", "").encode(),
+                                              ("Bearer " + launch_token).encode())):
+            return error_response(403, "请重新打开项目以建立会话。")
+        response = Response(status_code=204)
+        response.set_cookie(cookie, session, httponly=True, samesite="strict")
+        return response
+
+    @app.get("/api/pvi/people")
+    def people(mode: str="standard", face: str="", after: int = -1, page_version: str = ""):
+        return pvi.read("/api/people?" + urlencode(dict(mode=mode, face=face, after=after, page_version=page_version)))
+
+    @app.get("/api/pvi/people-neighbors")
+    def people_neighbors(face: str, limit: int = 32):
+        return pvi.read("/api/people/neighbors?" + urlencode(dict(face=face, limit=limit)))
+
+    @app.get("/api/pvi/portrait/{face}")
+    def portrait(face: str):
+        if not re.fullmatch(r"[a-f0-9-]{36}-[0-9]+",face):
+            raise PreviewError(404,"人物不可用")
+        raw,mime=pvi.read("/api/people/portrait/"+face,image=True)
+        return Response(raw,media_type=mime)
+
+    @app.get("/api/pvi/people-preflight/{identity}")
+    def people_preflight(identity: UUID):
+        return pvi.read(f"/api/people/preflight/{identity}")
+
+    @app.get("/api/info")
+    def info():
+        return {
+            "config": {
+                "name": "PVI 本地图库",
+                "enableSafety": False,
+                "privileges": {
+                    "posts:list": "anonymous",
+                    "posts:view": "anonymous",
+                    "tags:list": "anonymous",
+                },
+            }
+        }
+
+    def home_rule(state):
+        filters = catalog_filters()
+        if state.library is not None and state.library not in libraries():
+            raise PreviewError(404, "图库未启用。")
+        scoped = {
+            **filters,
+            "sort": state.order if state.order != "tags" else "imported_desc",
+            "library_ids": [state.library] if state.library else filters["library_ids"],
+            "directory": state.directory,
+            "formats": [state.file_format] if state.file_format else [],
+            "min_width": state.min_width,
+            "min_bytes": state.min_bytes,
+            "people_group": state.people_group,
+            "people_version": state.people_version,
+            "recursive": state.recursive,
+            "imported_from": state.start,
+            "imported_before": state.before,
+            "imported_unknown": state.unknown,
+        }
+        clauses, tags, states = [], [], set()
+        try:
+            terms = HOME_TERMS.validate_json(state.terms) if state.terms else []
+            if len(terms) > 12:
+                raise ValueError("too many clauses")
+            for term in terms:
+                if term.field in {"tag", "canonical", "raw_tag"}:
+                    tags.append(TagTerm(value=term.value, field=term.field, group=term.group).model_dump())
+                elif term.field == "tagged":
+                    if term.value not in {"yes", "no"}:
+                        raise ValueError("invalid tag status")
+                    states.add("ready" if (term.value == "yes") != (term.group == "exclude") else "not_ready")
+                else:
+                    clauses.append(
+                        CatalogClause(
+                            field=term.field,
+                            value=term.value,
+                            exclude=term.group == "exclude",
+                            start=term.start,
+                            before=term.before,
+                        ).model_dump(mode="json")
+                    )
+            if len(states) > 1:
+                raise PreviewError(422, "已打标与未打标筛选冲突，请移除一项。")
+        except ValueError:
+            raise PreviewError(422, "筛选条件无效，请核对命令模板（最多十二项）。") from None
+        if clauses:
+            scoped["catalog_clauses"] = clauses
+        rule = search_rule("", state.source, json.dumps(tags), state.mode, scoped, next(iter(states), state.presence or None))
+        if states and state.presence:
+            rule["label_presence"] = state.presence
+        if state.order == "tags":
+            rule["order_by_tags"] = True
+            if state.source not in {"any", "all"}:
+                rule["prediction_scope"].update(
+                    selection="FIXED_SOURCES", source_ids=[fixed_scope(state.source, active_models()[2])]
+                )
+        return rule
+
+    @app.get("/api/pvi/collection-progress")
+    def collection_progress():
+        return pvi.read("/api/collections/progress")
+
+    @app.get("/api/pvi/libraries")
+    def preview_libraries():
+        return {"items": [{"id": identity, "name": name} for identity, name in libraries().items()]}
+
+    @app.get("/api/pvi/directories")
+    def preview_directories(library: str, directory: str = "", q: str = "", cursor: str = ""):
+        if library not in libraries():
+            raise PreviewError(404, "图库未启用。")
+        params = {"library_id": library, "directory": directory, "q": q, "limit": 75}
+        if cursor:
+            params["cursor"] = cursor
+        return pvi.read("/api/browse/directories?" + urlencode(params))
+
+    @app.get("/api/pvi/library-items")
+    def home_items(state: str = "", home_view: str | None = Query(None, max_length=160)):
+        current = home_state(state)
+        if current.tab != "mine":
+            rule = home_rule(current)
+            if current.people_group:
+                page, _ = read_page(rule, "", current.offset, clamp=True)
+            else:
+                target = "/api/browse/home"
+                expected = home_view or current.browse_version
+                if expected:
+                    target += "?" + urlencode({"view": expected})
+                page = pvi.read(target, {**rule, "limit": PAGE_SIZE, "page_offset": current.offset})
+            return {
+                "offset": page["page_offset"],
+                "total_count": page["total_count"],
+                "limit": PAGE_SIZE,
+                "unknown": page.get("query_unknown_count", 0),
+                "library_name": libraries().get(current.library) if current.library else None,
+                "items": [post_record(row) for row in page["items"]],
+                "home_view": page.get("home_view"),
+            }
+        params = {"view": current.view, "sort": current.sort, "limit": PAGE_SIZE}
+        for key, value in (
+            ("rating", current.rating),
+            ("start", current.history_start),
+            ("before", current.history_before),
+        ):
+            if value is not None:
+                params[key] = value
+        page = pvi.read("/api/browse/personal?" + urlencode({**params, "page_offset": current.offset}))
+        return {
+            "offset": page["page_offset"],
+            "limit": PAGE_SIZE,
+            "total_count": page["total_count"],
+            "items": [
+                {
+                    **item,
+                    "id": item["asset_id"],
+                    "displayName": item["display_name"],
+                    "thumbnailUrl": f"/media/{item['asset_id']}/thumbnail",
+                }
+                for item in page["items"]
+            ],
+        }
+
+    def posts_rule(query, source, terms, mode, sort):
+        rule = search_rule(query, source, terms, mode)
+        if sort == "tags":
+            rule["order_by_tags"] = True
+            if not parse_terms(query, terms) and source in {"wd", "pixai"}:
+                sid = fixed_scope(source, active_models()[2])
+                rule["prediction_scope"].update(selection="FIXED_SOURCES", source_ids=[sid])
+        else:
+            rule["filters"] = {**rule["filters"], "sort": sort}
+        return rule
+
+    @app.get("/api/posts")
+    def posts(
+        query: str = "",
+        source: Source = "any",
+        offset: int = 0,
+        snapshot: str = "",
+        terms: str = "",
+        mode: Literal["AND", "OR"] = "AND",
+        sort: PostSort = "imported_desc",
+    ):
+        page, identity = read_page(posts_rule(query, source, terms, mode, sort), snapshot, offset)
+        return {
+            "total": page["total_count"],
+            "offset": offset,
+            "limit": PAGE_SIZE,
+            "snapshot": identity,
+            "projection": page.get("projection_version"),
+            "sourceSet": page.get("source_set_id"),
+            "aliasRevision": page.get("tag_aliases_revision"),
+            "unknown": page.get("query_unknown_count", 0),
+            "expression": page["canonical_text"],
+            "results": [post_record(item) for item in page["items"]],
+        }
+
+    @app.get("/api/post/{aid}")
+    def post(aid: UUID):
+        detail, file = asset(aid)
+        return post_record(detail, file["size"])
+
+    @app.get("/api/pvi/feedback/{aid}")
+    def read_feedback(aid: UUID):
+        asset(aid)
+        return pvi.read(f"/api/assets/{aid}/feedback")
+
+    @app.post("/api/pvi/feedback/{aid}")
+    def write_feedback(aid: UUID, change: FeedbackChange, request: BrowserRequest):
+        if request.headers.get("origin") != f"http://{host}":
+            raise PreviewError(403, "仅本机图库页面可以修改个人状态。")
+        try:
+            key = str(UUID(request.headers.get("idempotency-key", "")))
+        except ValueError:
+            raise PreviewError(422, "请求标识无效。") from None
+        asset(aid)
+        return pvi.read(f"/api/assets/{aid}/feedback", change.model_dump(exclude_unset=True), operation=key)
+
+    @app.get("/api/post/{aid}/around")
+    def around(
+        aid: UUID,
+        query: str = "",
+        source: Source = "any",
+        snapshot: str = "",
+        terms: str = "",
+        mode: Literal["AND", "OR"] = "AND",
+        home: str = "",
+        sort: PostSort = "imported_desc",
+    ):
+        state = home_state(home) if home else None
+        if state and state.tab == "mine":
+            asset(aid)
+            return {"prev": None, "next": None}
+        rule = home_rule(state) if state else posts_rule(query, source, terms, mode, sort)
+        page, _ = read_page(rule, snapshot)
+        origin = {"kind": "CATALOG", "filters": rule["filters"]}
+        if rule["filter_query"] or rule.get("tag_status") or rule.get("order_by_tags"):
+            origin = {
+                "kind": "QUERY",
+                **rule,
+                "expected_projection_id": page["projection_version"],
+                "expected_source_set_id": page["source_set_id"],
+                "expected_tag_aliases_revision": page.get("tag_aliases_revision"),
+            }
+        result = pvi.read(
+            "/api/browse/navigation",
+            {"version": 1, "action": "OPEN", "origin": origin, "current_asset_id": str(aid)},
+        )
+        read_page(rule, snapshot or query_identity(page, rule))
+        return {
+            "prev": {"id": result["previous"]["asset_id"]} if result["previous"] else None,
+            "next": {"id": result["next"]["asset_id"]} if result["next"] else None,
+            "projection": page.get("projection_version"),
+            "sourceSet": page.get("source_set_id"),
+        }
+
+    @app.get("/api/pvi/published/{aid}")
+    def published(aid: UUID, projection: str | None = None):
+        asset(aid)
+        current, source_set, active = active_models()
+        if projection and current != projection:
+            raise PreviewError(409, "图片的发布投影已变化，请重新搜索。")
+        result = pvi.read(f"/api/browse/assets/{aid}/published-tags?" + urlencode({"projection_id": current}))
+        if result["source_set_id"] != source_set:
+            raise PreviewError(409, "活动来源已变化，请重新搜索。")
+        names = {item["source_id"]: item["key"] for item in active}
+        return {**result, "models": names}
+
+    @app.get("/api/pvi/home-view")
+    def home_view_state(view: str = Query(..., max_length=160)):
+        return pvi.read("/api/browse/home-view?" + urlencode({"view": view}))
+
+    @app.get("/api/pvi/tag-index")
+    def tag_index(
+        source: Source = "any",
+        q: str = "",
+        cursor: str | None = None,
+        asset_id: UUID | None = None,
+        projection: str | None = None,
+        alias: int | None = None,
+        home_view: str | None = Query(None, max_length=160),
+    ):
+        if asset_id:
+            asset(asset_id)
+        current, _, active = active_models()
+        if projection and current != projection:
+            raise PreviewError(409, "发布投影已变化，请重新搜索。")
+        params = {"source": fixed_scope(source, active), "projection_id": current, "q": q}
+        if home_view:
+            params["home_view"] = home_view
+        if asset_id:
+            params["asset_id"] = str(asset_id)
+        if cursor:
+            params["cursor"] = cursor
+        result = pvi.read("/api/browse/tag-index?" + urlencode(params))
+        if alias is not None and result["alias_revision"] != alias:
+            raise PreviewError(409, "别名已变化，请重新搜索。")
+        return {**result, "models": {item["source_id"]: item["key"] for item in active}}
+
+    @app.get("/api/pvi/models")
+    def catalogue_models():
+        return {"items": models()}
+
+    @app.get("/api/pvi/catalogue")
+    def catalogue(model: str, q: str = "", category: str = "", cursor: str | None = None, limit: int = 100, exact: bool = False):
+        entry = next((row for row in models() if row["fingerprint"] == model), None)
+        if not entry or not 1 <= limit <= 200 or len(q) > 128:
+            raise PreviewError(422, "词表模型或查询条件无效。")
+        params = {"match_names": "true", "include_hits": "true", "sort": "hits", "limit": limit, "q": q}
+        if exact:
+            params["exact"] = "true"
+        if category:
+            params["category"] = category
+        if cursor:
+            params["cursor"] = cursor
+        return pvi.read(f"/api/tags/predictors/{model}/catalogue?" + urlencode(params))
+
+    @app.get("/media/{aid}/{variant}")
+    def media(aid: UUID, variant: Literal["thumbnail", "original"]):
+        if variant == "thumbnail":
+            asset(aid)
+            raw, mime = pvi.read(f"/api/assets/{aid}/thumbnail", image=True)
+        else:
+            result = pvi.read(
+                "/api/browse/navigation",
+                {
+                    "version": 1,
+                    "action": "OPEN",
+                    "origin": {"kind": "CATALOG", "filters": catalog_filters()},
+                    "current_asset_id": str(aid),
+                },
+            )
+            params = urlencode({"ticket": result["current"]["media_ticket"], "variant": "original"})
+            raw, mime = pvi.read(f"/api/browse/media?{params}", image=True)
+        return Response(raw, media_type=mime)
+
+    @app.get("/{path:path}")
+    def client(path: str, request: BrowserRequest):
+        if path == "session.js":
+            return FileResponse(Path(__file__).with_name("session.js"), media_type="text/javascript")
+        if path.split("/", 1)[0] in {"albums", "annotations", "evaluation"} or path.startswith("browse/selections/"):
+            return Response('<meta charset="utf-8"><p>此旧版页面已退役。</p><a href="/">返回图库</a>',
+                            status_code=410, media_type="text/html")
+        if path in ("browse", "search", "tag-preview", "tag-browse-preview", "index.html", "index.htm"):
+            return RedirectResponse("/")
+        if path == "tags" or re.fullmatch(r"tags/[a-z_]+=.+", path):
+            return RedirectResponse("/?"+urlencode({"state":json.dumps({"tab":"tags"})}))
+        if path == "imports":
+            return RedirectResponse("/setting")
+        if path == "jobs" or path.startswith(("imports/", "jobs/")):
+            return RedirectResponse("/?"+urlencode({"state":json.dumps({"tab":"tags"})}))
+        asset_link = re.fullmatch(r"assets/([0-9a-fA-F-]{36})", path)
+        if asset_link:
+            return RedirectResponse("/post/" + asset_link[1])
+        if path == "posts" or path.startswith("posts/"):
+            raw = request.scope["raw_path"].decode("ascii").partition("/posts/")[2]
+            params = {
+                key: unquote(value)
+                for entry in raw.split(";")
+                for key, sep, value in [entry.partition("=")]
+                if sep
+            }
+            state = {k: params[k] for k in ("terms", "source", "mode", "offset") if k in params}
+            if params.get("query") and not state.get("terms"):
+                state["terms"] = json.dumps([{"value": params["query"], "field": "tag", "group": "include"}])
+            if "sort" in params:
+                state["order"] = params["sort"]
+            return RedirectResponse("/?" + urlencode({"state": json.dumps(state)}) if state else "/")
+        if path == "library" or path.startswith("library/"):
+            state = request.query_params.get("state")
+            if path.startswith("library/state="):
+                state = path.removeprefix("library/state=")
+            return RedirectResponse("/?" + urlencode({"state": state}) if state else "/")
+        if (
+            path == ""
+            or path == "setting"
+            or re.fullmatch(r"post/[0-9a-f-]{36}(/[a-z_]+=.+)?", path)
+        ):
+            if not (dist / "index.htm").is_file():
+                return error_response(503, "缺少 Szurubooru 客户端构建。")
+            if launch_token and not secrets.compare_digest(request.cookies.get(cookie, ""), session):
+                return FileResponse(Path(__file__).with_name("session.htm"), media_type="text/html")
+            return FileResponse(dist / "index.htm")
+        file = (dist / path).resolve()
+        if not file.is_relative_to(dist) or not file.is_file():
+            return Response(status_code=404)
+        return FileResponse(file)
+
+    return app
+
+
