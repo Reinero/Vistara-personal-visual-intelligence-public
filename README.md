@@ -12,6 +12,22 @@ Personal Visual Intelligence（PVI）是面向个人插画收藏的本地图库�
 
 ## 在 Windows 上运行
 
+在 Windows x64 上克隆仓库后，双击 [Install-PVI.cmd](Install-PVI.cmd)：
+
+```powershell
+git clone https://github.com/Reinero/personal-visual-intelligence-public.git
+cd personal-visual-intelligence-public
+.\Install-PVI.cmd
+```
+
+安装脚本在当前用户目录准备 uv 和 Python 3.11，安装 PVI 依赖，下载并校验约 710 MB 的 WD 和人物模型，为新建默认图库启用 WD，然后打开 PVI。重新运行会验证并复用已有的正确权重。已有图库和手动模型配置会继续使用原配置。
+
+ONNX Runtime 依赖 [Microsoft Visual C++ x64 运行库](https://onnxruntime.ai/docs/install/#requirements)。系统缺少该运行库时，脚本会校验微软安装程序的签名，再由 Windows 请求管理员授权。PVI 和模型本身安装在当前用户目录。
+
+打开后到 **Setting** 添加图片文件夹。入库结束后，在 **Home → 标签** 选择 WD 并扫描，在 **Home → 人物** 选择合集并扫描。两种扫描在 CPU 上运行。以后可用 `.\.venv\Scripts\python.exe .` 打开 PVI，也可在 Windows 已关联 `.pyw` 文件时双击 `PVI.pyw`。
+
+### 仅安装基础图库
+
 安装 Python 3.11 和 [uv](https://docs.astral.sh/uv/)。在 PowerShell 中克隆仓库、安装依赖并启动：
 
 ```powershell

@@ -1,0 +1,170 @@
+param([switch]$Launch)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1')
+Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Archive/Microsoft.PowerShell.Archive.psd1')
+Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
+$repo = Split-Path -Parent $PSScriptRoot
+$root = Join-Path $env:LOCALAPPDATA 'PVI-models'
+$pythonVersion = (Get-Content -Raw -LiteralPath (Join-Path $repo '.python-version')).Trim()
+$environment = Join-Path $repo '.venv'
+
+function Invoke-Checked($program, [string[]]$arguments) {
+    & $program @arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "$program $($arguments[0]) failed (exit $LASTEXITCODE)."
+    }
+}
+
+function Test-Hash($path, $digest) {
+    (Test-Path -LiteralPath $path -PathType Leaf) -and
+        ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $digest)
+}
+
+function Test-ManagedConfig($path) {
+    $stamp = "$path.pvi-managed"
+    (Test-Path -LiteralPath $stamp -PathType Leaf) -and
+        (Test-Hash $path ([string](Get-Content -LiteralPath $stamp -Raw)).Trim())
+}
+
+function Save-ManagedConfigHash($path) {
+    (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash | Set-Content -LiteralPath "$path.pvi-managed" -Encoding ascii
+}
+
+function Receive-Verified($url, $path, $digest) {
+    if (Test-Hash $path $digest) { return }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+    $partial = "$path.$([guid]::NewGuid()).part"
+    Write-Host "Downloading $(Split-Path -Leaf $path)..."
+    try {
+        Invoke-Checked 'curl.exe' @('--fail', '--location', '--progress-bar', '--show-error',
+            '--connect-timeout', '30', '--max-time', '900', '--retry', '3', '--output', $partial, $url)
+        if (!(Test-Hash $partial $digest)) { throw "SHA-256 mismatch: $url" }
+        Move-Item -LiteralPath $partial -Destination $path -Force
+    } finally {
+        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial }
+    }
+}
+
+function Get-Uv {
+    $tools = Join-Path $root 'tools/uv-0.8.14'
+    $archive = Join-Path $tools 'uv-x86_64-pc-windows-msvc.zip'
+    Receive-Verified 'https://github.com/astral-sh/uv/releases/download/0.8.14/uv-x86_64-pc-windows-msvc.zip' `
+        $archive '3f68ab95d2856e6b238e0e3f4255a723ccdc2cf1d4b8e53f5a4f5a47b645dc72'
+    Expand-Archive -LiteralPath $archive -DestinationPath $tools -Force
+    Join-Path $tools 'uv.exe'
+}
+
+function Confirm-OnnxRuntime($python) {
+    & $python -c 'import onnxruntime'
+    if ($LASTEXITCODE -eq 0) { return }
+
+    $runtime = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' `
+        -ErrorAction SilentlyContinue
+    if ($runtime -and $runtime.Installed -eq 1) {
+        throw 'ONNX Runtime could not load. Repair or update the Microsoft Visual C++ x64 runtime, then retry.'
+    }
+    $installer = Join-Path $root "tools/VC_redist.x64.$([guid]::NewGuid()).exe"
+    Write-Host 'Installing the required Microsoft Visual C++ x64 runtime. Windows may request administrator approval.'
+    try {
+        Invoke-Checked 'curl.exe' @('--fail', '--location', '--silent', '--show-error', '--retry', '3',
+            '--output', $installer, 'https://aka.ms/vs/17/release/vc_redist.x64.exe')
+        $signature = Get-AuthenticodeSignature -FilePath $installer
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'Microsoft Corporation') {
+            throw 'Could not verify the Microsoft signature on the Visual C++ runtime installer.'
+        }
+        $result = Start-Process -FilePath $installer -ArgumentList '/install', '/quiet', '/norestart' `
+            -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+        if ($result.ExitCode -eq 3010 -or $result.ExitCode -eq 1641) {
+            throw 'The Microsoft runtime requires a Windows restart. Restart, then run Install-PVI.cmd again.'
+        }
+        if ($result.ExitCode -ne 0) { throw "Microsoft Visual C++ install failed (exit $($result.ExitCode))." }
+        Invoke-Checked $python @('-c', 'import onnxruntime')
+    } finally {
+        if (Test-Path -LiteralPath $installer) { Remove-Item -LiteralPath $installer }
+    }
+}
+
+function Install-Tagger($python) {
+    $target = Join-Path $root 'tags/models.json'
+    if ($env:PVI_INSTALLED_TAG_MODELS) { $target = $env:PVI_INSTALLED_TAG_MODELS }
+    if ((Test-Path -LiteralPath $target) -and !(Test-ManagedConfig $target)) {
+        Write-Host 'Using the existing tagger configuration.'
+        return
+    }
+    $manifestFile = Join-Path $repo 'configs/wd-swinv2.example.json'
+    $manifest = Get-Content -LiteralPath $manifestFile -Raw | ConvertFrom-Json
+    $folder = Join-Path $root 'tags/wd-swinv2'
+    $url = "https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/resolve/$($manifest.revision)"
+    foreach ($asset in @($manifest.weights, $manifest.labels)) {
+        Receive-Verified "$url/$($asset.path)?download=true" (Join-Path $folder $asset.path) $asset.sha256
+    }
+    $manifestPath = Join-Path $folder 'manifest.json'
+    Copy-Item -LiteralPath $manifestFile -Destination $manifestPath -Force
+    Invoke-Checked $python @('-m', 'scripts.initialize_windows_models', 'tagger-config', $target, $manifestPath)
+    Save-ManagedConfigHash $target
+}
+
+function Install-People($uv) {
+    $target = Join-Path $root 'people/runtime.json'
+    if ($env:PVI_PEOPLE_CONFIG) { $target = $env:PVI_PEOPLE_CONFIG }
+    if ((Test-Path -LiteralPath $target) -and !(Test-ManagedConfig $target)) {
+        Write-Host 'Using the existing people configuration.'
+        return
+    }
+    $folder = Join-Path $root 'people'
+    $weights = Join-Path $folder 'weights'
+    $face = Join-Path $weights 'face_detect_v1.4_s/model.onnx'
+    $ccip = 'https://huggingface.co/deepghs/ccip_onnx/resolve/eb2acdd29af1703388d3d0c04221add322bc9110/ccip-caformer-24-randaug-pruned'
+    Receive-Verified 'https://huggingface.co/deepghs/anime_face_detection/resolve/784dc4c0bb692351ddcdbe6131a050b17d3025d5/face_detect_v1.4_s/model.onnx?download=true' `
+        $face '403b5bc93b6ff789b7d183418df4a1364049bac00c24acd927604a7ff6891483'
+    Receive-Verified 'https://huggingface.co/deepghs/anime_person_detection/resolve/e39c744c22432ad01f91dd254fe2b02c8d878b8c/person_detect_v1.3_s/model.onnx?download=true' `
+        (Join-Path $weights 'anime_person_detection/model.onnx') '6da88929438cd442e31e45ff4f934dd2d7eb9cf7a423c22885d650ee52550f90'
+    Receive-Verified "$ccip/model_feat.onnx?download=true" (Join-Path $weights 'ccip_onnx/model_feat.onnx') `
+        '4ea118d16496274f4f6e08d3afc768cc592389e8f7f32f8732ce2215c228ac5f'
+    Receive-Verified "$ccip/model_metrics.onnx?download=true" (Join-Path $weights 'ccip_onnx/model_metrics.onnx') `
+        '7e4646fdfbe369ad485b227ec47ac4092c98b8deef3af44e19fdbd8ba7bc25c1'
+
+    $peopleEnv = Join-Path $folder '.venv'
+    $peoplePython = Join-Path $peopleEnv 'Scripts/python.exe'
+    if (!(Test-Path -LiteralPath $peoplePython)) {
+        Invoke-Checked $uv @('venv', '--python', $pythonVersion, '--managed-python', $peopleEnv)
+    }
+    Invoke-Checked $uv @('pip', 'install', '--python', $peoplePython, 'numpy==1.26.4', 'scipy==1.17.1',
+        'scikit-learn==1.7.2', 'Pillow==13.0.0', 'onnxruntime==1.32.0')
+    Invoke-Checked $peoplePython @('-c', 'import onnxruntime, scipy, sklearn')
+    Invoke-Checked $peoplePython @('-m', 'pvi_core.people.configure', '--weights', $weights, '--face', $face)
+    Save-ManagedConfigHash $target
+}
+
+if ([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
+    throw 'The installer supports x64 Windows. Use a 64-bit Windows PowerShell session.'
+}
+
+Push-Location -LiteralPath $repo
+$previousEnvironment = $env:UV_PROJECT_ENVIRONMENT
+try {
+    $env:UV_PROJECT_ENVIRONMENT = $environment
+    New-Item -ItemType Directory -Force -Path $root | Out-Null
+    $lock = [IO.File]::Open((Join-Path $root 'windows-install.lock'), 'OpenOrCreate', 'Write', 'None')
+    try {
+        $uv = Get-Uv
+        Write-Host 'Installing the PVI Python runtime...'
+        Invoke-Checked $uv @('python', 'install', $pythonVersion, '--no-bin', '--no-registry')
+        Invoke-Checked $uv @('sync', '--locked', '--python', $pythonVersion, '--managed-python',
+            '--no-dev', '--extra', 'tagger', '--inexact')
+        $python = Join-Path $environment 'Scripts/python.exe'
+        Confirm-OnnxRuntime $python
+        Install-Tagger $python
+        Install-People $uv
+        Invoke-Checked $python @('-m', 'scripts.initialize_windows_models', 'default-library')
+    } finally {
+        $lock.Dispose()
+    }
+    Write-Host 'PVI installation complete.'
+    if ($Launch) { Invoke-Checked $python @('.') }
+} finally {
+    $env:UV_PROJECT_ENVIRONMENT = $previousEnvironment
+    Pop-Location
+}
