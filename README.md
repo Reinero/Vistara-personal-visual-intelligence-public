@@ -12,6 +12,12 @@ Personal Visual Intelligence（PVI）是面向个人插画收藏的本地图库�
 
 ## 在 Windows 上运行
 
+从 [GitHub Releases](https://github.com/Reinero/personal-visual-intelligence-public/releases/latest) 下载 **PVI-0.1.0-windows-x64-setup.exe**，双击安装。安装过程需要联网，首次会下载约 710 MB 模型。安装完成后可在 Windows 开始菜单搜索 **Personal Visual Intelligence**。
+
+安装包适用于 Windows 10／11 x64。应用安装在 `%LOCALAPPDATA%\Programs\PVI` 下，图库和模型分别保存在 `%LOCALAPPDATA%\PVI` 和 `%LOCALAPPDATA%\PVI-models`。GitHub Release 同时提供安装包的 SHA-256 校验文件。
+
+### 从源码安装
+
 在 Windows x64 上克隆仓库后，双击 [Install-PVI.cmd](Install-PVI.cmd)：
 
 ```powershell
@@ -94,6 +100,8 @@ uv pip install --python $peoplePython 'numpy==1.26.4' 'scipy==1.17.1' 'scikit-le
 从 **Home → 人物** 扫描小合集，查看候选组并手动命名。功能面向动漫插画，按外观相似度分组。遮挡、画风变化或长相相似的不同角色都可能造成漏检、误分或合并。
 
 ## 开发与维护
+
+维护者可在 Windows 上对提交后的源码运行 `.\scripts\build_windows_release.ps1`，在 `dist` 目录生成安装包和校验文件。
 
 ```powershell
 uv sync --locked --python 3.11

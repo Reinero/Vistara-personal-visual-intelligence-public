@@ -1,4 +1,4 @@
-param([switch]$Launch)
+param([switch]$Launch, [string]$LogPath)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -142,6 +142,7 @@ if ([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne
     throw 'The installer supports x64 Windows. Use a 64-bit Windows PowerShell session.'
 }
 
+if ($LogPath) { Start-Transcript -LiteralPath $LogPath | Out-Null }
 Push-Location -LiteralPath $repo
 $previousEnvironment = $env:UV_PROJECT_ENVIRONMENT
 try {
@@ -167,4 +168,5 @@ try {
 } finally {
     $env:UV_PROJECT_ENVIRONMENT = $previousEnvironment
     Pop-Location
+    if ($LogPath) { Stop-Transcript | Out-Null }
 }
