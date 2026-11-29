@@ -19,6 +19,7 @@ from filelock import FileLock, Timeout
 from PIL import Image, features
 
 from pvi_core.assets import jpeg_preview, raster
+from pvi_core.assets.external_decode_cache import model_decode_cache
 from pvi_core.kernel.model_inputs import validate_evidence
 from pvi_core.kernel.tag_types import canonical, checksum, require
 from pvi_core.kernel.types import PVIError, uid
@@ -331,6 +332,10 @@ class ModelInputCache:
         return array, proof
 
     def get_or_prepare(self, raw, manifest, producer):
+        with model_decode_cache(self.root.parent):
+            return self._prepare(raw, manifest, producer)
+
+    def _prepare(self, raw, manifest, producer):
         identity, recipe = input_identity(raw, manifest)
         with _slots:
             if not self.enabled:

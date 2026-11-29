@@ -141,16 +141,16 @@ class ScopeFiles:
             }
             return (item, b"".join(chunks) if chunks is not None else None, after) if capture else item
 
-    def inspect_item(self, library, row, entry, check):
+    def inspect_item(self, library, row, entry, check, existing_thumbnail=None):
         root, root_id = self.root(library)
         require(root_id == row["root_identity"], "ROOT_POLICY_VIOLATION")
         if entry["size"] > INLINE_SOURCE_BYTES:
             with tempfile.TemporaryDirectory(prefix="pvi-scope-source-", dir=self.images.data_dir) as folder:
                 with (Path(folder) / "snapshot").open("xb") as output:
-                    return self.inspect_snapshot(row, entry, check, root, root_id, output)
-        return self.inspect_snapshot(row, entry, check, root, root_id, True)
+                    return self.inspect_snapshot(row, entry, check, root, root_id, output, existing_thumbnail)
+        return self.inspect_snapshot(row, entry, check, root, root_id, True, existing_thumbnail)
 
-    def inspect_snapshot(self, row, entry, check, root, root_id, capture):
+    def inspect_snapshot(self, row, entry, check, root, root_id, capture, existing_thumbnail=None):
         item, raw, stat_info = self.hash_file(
             root / entry["relative_path"], root, root_id, row["limits"]["max_bytes"], check, capture=capture
         )
@@ -162,7 +162,8 @@ class ScopeFiles:
             "FILE_CHANGED_SINCE_PREVIEW",
         )
         try:
-            return self.images.inspect_bytes(raw, stat_info, row.get("decode_limits"))
+            return self.images.inspect_verified(raw, stat_info, row.get("decode_limits"), digest=item["sha256"],
+                                                existing_thumbnail=existing_thumbnail, check=check)
         except PVIError as exc:
             if exc.code in {"ROOT_POLICY_VIOLATION", "PATH_UNREADABLE"}:
                 raise PVIError(

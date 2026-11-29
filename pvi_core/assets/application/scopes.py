@@ -93,7 +93,7 @@ class ScopePreparations:
         return self.records.get(tx, identity)
 
     def inspect_item(self, library, row, entry, check):
-        return self.files.inspect_item(library, row, entry, check)
+        return self.files.inspect_item(library, row, entry, check, self.assets.thumbnail_for_digest)
 
     def __init__(self, store, assets, jobs, records, files, data_dir, images):
         self.store, self.assets, self.jobs, self.records, self.files = store, assets, jobs, records, files

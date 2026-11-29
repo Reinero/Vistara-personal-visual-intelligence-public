@@ -254,10 +254,10 @@ class SQLAssets:
         self.store.bump(tx)
         return self.library(tx, library_id)
 
-    def compacted_thumbnail(self, tx, digest):
+    def thumbnail_for_digest(self, tx, digest):
         return tx.connection.execute(text("""
             SELECT format,width,height,phash,thumbnail_ref FROM assets
-            WHERE sha256=:sha AND retired_at IS NULL AND thumbnail_ref LIKE '%.webp'
+            WHERE sha256=:sha AND retired_at IS NULL
         """), {"sha": digest}).mappings().one_or_none()
 
     def record(self, tx, library_id, path, info, scan_id):

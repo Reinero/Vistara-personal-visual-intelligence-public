@@ -14,6 +14,7 @@ from typing import Literal
 
 from PIL import Image, UnidentifiedImageError
 
+from pvi_core.assets.external_decode_cache import decode_model_image
 from pvi_core.assets.jpeg_preview import LARGE_JPEG_MAX_SOURCE_PIXELS, open_preview_source
 from pvi_core.kernel.types import PVIError
 
@@ -175,7 +176,7 @@ def raster_source(raw, max_pixels, edge, *, analysis=False):
                 size = image.size
                 if image.getexif().get(274) in {5, 6, 7, 8}:
                     size = size[::-1]
-        rendered, size = _convert(raw, fmt, edge, max_pixels, size)
+        rendered, size = decode_model_image(_convert, raw, fmt, edge, max_pixels, size, source_digest)
         image = stack.enter_context(Image.open(BytesIO(rendered)))
         if image.width * image.height > max_pixels or max(image.size) > edge:
             raise PVIError("IMAGE_DECODE_FAILED", "派生图尺寸超出预算。", 422)

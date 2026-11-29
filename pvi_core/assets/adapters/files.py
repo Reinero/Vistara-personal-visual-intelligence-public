@@ -10,8 +10,16 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from pvi_core.assets.jpeg_preview import LARGE_JPEG_MAX_SOURCE_PIXELS
 from pvi_core.assets.public import ImageInfo
-from pvi_core.assets.raster import INLINE_SOURCE_BYTES, DiskRaster, raster_source, source_digest, source_size
+from pvi_core.assets.raster import (
+    INLINE_SOURCE_BYTES,
+    MODEL_PIXELS,
+    DiskRaster,
+    raster_source,
+    source_digest,
+    source_size,
+)
 from pvi_core.kernel.types import PVIError, uid
 from pvi_core.platform.file_safety import check_case_sensitive, has_link
 
@@ -193,24 +201,53 @@ class LocalImageFiles:
                 existing_thumbnail=None) -> ImageInfo:
         limits = self.limits.model_copy(update={"max_bytes": self.source_limit("ingest")})
         with self.processing_input(path, root, "ingest") as (data, info):
-            digest = None
-            if existing_thumbnail is not None:
-                digest = source_digest(data)
-                row = existing_thumbnail(digest)
-                ref = f"thumb-v1-{limits.thumbnail_size}/{digest}.webp"
-                if row and row["thumbnail_ref"] == ref and row["phash"]:
-                    try:
-                        with Image.open(io.BytesIO(self.thumbnail(ref))) as thumb:
-                            if thumb.format == "WEBP" and max(thumb.size) <= limits.thumbnail_size:
-                                thumb.load()
-                                return ImageInfo(digest, row["format"], row["width"], row["height"],
-                                                 row["phash"], info.st_size, info.st_mtime_ns, ref)
-                    except (PVIError, OSError, ValueError, Image.DecompressionBombError):
-                        pass
-            return self.inspect_bytes(data, info, limits, warm_display=warm_display,
-                                      defer_thumbnail=defer_thumbnail, verified_digest=digest)
+            if existing_thumbnail is None:
+                return self.inspect_bytes(data, info, limits, warm_display=warm_display,
+                                          defer_thumbnail=defer_thumbnail)
+            return self.inspect_verified(data, info, limits, digest=source_digest(data),
+                                         existing_thumbnail=existing_thumbnail, warm_display=warm_display,
+                                         defer_thumbnail=defer_thumbnail)
 
-    def inspect_bytes(self, data, info, limits=None, *, warm_display=True, defer_thumbnail=False, verified_digest=None):
+    def inspect_verified(self, data, info, limits, *, digest, existing_thumbnail, check=lambda _: None,
+                         warm_display=True, defer_thumbnail=False):
+        from pvi_core.platform.config import ImagesConfig
+
+        limits = self.limits if limits is None else ImagesConfig.model_validate(limits)
+        if source_size(data) > limits.max_bytes:
+            raise PVIError("FILE_TOO_LARGE", "File exceeds the configured byte limit", 422)
+        repair_thumbnail = False
+        if existing_thumbnail is not None:
+            row = existing_thumbnail(digest)
+            prefix = f"thumb-v1-{limits.thumbnail_size}/{digest}"
+            formats = {f"{prefix}.png": "PNG", f"{prefix}.webp": "WEBP"}
+            max_source_pixels = (limits.max_pixels if limits.max_pixels < MODEL_PIXELS
+                                 else LARGE_JPEG_MAX_SOURCE_PIXELS)
+            if (row and row["thumbnail_ref"] in formats and row["phash"]
+                    and 0 < row["width"] * row["height"] <= max_source_pixels):
+                ref = row["thumbnail_ref"]
+                try:
+                    with Image.open(io.BytesIO(self.thumbnail(ref))) as thumb:
+                        valid = thumb.format == formats[ref] and max(thumb.size) <= limits.thumbnail_size
+                        if valid:
+                            thumb.load()
+                except (PVIError, OSError, ValueError, Image.DecompressionBombError):
+                    valid = False
+                if valid:
+                    if warm_display and self.renditions.needs_repair(digest, "fit1600"):
+                        check(0)
+                        try:
+                            self.renditions.generate(data, digest, "fit1600", lambda: check(0))
+                        except (PVIError, OSError, ValueError):
+                            # Defer optional artwork; a cancellation still escapes here.
+                            check(0)
+                    return ImageInfo(digest, row["format"], row["width"], row["height"], row["phash"],
+                                     info.st_size, info.st_mtime_ns, ref)
+                repair_thumbnail = True
+        return self.inspect_bytes(data, info, limits, warm_display=warm_display, defer_thumbnail=defer_thumbnail,
+                                  verified_digest=digest, repair_thumbnail=repair_thumbnail)
+
+    def inspect_bytes(self, data, info, limits=None, *, warm_display=True, defer_thumbnail=False,
+                      verified_digest=None, repair_thumbnail=False):
         """Decode and derive metadata from the exact already-verified byte snapshot."""
         from pvi_core.platform.config import ImagesConfig
 
@@ -262,7 +299,9 @@ class LocalImageFiles:
                         with directory_guard(self.data_dir / "thumbnails"):
                             destination.parent.mkdir(exist_ok=True)
                         with directory_guard(destination.parent):
-                            if not destination.exists():
+                            if repair_thumbnail and has_link(destination):
+                                raise PVIError("CACHE_STORAGE_INVALID", "缩略图路径异常。", 409)
+                            if not destination.exists() or repair_thumbnail:
                                 temporary = destination.with_suffix(f".{uid()}.tmp")
                                 created = False
                                 try:

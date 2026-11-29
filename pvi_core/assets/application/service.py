@@ -174,13 +174,13 @@ class Assets:
 
     def inspect(self, path, root, *, warm_display=True, defer_thumbnail=False):
         if defer_thumbnail and not warm_display:
-            def existing_thumbnail(digest):
-                with self.store.read() as tx:
-                    return self.repository.compacted_thumbnail(tx, digest)
-
             return self.files.inspect(path, root, warm_display=False, defer_thumbnail=True,
-                                      existing_thumbnail=existing_thumbnail)
+                                      existing_thumbnail=self.thumbnail_for_digest)
         return self.files.inspect(path, root, warm_display=warm_display, defer_thumbnail=defer_thumbnail)
+
+    def thumbnail_for_digest(self, digest):
+        with self.store.read() as tx:
+            return self.repository.thumbnail_for_digest(tx, digest)
 
     def libraries(self, tx):
         return self.repository.libraries(tx)

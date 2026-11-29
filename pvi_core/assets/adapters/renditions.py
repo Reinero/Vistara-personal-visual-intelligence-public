@@ -74,6 +74,11 @@ class RenditionFiles:
         )
         return checksum({"asset_sha256": sha, "recipe": recipe(name)})
 
+    def needs_repair(self, sha, name):
+        # An absent manifest can mean an intentional eviction or a never-viewed asset.
+        manifest = self.root / (self.key(sha, name) + ".json")
+        return manifest.is_file() and self.metadata(sha, name)["state"] != "READY"
+
     def metadata(self, sha, name):
         key = self.key(sha, name)
         missing = {"recipe_id": name, "recipe_key": key, "state": "MISSING"}
