@@ -60,7 +60,7 @@ class IngestTagging:
                 self.jobs.finish(tx, job["job_id"], job["lease_token"], "CANCELLED")
                 return
         try:
-            self.preflight(context)
+            self.preflight(context, stopping=stopping)
         except PVIError as exc:
             with self.store.write() as tx:
                 active = self.jobs.guard(tx, job["job_id"], job["lease_token"])
@@ -68,7 +68,9 @@ class IngestTagging:
                     self.jobs.finish(tx, job["job_id"], job["lease_token"], "CANCELLED")
                 elif not stopping.is_set():
                     self.jobs.finish(tx, job["job_id"], job["lease_token"], "FAILED",
-                                     {"code": exc.code, "message": exc.message})
+                                     {"code": exc.code, "message": exc.message,
+                                      **{key: exc.details[key] for key in ("reason_code", "model_fingerprint")
+                                         if key in exc.details}})
             return
 
         def handoff(tx, batch):
@@ -77,7 +79,7 @@ class IngestTagging:
 
         self.scopes.run(job, stopping, on_ready=handoff)
 
-    def preflight(self, expected):
+    def preflight(self, expected, *, stopping=None):
         with self.store.read() as tx:
             require(self.matches(tx, expected, True), "SOURCE_CONTEXT_STALE")
             members = requested_members(expected)
@@ -90,7 +92,7 @@ class IngestTagging:
             for member, model, ready in zip(members, manifests, verified, strict=True):
                 try:
                     ready.result()
-                    decision = self.tagging.check_admission(model)
+                    decision = self.tagging.check_admission(model, stopping=stopping)
                     if decision is not None:
                         devices.append(
                             {

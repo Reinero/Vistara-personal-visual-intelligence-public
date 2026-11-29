@@ -13,26 +13,32 @@ internal static class WindowsSetup
     [STAThread]
     private static int Main(string[] args)
     {
-        bool quiet = args.Length == 1 && args[0] == "--quiet";
-        if (args.Length != 0 && !quiet) return 2;
-        if (!quiet && MessageBox.Show(
-            "为当前用户安装 Vistara-pvi 桌面应用与 Web 备用入口？首次安装需要联网准备 Python、WebView2 和模型。已有图库会保留。",
-            WindowsInstallState.Product, MessageBoxButtons.OKCancel, MessageBoxIcon.Question
-        ) != DialogResult.OK) return 0;
+        bool quiet = args.Length > 0 && args[0] == "--quiet";
+        string directory = quiet && args.Length == 3 && args[1] == "--install-dir" ? args[2] : null;
+        if (!(args.Length == 0 || (quiet && args.Length == 1) || directory != null)) return 2;
 
         if (!quiet)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            using (var window = new SetupProgress(Install))
+            try
             {
-                Application.Run(window);
-                return window.ExitCode;
+                using (var window = new SetupProgress(Install, new WindowsInstallState()))
+                {
+                    Application.Run(window);
+                    return window.ExitCode;
+                }
+            }
+            catch (Exception error)
+            {
+                MessageBox.Show(error.Message, "Vistara-pvi 安装失败");
+                return 1;
             }
         }
         try
         {
-            Install(true, (_, __) => { });
+            var state = directory == null ? new WindowsInstallState() : new WindowsInstallState(directory);
+            Install(state, true, (_, __) => { });
             return 0;
         }
         catch (Exception error)
@@ -42,13 +48,18 @@ internal static class WindowsSetup
         }
     }
 
-    private static WindowsInstallState Install(bool quiet, Action<string, string> progress)
+    private static WindowsInstallState Install(WindowsInstallState state, bool quiet, Action<string, string> progress)
     {
         progress("检查安装环境", null);
         if (!Environment.Is64BitOperatingSystem) throw new IOException("此安装包需要 Windows x64。");
-        var state = new WindowsInstallState();
         using (state.Lock())
         {
+            var current = new WindowsInstallState();
+            if (!String.Equals(current.Root, state.Root, StringComparison.OrdinalIgnoreCase))
+            {
+                if (current.Read()[0] != "")
+                    throw new IOException("已有安装。更新会沿用原安装目录。");
+            }
             Directory.CreateDirectory(state.Versions);
             string id = state.SelectInstallId(ReleaseIdentity.Version, ReleaseIdentity.Revision);
             var app = state.App(id);
@@ -63,7 +74,10 @@ internal static class WindowsSetup
             EnsureWebView(app, progress);
             if (!state.Ready(id))
             {
-                InstallRuntime(app, progress);
+                state.PreparePrivateRuntime();
+                state.RecordDependencyFiles(true);
+                try { InstallRuntime(app, state.PrivateRuntime, progress); }
+                finally { state.RecordDependencyFiles(false); }
                 progress("校验已安装环境", null);
                 WindowsInstallState.RecordEnvironment(app);
                 WindowsInstallState.ReplaceFile(Path.Combine(app, ".pvi-ready"),
@@ -86,9 +100,12 @@ internal static class WindowsSetup
     private static void InstallManager(WindowsInstallState state, string app)
     {
         string included = Path.Combine(app, WindowsInstallState.ManagerName);
-        WindowsInstallState.AssertPlain(state.Manager);
-        if (!File.Exists(state.Manager) || WindowsInstallState.Digest(state.Manager) != ReleaseIdentity.ManagerHash)
-            WindowsInstallState.ReplaceFile(state.Manager, path => File.Copy(included, path));
+        foreach (var localExe in new[] { state.Manager, Path.Combine(state.Root, WindowsInstallState.UninstallerName) })
+        {
+            WindowsInstallState.AssertPlain(localExe);
+            if (!File.Exists(localExe) || WindowsInstallState.Digest(localExe) != ReleaseIdentity.ManagerHash)
+                WindowsInstallState.ReplaceFile(localExe, path => File.Copy(included, path));
+        }
     }
 
     private static void InstallFiles(string parent, string app)
@@ -171,7 +188,7 @@ internal static class WindowsSetup
             throw new InvalidDataException("安装文件校验失败：" + Path.GetFileName(path));
     }
 
-    private static void InstallRuntime(string app, Action<string, string> progress)
+    private static void InstallRuntime(string app, string dependencies, Action<string, string> progress)
     {
         string powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
         string log = Path.Combine(app, "setup.log");
@@ -194,6 +211,8 @@ internal static class WindowsSetup
                 RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
+            process.StartInfo.EnvironmentVariables["UV_PYTHON_INSTALL_DIR"] = Path.Combine(dependencies, "python");
+            process.StartInfo.EnvironmentVariables["UV_CACHE_DIR"] = Path.Combine(dependencies, "cache");
             process.OutputDataReceived += (_, line) => {
                 if (line.Data == null) return;
                 if (!line.Data.StartsWith("PVI_SETUP|", StringComparison.Ordinal))

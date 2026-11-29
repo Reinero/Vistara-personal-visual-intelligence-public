@@ -981,9 +981,10 @@ def test_scan_request_receipt_replay_and_worker_handoff(dual, monkeypatch, tmp_p
     key = uid()
     original = c.ingest_tagging.preflight
     called = []
-    def track(context):
+    def track(context, *, stopping=None):
+        assert stopping is not None
         called.append(context)
-        return original(context)
+        return original(context, stopping=stopping)
     monkeypatch.setattr(c.ingest_tagging, "preflight", track)
     response, body = submit_scan_request(dual, key)
     assert response.status_code == 202, response.text
@@ -1015,8 +1016,9 @@ def test_scan_request_failed_preflight_releases_library(dual, monkeypatch):
     c, api, *_ = dual
     predict(dual)
     activate(dual)
-    def fail(_):
-        raise PVIError("MODEL_PROCESS_UNAVAILABLE", "模型预检失败", 503)
+    def fail(_, *, stopping=None):
+        assert stopping is not None
+        raise PVIError("MODEL_PROCESS_UNAVAILABLE", "模型预检失败", 503, reason_code="MODEL_CHECK_TIMEOUT")
     monkeypatch.setattr(c.ingest_tagging, "preflight", fail)
     response, body = submit_scan_request(dual, uid())
     assert response.status_code == 202
@@ -1024,6 +1026,7 @@ def test_scan_request_failed_preflight_releases_library(dual, monkeypatch):
     receipt = response.json()["requests"][0]
     prep = api.get("/api/ingest/preparations/"+receipt["preparation_id"]).json()
     assert prep["state"] == "FAILED" and prep["error"]["code"] == "MODEL_PROCESS_UNAVAILABLE"
+    assert prep["error"]["reason_code"] == "MODEL_CHECK_TIMEOUT"
     result = api.get("/api/ingest/workstation/batches").json()
     assert result["requests"][0]["state"] == "FAILED" and not result["items"]
     assert s1.post(api, "/api/ingest/scan-requests", body, uid()).status_code == 202
@@ -1049,7 +1052,8 @@ def test_scan_request_cancel_during_preflight_and_restart_during_discovery(dual,
     activate(dual)
     response, body = submit_scan_request(dual, uid())
     receipt = response.json()["requests"][0]
-    def cancel(_):
+    def cancel(_, *, stopping=None):
+        assert stopping is not None
         with c.store.write() as tx:
             c.jobs.cancel(tx, receipt["job_id"])
     monkeypatch.setattr(c.ingest_tagging, "preflight", cancel)
@@ -1061,7 +1065,7 @@ def test_scan_request_cancel_during_preflight_and_restart_during_discovery(dual,
     job = c.jobs.claim("previous-process")
     assert job["job_id"] == response.json()["requests"][0]["job_id"]
     stopping = Event()
-    monkeypatch.setattr(c.ingest_tagging, "preflight", lambda _: stopping.set())
+    monkeypatch.setattr(c.ingest_tagging, "preflight", lambda _, *, stopping: stopping.set())
     c.ingest_tagging.run_scan_request(job, stopping)
     assert api.get("/api/jobs/"+job["job_id"]).json()["state"] == "RUNNING"
     c.store.begin_epoch()

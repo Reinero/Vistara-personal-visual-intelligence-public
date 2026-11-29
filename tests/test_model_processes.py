@@ -100,3 +100,85 @@ input()
             if owner.poll() is None:
                 owner.kill()
                 owner.wait(timeout=5)
+
+def test_background_admission_uses_one_slow_child_and_reuses_input_only_once(monkeypatch):
+    from threading import Event
+
+    calls = []
+    elapsed = 0
+
+    def communicate(body, timeout):
+        nonlocal elapsed
+        calls.append((body, timeout))
+        elapsed += timeout
+        if elapsed < 16:
+            raise subprocess.TimeoutExpired("model-plan", timeout)
+        return b'{"decision":{"selected_device":"gpu"}}', None
+
+    monkeypatch.setattr("pvi_core.vision.model_process.monotonic", lambda: elapsed)
+    child = SimpleNamespace(communicate=communicate, args=["model-plan"])
+    assert b'"gpu"' in ModelProcesses.read_plan(child, b"request\n", Event())
+    assert calls[0] == (b"request\n", 1)
+    assert calls[1:] == [(None, 1)] * 15
+
+
+def test_admission_timeout_is_bounded_and_shutdown_interrupts(monkeypatch):
+    from threading import Event
+
+    stop = Event()
+    elapsed = 0
+
+    def communicate(_body, timeout):
+        nonlocal elapsed
+        elapsed += timeout
+        raise subprocess.TimeoutExpired("model-plan", timeout)
+
+    child = SimpleNamespace(communicate=communicate, args=["model-plan"])
+    monkeypatch.setattr("pvi_core.vision.model_process.monotonic", lambda: elapsed)
+    with pytest.raises(subprocess.TimeoutExpired):
+        ModelProcesses.read_plan(child, b"request", None)
+    assert elapsed == 12
+    elapsed = 0
+    with pytest.raises(subprocess.TimeoutExpired):
+        ModelProcesses.read_plan(child, b"request", stop)
+    assert elapsed == 45
+    stop.set()
+    with pytest.raises(PVIError) as error:
+        ModelProcesses.read_plan(child, b"request", stop)
+    assert error.value.code == "TASK_CANCELLED"
+    assert elapsed == 45
+
+
+
+def test_stopping_admission_during_native_wait_does_not_resend_input():
+    from threading import Event
+
+    stop = Event()
+    seen = []
+
+    def communicate(body, timeout):
+        seen.append(body)
+        if len(seen) == 2:
+            stop.set()
+        raise subprocess.TimeoutExpired("model-plan", timeout)
+
+    child = SimpleNamespace(communicate=communicate, args=["model-plan"])
+    with pytest.raises(PVIError, match="后台正在停止"):
+        ModelProcesses.read_plan(child, b"request", stop)
+    assert seen == [b"request", None]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="verifies Windows subprocess communicate resumption")
+def test_real_child_can_answer_after_background_poll_interval():
+    from threading import Event
+
+    script = "import sys,time; request=sys.stdin.buffer.readline(); time.sleep(1.2); sys.stdout.buffer.write(request)"
+    with subprocess.Popen(
+        [sys._base_executable, "-I", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    ) as child:
+        try:
+            assert ModelProcesses.read_plan(child, b"fixture-plan\n", Event()) == b"fixture-plan\n"
+        finally:
+            if child.poll() is None:
+                child.kill()

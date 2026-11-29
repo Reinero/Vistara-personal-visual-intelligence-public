@@ -92,9 +92,11 @@ class TaggingWorkflows:
     def owner(self, kind):
         return self.vision if kind == PREDICT else self.taxonomy
 
-    def check_admission(self, manifest):
+    def check_admission(self, manifest, *, stopping=None):
         if self.runtime_check:
             self.runtime_check(manifest)
+        if stopping is not None and self.model_processes is not None:
+            return self.model_processes.plan(manifest, stopping=stopping)
         return self.device_check(manifest) if self.device_check else None
 
     def preview(self, data):

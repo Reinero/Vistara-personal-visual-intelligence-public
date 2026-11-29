@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Drawing;
 using System.Windows.Forms;
 
 internal static class WindowsManager
@@ -7,11 +8,31 @@ internal static class WindowsManager
     [STAThread]
     private static int Main(string[] args)
     {
+        string exe = Application.ExecutablePath;
+        if (args.Length == 3 && args[0] == "--finish-uninstall" &&
+            String.Equals(Path.GetDirectoryName(exe), Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar),
+                          StringComparison.OrdinalIgnoreCase) &&
+            System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(exe), @"^PVI-uninstall-worker-[a-f0-9]{32}\.exe$"))
+        {
+            try
+            {
+                new WindowsInstallState(args[2]).FinishLauncherCleanup(exe, Int32.Parse(args[1]));
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error.Message);
+                return 1;
+            }
+        }
+        if (args.Length == 0 && String.Equals(Path.GetFileName(exe), WindowsInstallState.UninstallerName,
+                                               StringComparison.OrdinalIgnoreCase))
+            args = new[] { "--uninstall" };
         bool quiet = args.Length == 2 && args[1] == "--quiet";
         if (args.Length != 1 && !quiet) return 2;
         try
         {
-            var state = new WindowsInstallState();
+            var state = new WindowsInstallState(Path.GetDirectoryName(exe));
             string action = args[0];
             if (action == "--maintenance")
             {
@@ -43,12 +64,14 @@ internal static class WindowsManager
                         if (!quiet) MessageBox.Show("程序版本已切换。请重新打开应用。", WindowsInstallState.Product);
                         break;
                     case "--uninstall":
-                        if (!quiet && MessageBox.Show(
-                            "移除本安装器管理的应用版本和快捷方式？图库、原图、配置和模型会保留。",
-                            WindowsInstallState.Product, MessageBoxButtons.OKCancel, MessageBoxIcon.Question
-                        ) != DialogResult.OK) return 0;
-                        state.Uninstall();
-                        if (!quiet) MessageBox.Show("应用已卸载。图库、原图、配置和模型已保留。", WindowsInstallState.Product);
+                        bool removeConfig = false;
+                        bool removeModels = false;
+                        if (!quiet && !ConfirmUninstall(out removeConfig, out removeModels)) return 0;
+                        state.Uninstall(removeConfig, removeModels);
+                        state.ScheduleLauncherCleanup(exe);
+                        if (!quiet) MessageBox.Show(
+                            "程序已卸载。图库和原图已保留。卸载窗口关闭后会移除维护程序。",
+                            WindowsInstallState.Product);
                         break;
                     default: return 2;
                 }
@@ -60,6 +83,43 @@ internal static class WindowsManager
             if (quiet) Console.Error.WriteLine(error.Message);
             else MessageBox.Show(error.Message, WindowsInstallState.Product, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
+        }
+    }
+    private static bool ConfirmUninstall(out bool removeConfig, out bool removeModels)
+    {
+        using (var dialog = new Form {
+            Text = "卸载 Vistara-pvi", StartPosition = FormStartPosition.CenterScreen,
+            ClientSize = new Size(520, 206), FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false, MinimizeBox = false, Font = SystemFonts.MessageBoxFont,
+        })
+        {
+            var note = new Label {
+                Text = "程序将被移除。图库数据库、原图及安装前已有文件会保留。",
+                Bounds = new Rectangle(20, 16, 480, 48),
+            };
+            var config = new CheckBox {
+                Text = "删除本安装新增的配置", Checked = true, FlatStyle = FlatStyle.System,
+                Bounds = new Rectangle(20, 68, 480, 28),
+            };
+            var models = new CheckBox {
+                Text = "删除本安装新增的模型及对应环境", Checked = true, FlatStyle = FlatStyle.System,
+                Bounds = new Rectangle(20, 102, 480, 28),
+            };
+            var remove = new Button {
+                Text = "卸载", DialogResult = DialogResult.OK,
+                Bounds = new Rectangle(319, 151, 84, 30),
+            };
+            var cancel = new Button {
+                Text = "取消", DialogResult = DialogResult.Cancel,
+                Bounds = new Rectangle(416, 151, 84, 30),
+            };
+            dialog.Controls.AddRange(new Control[] { note, config, models, remove, cancel });
+            dialog.CancelButton = cancel;
+            dialog.AcceptButton = cancel;
+            bool confirmed = dialog.ShowDialog() == DialogResult.OK;
+            removeConfig = config.Checked;
+            removeModels = models.Checked;
+            return confirmed;
         }
     }
 }

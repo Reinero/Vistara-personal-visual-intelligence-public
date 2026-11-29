@@ -1,5 +1,10 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
@@ -10,6 +15,7 @@ internal sealed class WindowsInstallState
 {
     internal const string Product = "Vistara-pvi";
     internal const string ManagerName = "PVI.Maintenance.exe";
+    internal const string UninstallerName = "Uninstall-PVI.exe";
     private const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\VistaraPvi";
     private static readonly Regex Package = new Regex(@"^\d+\.\d+\.\d+-[a-f0-9]{12}(?:\.[1-9][0-9]*)?$");
     private static readonly Regex Legacy = new Regex(@"^legacy-(\d+\.\d+\.\d+)$");
@@ -18,14 +24,46 @@ internal sealed class WindowsInstallState
     private string StateFile { get { return Path.Combine(Root, "active.txt"); } }
     internal string Manager { get { return Path.Combine(Root, ManagerName); } }
 
-    internal WindowsInstallState()
+    private static string DefaultRoot()
     {
         string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
         if (String.IsNullOrEmpty(local) || !Path.IsPathRooted(local))
             throw new IOException("找不到本机用户应用目录。");
-        Root = Path.GetFullPath(Path.Combine(local, "Programs", "PVI"));
-        AssertPlain(Root);
+        return Path.GetFullPath(Path.Combine(local, "Programs", "PVI"));
+    }
+
+    private static string SelectedRoot()
+    {
+        string fallback = DefaultRoot();
+        using (var key = Registry.CurrentUser.OpenSubKey(UninstallKey))
+        {
+            // An isolated LOCALAPPDATA (for example, setup QA) must keep its own state.
+            if (key != null && String.Equals(key.GetValue("DefaultInstallRoot") as string,
+                                             fallback, StringComparison.OrdinalIgnoreCase))
+                return key.GetValue("InstallLocation") as string ?? fallback;
+        }
+        return fallback;
+    }
+
+    internal WindowsInstallState() : this(SelectedRoot()) { }
+
+    internal WindowsInstallState(string root)
+    {
+        if (String.IsNullOrWhiteSpace(root) || !Path.IsPathRooted(root) ||
+            root.StartsWith(@"\\", StringComparison.Ordinal))
+            throw new IOException("请选择本机磁盘上的安装目录。");
+        Root = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+        if (Root.Length <= Path.GetPathRoot(root).Length)
+            throw new IOException("请选择磁盘中的一个文件夹。");
+        for (var path = new DirectoryInfo(Root); path != null; path = path.Parent)
+            AssertPlain(path.FullName);
         AssertPlain(Versions);
+    }
+
+    internal void ValidateNewDirectory()
+    {
+        if (File.Exists(Root) || (Directory.Exists(Root) && Directory.GetFileSystemEntries(Root).Length != 0))
+            throw new IOException("请选择新的 Vistara-pvi 安装文件夹。目标目录必须为空。");
     }
 
     internal static void AssertPlain(string path)
@@ -35,13 +73,15 @@ internal sealed class WindowsInstallState
             throw new IOException("安装路径不能是链接：" + path);
     }
 
-    internal IDisposable Lock()
+    private static string LockName()
     {
         string name;
         using (SHA256 hash = SHA256.Create())
-            name = BitConverter.ToString(hash.ComputeHash(System.Text.Encoding.UTF8.GetBytes(Root.ToUpperInvariant())));
-        return new InstallLock("Local\\VistaraPvi-" + name);
+            name = BitConverter.ToString(hash.ComputeHash(System.Text.Encoding.UTF8.GetBytes(DefaultRoot().ToUpperInvariant())));
+        return "Local\\VistaraPvi-" + name;
     }
+
+    internal IDisposable Lock() { return new InstallLock(LockName()); }
 
     private sealed class InstallLock : IDisposable
     {
@@ -187,8 +227,9 @@ internal sealed class WindowsInstallState
             key.SetValue("DisplayName", Product);
             key.SetValue("DisplayVersion", version);
             key.SetValue("InstallLocation", Root);
+            key.SetValue("DefaultInstallRoot", DefaultRoot());
             key.SetValue("DisplayIcon", Manager + ",0");
-            key.SetValue("UninstallString", "\"" + Manager + "\" --uninstall");
+            key.SetValue("UninstallString", "\"" + Path.Combine(Root, UninstallerName) + "\"");
             key.SetValue("NoModify", 1);
             key.SetValue("NoRepair", 1);
         }
@@ -291,7 +332,20 @@ internal sealed class WindowsInstallState
                 throw new IOException("安装文件清单无法读取。");
             string file = OwnedPath(app, entry.Substring(65));
             if (File.Exists(file) && Digest(file) == entry.Substring(0, 64))
+            {
+                if (Path.GetExtension(file) == ".py")
+                {
+                    string cache = Path.Combine(Path.GetDirectoryName(file), "__pycache__");
+                    AssertPlain(cache);
+                    if (Directory.Exists(cache))
+                        foreach (string cached in Directory.GetFiles(cache, Path.GetFileNameWithoutExtension(file) + ".cpython-*.pyc"))
+                        {
+                            AssertPlain(cached);
+                            DeleteTree(cached);
+                        }
+                }
                 DeleteTree(file);
+            }
         }
         File.Delete(manifest);
     }
@@ -303,7 +357,173 @@ internal sealed class WindowsInstallState
         if (Directory.GetFileSystemEntries(directory).Length == 0) Directory.Delete(directory);
     }
 
-    internal void Uninstall()
+    private static string LocalPath(string relative)
+    {
+        return Path.GetFullPath(Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"), relative));
+    }
+
+    private static bool Reparse(string path)
+    {
+        return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+    }
+
+    private static IEnumerable<string> LocalFiles(string directory)
+    {
+        if (!Directory.Exists(directory)) yield break;
+        AssertPlain(directory);
+        foreach (var child in Directory.GetFileSystemEntries(directory))
+        {
+            if (Reparse(child)) continue;
+            if (Directory.Exists(child))
+            {
+                foreach (var file in LocalFiles(child)) yield return file;
+            }
+            else yield return child.Substring(LocalPath("").TrimEnd(Path.DirectorySeparatorChar).Length + 1);
+        }
+    }
+
+    private static IEnumerable<string> SettingsFiles()
+    {
+        return LocalFiles(LocalPath(@"PVI\config"));
+    }
+
+    private static IEnumerable<string> ModelFiles()
+    {
+        var files = new[] { @"PVI-models\tags", @"PVI-models\people", @"PVI-models\tools" }
+            .SelectMany(path => LocalFiles(LocalPath(path)));
+        const string lockFile = @"PVI-models\windows-install.lock";
+        return File.Exists(LocalPath(lockFile)) ? files.Concat(new[] { lockFile }) : files;
+    }
+
+    private void RecordNewLocalFiles(string kind, IEnumerable<string> files, bool starting)
+    {
+        string baseline = Path.Combine(Root, ".pvi-before-" + kind);
+        string inventory = Path.Combine(Root, ".pvi-local-" + kind);
+        string local = LocalPath("").TrimEnd(Path.DirectorySeparatorChar);
+        AssertPlain(baseline);
+        if (starting)
+        {
+            if (!File.Exists(baseline)) ReplaceFile(baseline, path => File.WriteAllLines(path, files));
+            return;
+        }
+        var before = new HashSet<string>(File.ReadAllLines(baseline), StringComparer.OrdinalIgnoreCase);
+        ReplaceFile(inventory, temp => {
+            using (var writer = new StreamWriter(temp))
+                foreach (var relative in files)
+                    if (!before.Contains(relative)) RecordOwned(writer, local, OwnedPath(local, relative));
+        });
+    }
+
+    internal void RecordDependencyFiles(bool starting)
+    {
+        RecordNewLocalFiles("config", SettingsFiles(), starting);
+        RecordNewLocalFiles("models", ModelFiles(), starting);
+    }
+
+    internal string PrivateRuntime
+    {
+        get { return Path.Combine(Root, ".pvi-dependencies"); }
+    }
+
+    internal void PreparePrivateRuntime()
+    {
+        string dir = PrivateRuntime;
+        AssertPlain(dir);
+        string marker = Path.Combine(dir, ".pvi-owned");
+        AssertPlain(marker);
+        if (Directory.Exists(dir) && !File.Exists(marker))
+            throw new IOException("专用依赖目录已有其他内容。");
+        Directory.CreateDirectory(dir);
+        if (!File.Exists(marker)) File.WriteAllText(marker, Product);
+    }
+
+    private void CleanPrivateRuntime(bool removeModels)
+    {
+        string dir = PrivateRuntime;
+        if (!Directory.Exists(dir)) return;
+        AssertPlain(dir);
+        var marker = Path.Combine(dir, ".pvi-owned");
+        AssertPlain(marker);
+        if (!File.Exists(marker) || File.ReadAllText(marker) != Product)
+            throw new IOException("专用依赖目录缺少安装器标记。");
+        foreach (var child in new[] { "cache", "python" })
+        {
+            if (child == "python" && !removeModels) continue;
+            string target = Path.Combine(dir, child);
+            AssertPlain(target);
+            if (Directory.Exists(target)) DeleteTree(target);
+        }
+        if (removeModels)
+        {
+            File.Delete(marker);
+            RemoveEmpty(dir);
+        }
+    }
+
+    internal void ScheduleLauncherCleanup(string executable)
+    {
+        string temp = Path.GetTempPath();
+        string helper = Path.Combine(temp, "PVI-uninstall-worker-" + Guid.NewGuid().ToString("N") + ".exe");
+        File.Copy(executable, helper);
+        try
+        {
+            using (Process.Start(new ProcessStartInfo(helper, String.Format("--finish-uninstall {0} \"{1}\"",
+                Process.GetCurrentProcess().Id, Root)) {
+                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = temp,
+            })) { }
+        }
+        catch
+        {
+            File.Delete(helper);
+            throw;
+        }
+    }
+
+    internal void FinishLauncherCleanup(string helper, int parentPid)
+    {
+        try
+        {
+            Process parent = null;
+            try { parent = Process.GetProcessById(parentPid); }
+            catch (ArgumentException) { }
+            if (parent != null)
+                using (parent)
+                    if (!parent.WaitForExit(120000)) return;
+
+            using (Lock())
+            {
+                if (!Directory.Exists(Root) || Read()[0] != "") return;
+                string expected = Digest(helper);
+                foreach (var path in new[] {Manager, Path.Combine(Root, UninstallerName)})
+                {
+                    AssertPlain(path);
+                    if (!File.Exists(path) || Digest(path) != expected) continue;
+                    for (int attempt = 0; ; attempt++)
+                    {
+                        try { File.Delete(path); break; }
+                        catch (IOException) { if (attempt >= 15) throw; }
+                        catch (UnauthorizedAccessException) { if (attempt >= 15) throw; }
+                        Thread.Sleep(250);
+                    }
+                }
+                if (Directory.GetFileSystemEntries(Root).Length == 0) Directory.Delete(Root);
+            }
+        }
+        finally
+        {
+            string path = helper.Replace("'", "''");
+            string script = String.Format("Wait-Process -Id {0} -ErrorAction SilentlyContinue; " +
+                "Start-Sleep -Milliseconds 350; Remove-Item -LiteralPath '{1}' -ErrorAction SilentlyContinue",
+                Process.GetCurrentProcess().Id, path);
+            string powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+            using (Process.Start(new ProcessStartInfo(powershell, "-NoProfile -NonInteractive -EncodedCommand " +
+                Convert.ToBase64String(Encoding.Unicode.GetBytes(script))) {
+                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetTempPath()
+            })) { }
+        }
+    }
+
+    internal void Uninstall(bool removeConfig, bool removeModels)
     {
         var paths = new System.Collections.Generic.List<string>();
         if (Directory.Exists(Versions))
@@ -333,24 +553,135 @@ internal sealed class WindowsInstallState
             File.Delete(lease);
             RemoveEmpty(path);
         }
+        CleanupOwnedLocal("config", removeConfig);
+        CleanupOwnedLocal("models", removeModels);
+        CleanPrivateRuntime(removeModels);
+        if (Directory.Exists(Versions)) RemoveEmpty(Versions);
         File.Delete(StateFile);
         Unregister();
     }
 
+    private void CleanupOwnedLocal(string kind, bool selected)
+    {
+        var inventory = Path.Combine(Root, ".pvi-local-" + kind);
+        AssertPlain(inventory);
+        if (selected && File.Exists(inventory))
+        {
+            string local = LocalPath("").TrimEnd(Path.DirectorySeparatorChar);
+            foreach (var entry in File.ReadLines(inventory))
+            {
+                if (entry.Length <= 65 || entry[64] != '\t')
+                    throw new IOException("安装文件清单无法读取。");
+                string relative = entry.Substring(65);
+                string file = OwnedPath(local, relative);
+                var permitted = kind == "config" ? new[] { LocalPath(@"PVI\config") }
+                    : new[] { LocalPath(@"PVI-models\tags"), LocalPath(@"PVI-models\people"), LocalPath(@"PVI-models\tools") };
+                bool lockFile = kind == "models" && String.Equals(file,
+                    LocalPath(@"PVI-models\windows-install.lock"), StringComparison.OrdinalIgnoreCase);
+                var boundary = permitted.FirstOrDefault(path =>
+                    file.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+                if (boundary == null && !lockFile)
+                    throw new IOException("安装配置和模型清单包含无效路径。");
+                if (File.Exists(file) && Digest(file) == entry.Substring(0, 64))
+                {
+                    DeleteTree(file);
+                    if (boundary != null) PruneParents(file, boundary);
+                }
+            }
+        }
+        if (selected) File.Delete(inventory);
+        if (File.Exists(inventory)) return; // Keep provenance while the user elects to retain data.
+        File.Delete(Path.Combine(Root, ".pvi-before-" + kind));
+    }
+
+    private static void PruneParents(string file, string boundary)
+    {
+        for (string dir = Path.GetDirectoryName(file); dir != null; dir = Path.GetDirectoryName(dir))
+        {
+            if (!Directory.Exists(dir) || Directory.GetFileSystemEntries(dir).Length != 0) break;
+            AssertPlain(dir);
+            Directory.Delete(dir);
+            if (String.Equals(dir, boundary, StringComparison.OrdinalIgnoreCase)) break;
+        }
+    }
+
+    private const uint DirectoryAttribute = 0x10;
+    private const uint ReparseAttribute = 0x400;
+    private const uint ReadOnlyAttribute = 0x1;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct FindData
+    {
+        internal uint Attributes;
+        private System.Runtime.InteropServices.ComTypes.FILETIME created, accessed, changed;
+        private uint sizeHigh, sizeLow, reserved0, reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        internal string Name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        private string alternateName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern uint GetFileAttributesW(string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern bool SetFileAttributesW(string name, uint attributes);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern IntPtr FindFirstFileW(string pattern, out FindData data);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern bool FindNextFileW(IntPtr handle, out FindData data);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FindClose(IntPtr handle);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern bool RemoveDirectoryW(string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern bool DeleteFileW(string name);
+
     internal static void DeleteTree(string path)
     {
-        var attributes = File.GetAttributes(path);
-        if ((attributes & FileAttributes.Directory) != 0)
+        // The installer has already confined this path to its own manifest or
+        // private directory. Extended paths handle deeply nested Python caches.
+        var extended = new string(Path.DirectorySeparatorChar, 2) + "?" + Path.DirectorySeparatorChar + Path.GetFullPath(path);
+        uint attributes = GetFileAttributesW(extended);
+        if (attributes == uint.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error());
+        DeleteExtended(extended, attributes);
+    }
+
+    private static void DeleteExtended(string path, uint attributes)
+    {
+        if ((attributes & DirectoryAttribute) != 0)
         {
-            if ((attributes & FileAttributes.ReparsePoint) == 0)
-                foreach (var child in Directory.GetFileSystemEntries(path)) DeleteTree(child);
-            Directory.Delete(path, false);
+            if ((attributes & ReparseAttribute) == 0)
+            {
+                FindData data;
+                IntPtr search = FindFirstFileW(path + Path.DirectorySeparatorChar + "*", out data);
+                if (search == new IntPtr(-1))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error != 2) throw new Win32Exception(error);
+                }
+                else
+                {
+                    try
+                    {
+                        do
+                        {
+                            if (data.Name != "." && data.Name != "..")
+                                DeleteExtended(path + Path.DirectorySeparatorChar + data.Name, data.Attributes);
+                        } while (FindNextFileW(search, out data));
+                        int error = Marshal.GetLastWin32Error();
+                        if (error != 18) throw new Win32Exception(error);
+                    }
+                    finally { FindClose(search); }
+                }
+            }
+            if (!RemoveDirectoryW(path)) throw new Win32Exception(Marshal.GetLastWin32Error());
         }
         else
         {
-            if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.ReadOnly)) == FileAttributes.ReadOnly)
-                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
-            File.Delete(path);
+            if ((attributes & (ReparseAttribute | ReadOnlyAttribute)) == ReadOnlyAttribute &&
+                !SetFileAttributesW(path, attributes & ~ReadOnlyAttribute))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (!DeleteFileW(path)) throw new Win32Exception(Marshal.GetLastWin32Error());
         }
     }
 }

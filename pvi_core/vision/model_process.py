@@ -140,13 +140,14 @@ class ModelProcesses:
         finally:
             self.plan_lock.release()
 
-    def plan(self, manifest):
+    def plan(self, manifest, *, stopping=None):
         from pvi_core.vision.tagging import content_identity
 
         policy = self.settings.model_device_policy
         key = checksum(content_identity(manifest))
         # Bound a single native admission check, coalesce overlapping previews, and bound the cache.
         with self.admitted_probe():
+            self.guard_plan_stop(stopping)
             cached = self.cache.get(key)
             if cached is not None and monotonic() - cached[0] < 15:
                 return cached[1]
@@ -162,10 +163,18 @@ class ModelProcesses:
                     subprocess.PIPE,
                 )
                 try:
-                    output, _ = process.communicate(body, timeout=12)
+                    output = self.read_plan(process, body, stopping)
                     if process.returncode:
                         raise OSError(f"isolated planner exited with {process.returncode}")
                     response = json.loads(output.splitlines()[-1])
+                    if not isinstance(response, dict):
+                        raise ValueError("isolated planner returned an invalid response")
+                    if "error" in response:
+                        error = response["error"]
+                        raise PVIError(error["code"], error["message"], error["status"], **error["details"])
+                    decision = response["decision"]
+                    if not isinstance(decision, dict):
+                        raise ValueError("isolated planner returned an invalid decision")
                 finally:
                     owner.close()
                     process.wait()
@@ -174,17 +183,36 @@ class ModelProcesses:
             except subprocess.TimeoutExpired as exc:
                 raise PVIError("MODEL_PROCESS_UNAVAILABLE", "模型环境检查超时，请重试。", 503,
                                reason_code="MODEL_CHECK_TIMEOUT") from exc
-            except (OSError, ValueError, IndexError) as exc:
+            except (OSError, ValueError, IndexError, KeyError, TypeError) as exc:
                 raise PVIError("MODEL_PROCESS_UNAVAILABLE", "无法启动或读取模型环境检查，请检查本机模型安装。", 503,
                                reason_code="MODEL_CHECK_FAILED") from exc
-            if "error" in response:
-                error = response["error"]
-                raise PVIError(error["code"], error["message"], error["status"], **error["details"])
-            decision = response["decision"]
             if len(self.cache) >= 32:
                 self.cache.clear()
             self.cache[key] = (monotonic(), decision)
             return decision
+
+    @staticmethod
+    def guard_plan_stop(stopping):
+        if stopping is not None and stopping.is_set():
+            raise PVIError("TASK_CANCELLED", "后台正在停止，已中止模型环境检查。", 409)
+
+    @staticmethod
+    def read_plan(process, body, stopping):
+        if stopping is None:
+            return process.communicate(body, timeout=12)[0]
+        # Background jobs may encounter cold GPU/Python startup. Keep one
+        # bounded probe and let worker shutdown interrupt the wait.
+        deadline = monotonic() + 45
+        while True:
+            ModelProcesses.guard_plan_stop(stopping)
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, 45)
+            try:
+                return process.communicate(body, timeout=min(1, remaining))[0]
+            except subprocess.TimeoutExpired:
+                # communicate() already owns the input after its first call.
+                body = None
 
     def run(self, manifest, job, stopping, *, wd_overlay=False):
         stop_path = self.settings.data_dir / "runtime" / f"model-stop-{uuid4().hex}.request"
