@@ -1,24 +1,55 @@
-# Personal Visual Intelligence
+<h1 align="center">Personal Visual Intelligence</h1>
 
-Personal Visual Intelligence（PVI）是面向个人插画收藏的本地图库管理器。用浏览器浏览本机图片，在同一个工作区导入合集、搜索标签并整理人物。桌面入口会启动本机服务并打开默认浏览器。
+<p align="center">PVI · 面向个人插画收藏的本地图库</p>
 
-## 功能
+<p align="center">
+  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/download/v0.1.0/PVI-0.1.0-windows-x64-setup.exe"><strong>⬇ 下载 Windows x64 安装包</strong></a>
+  · <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.1.0">发布说明与 SHA-256</a>
+  · <a href="#界面预览">界面预览</a>
+</p>
 
-- **Setting** 登记本机文件夹。后台入库，按内容去重，可在界面查看进度。
-- **Home** 浏览缩略图和原图，组合文件属性、目录、标签和人物筛选，也可收藏和评分。
-- **Home → 标签** 按合集或子目录运行已配置的本地打标模型，并在词表中维护中文候选词和别名。
-- **Home → 人物** 扫描已选合集、查看聚类并为人物组命名。人物扫描需要单独配置本地模型。
-- **CLI、OpenAPI 和 MCP** 提供本机维护、图库查询和自动化入口。
+安装包约 4.6 MB。下载后双击即可安装，无需预装 Git 或 Python。首次联网安装会下载并校验约 710 MB 的模型，完成后可从 Windows 开始菜单打开 **Personal Visual Intelligence**。
 
-## 在 Windows 上运行
+## 界面预览
 
-从 [GitHub Releases](https://github.com/Reinero/personal-visual-intelligence-public/releases/latest) 下载 **PVI-0.1.0-windows-x64-setup.exe**，双击安装。安装过程需要联网，首次会下载约 710 MB 模型。安装完成后可在 Windows 开始菜单搜索 **Personal Visual Intelligence**。
+![公开版 PVI 的 Home 图库，网格中展示自制的风景插画](docs/visuals/readme/home.png)
 
-安装包适用于 Windows 10／11 x64。应用安装在 `%LOCALAPPDATA%\Programs\PVI` 下，图库和模型分别保存在 `%LOCALAPPDATA%\PVI` 和 `%LOCALAPPDATA%\PVI-models`。GitHub Release 同时提供安装包的 SHA-256 校验文件。
+| 图片详情 | 标签工作区 |
+| --- | --- |
+| [![公开版详情页的原图预览、评分与标签](docs/visuals/readme/detail.png)](docs/visuals/readme/detail.png) | [![公开版标签工作区中的示例标签和缩略图](docs/visuals/readme/tags.png)](docs/visuals/readme/tags.png) |
 
-### 从源码安装
+截图采自公开安装包 v0.1.0 的实际界面。图库使用自制示例插画，标签由 WD 实际生成，绝对路径已替换为示例名称。
 
-在 Windows x64 上克隆仓库后，双击 [Install-PVI.cmd](Install-PVI.cmd)：
+## 能做什么
+
+| 入口 | 用法 |
+| --- | --- |
+| **Setting** | 添加本机图片目录，查看后台入库进度。相同内容的文件可复用资产记录。 |
+| **Home** | 浏览缩略图和原图，按目录、文件属性和标签筛选。打开详情可收藏和评分。 |
+| **Home → 标签** | 在选定合集运行本地打标，用已发布的标签搜索，并在词表里维护中文候选词和别名。 |
+| **Home → 人物** | 检测动漫插画中的人物，按外观相似度生成候选组，支持人工确认和命名。 |
+
+## 技术原理
+
+```mermaid
+flowchart LR
+    A["本地图片"] --> B["后台扫描与内容哈希"]
+    B --> C["SQLite 图库和索引"]
+    B --> D["缩略图与预览缓存"]
+    B --> M["本地打标与人物模型"]
+    M --> C
+    C --> E["本机 FastAPI 服务"]
+    D --> E
+    E --> F["浏览器界面"]
+    E --> G["CLI / MCP"]
+```
+
+入库作业读取本地文件、按哈希去重，并生成供浏览使用的缩略图。WD SwinV2 生成标签，DeepGHS 与 CCIP 分别提供动漫人物检测和相似度特征。标签发布后可在图库检索，候选人物组可在界面确认。Python 后端在本机运行，网页、CLI 和可选的 MCP 共用同一图库。
+
+## 从源码运行
+
+<details>
+<summary>Windows 源码安装与仅浏览模式</summary>
 
 ```powershell
 git clone https://github.com/Reinero/personal-visual-intelligence-public.git
@@ -26,28 +57,19 @@ cd personal-visual-intelligence-public
 .\Install-PVI.cmd
 ```
 
-安装脚本在当前用户目录准备 uv 和 Python 3.11，安装 PVI 依赖，下载并校验约 710 MB 的 WD 和人物模型，为新建默认图库启用 WD，然后打开 PVI。重新运行会验证并复用已有的正确权重。已有图库和手动模型配置会继续使用原配置。
-
-ONNX Runtime 依赖 [Microsoft Visual C++ x64 运行库](https://onnxruntime.ai/docs/install/#requirements)。系统缺少该运行库时，脚本会校验微软安装程序的签名，再由 Windows 请求管理员授权。PVI 和模型本身安装在当前用户目录。
-
-打开后到 **Setting** 添加图片文件夹。入库结束后，在 **Home → 标签** 选择 WD 并扫描，在 **Home → 人物** 选择合集并扫描。两种扫描在 CPU 上运行。以后可用 `.\.venv\Scripts\python.exe .` 打开 PVI，也可在 Windows 已关联 `.pyw` 文件时双击 `PVI.pyw`。
-
-### 仅安装基础图库
-
-安装 Python 3.11 和 [uv](https://docs.astral.sh/uv/)。在 PowerShell 中克隆仓库、安装依赖并启动：
+仅浏览、筛选和整理图片时，可安装 Python 3.11 和 [uv](https://docs.astral.sh/uv/)，再执行：
 
 ```powershell
-git clone https://github.com/Reinero/personal-visual-intelligence-public.git
-cd personal-visual-intelligence-public
 uv sync --locked --python 3.11 --no-dev
 uv run --no-sync python .
 ```
 
-安装依赖后也可以双击 `PVI.pyw`。首次启动会创建本地目录，默认数据位置为 `%LOCALAPPDATA%/PVI`。在 **Setting** 添加图片文件夹，等待入库后回到 **Home** 浏览。已有图库可以用 `uv run --no-sync python . --config <配置文件>` 打开，遇到数据库升级时按界面提示确认备份和迁移。
+也可双击 `PVI.pyw`。在 **Setting** 添加图片目录，入库后回到 **Home**。默认数据目录为 `%LOCALAPPDATA%/PVI`。已有图库可用 `--config <配置文件>` 打开。
 
-仓库已包含可运行的前端静态资源。基础浏览无需模型权重。
+</details>
 
-## 配置本地模型
+<details>
+<summary>手动配置 WD 打标和人物模型</summary>
 
 首次使用可以只安装基础环境，先从 **Setting** 添加几张图片试用。按目录、文件格式和大小筛选、查看原图、收藏与评分都可直接使用。以下两种模型功能可以独立安装。下载后在本机推理，扫描结果写入 PVI 图库。
 
@@ -99,9 +121,9 @@ uv pip install --python $peoplePython 'numpy==1.26.4' 'scipy==1.17.1' 'scikit-le
 
 从 **Home → 人物** 扫描小合集，查看候选组并手动命名。功能面向动漫插画，按外观相似度分组。遮挡、画风变化或长相相似的不同角色都可能造成漏检、误分或合并。
 
-## 开发与维护
+</details>
 
-维护者可在 Windows 上对提交后的源码运行 `.\scripts\build_windows_release.ps1`，在 `dist` 目录生成安装包和校验文件。
+## 开发与维护
 
 ```powershell
 uv sync --locked --python 3.11
@@ -110,9 +132,9 @@ uv run pvi agent --help
 uv run pytest tests/test_project_home.py tests/test_szuru_delivery.py
 ```
 
-正式客户端基于 Szurubooru。适配源和构建脚本位于 [apps/szuru-preview](apps/szuru-preview/)，产物位于 [services/webui/public](services/webui/public/)。如需重新构建，请安装 Node.js 和 npm，再用 PowerShell 执行 `./apps/szuru-preview/build.ps1 -Checkout <Szurubooru 源码目录>`，脚本会固定上游版本。
+前端源代码与构建脚本在 [apps/szuru-preview](apps/szuru-preview/)，应用加载 [services/webui/public](services/webui/public/) 中的静态资源。前端重建使用 Node.js 和 npm，Windows 安装包可用 `.\scripts\build_windows_release.ps1` 从已提交源码构建。
 
-本地配置示例见 [configs/local.example.toml](configs/local.example.toml)。需要接入 MCP 客户端时，安装可选依赖（`uv sync --locked --extra agent`，使用 WD 时同时保留 `--extra tagger`），启动 PVI 后使用 `uv run --no-sync pvi agent connection --config <配置文件>` 获取连接配置。
+本地配置参见 [示例配置](configs/local.example.toml)。对接 MCP 时用 `uv sync --locked --extra agent` 安装可选依赖；同时使用 WD 时加上 `--extra tagger`。启动 PVI 后用 `uv run --no-sync pvi agent connection --config <配置文件>` 获取连接配置。
 
 ## 许可证
 
