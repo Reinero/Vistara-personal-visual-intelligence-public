@@ -16,6 +16,41 @@ function popup(title){
     d.append(element("h2",title),body,status,button("关闭",()=>d.close()));
     document.body.append(d);d.onclose=()=>d.remove();d.showModal();return {d,body,status};
 }
+function storageDetails(libraryId){
+    const details=element("details","",{class:"collection-storage"});
+    const status=element("p","",{role:"status"});
+    const values=element("dl");
+    details.append(element("summary","空间占用"),status,values);
+    const fields=[
+        ["原图","original_bytes"],["缩略图","thumbnail_bytes"],
+        ["预览缓存","preview_bytes"],["标签结果","tag_result_bytes"],
+    ];
+    const number=new Intl.NumberFormat("zh-CN",{maximumFractionDigits:2});
+    function format(bytes){
+        const units=["B","KiB","MiB","GiB","TiB"];
+        let unit=0;
+        while(bytes>=1024 && unit<units.length-1){bytes/=1024;unit++;}
+        return number.format(bytes)+" "+units[unit];
+    }
+    let loading=false;
+    details.addEventListener("toggle",async()=>{
+        if(!details.open || loading)return;
+        loading=true;
+        values.replaceChildren();
+        status.textContent="正在统计…";
+        try{
+            const storage=await call("collection_storage",libraryId);
+            for(const [label,key] of fields){
+                const entry=element("div");
+                entry.append(element("dt",label),element("dd",format(storage[key])));
+                values.append(entry);
+            }
+            status.textContent="原图按最近入库记录统计。共享产物可能出现在多个合集的明细中。收起后再展开可重新统计。";
+        }catch(e){status.textContent="无法获取空间占用。收起后再展开可重试。";}
+        finally{loading=false;}
+    });
+    return details;
+}
 function setting(){
     require("./vistara_shell.js").activate("setting");
     nav.activate("tags");nav.setTitle("本地合集");
@@ -41,7 +76,8 @@ function setting(){
             if(!l.enabled)controls.append(safe("重新启用",()=>showPreview({action:"add",root:l.root}),status));
             else controls.append(safe("重新扫描",()=>showPreview({action:"rescan",library_id:l.library_id}),status));
             controls.append(safe("移除",()=>showPreview({action:"remove",library_id:l.library_id}),rowStatus));
-            line.append(element("strong",l.display_name+(l.enabled?"":"（已停用）")),element("span",l.root),controls);
+            line.append(element("strong",l.display_name+(l.enabled?"":"（已停用）")),element("span",l.root),controls,
+                storageDetails(l.library_id));
             return line;
         }));
         if(!libs.length)list.append(element("p","尚未添加本地合集。"));

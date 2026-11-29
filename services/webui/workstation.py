@@ -42,6 +42,7 @@ ROUTES = {
     "alias_add": ("WRITE", "/api/tags/user-aliases"),
     "alias_retract": ("WRITE", "/api/tags/user-aliases/{id}/retract"),
     "libraries": ("GET", "/api/libraries"),
+    "collection_storage": ("GET", "/api/collections/{id}/storage"),
     "personal_albums": ("GET", "/api/manual-albums"),
     "personal_album_create": ("WRITE", "/api/manual-albums"),
     "personal_album_members": ("GET", "/api/manual-albums/{id}/members"),

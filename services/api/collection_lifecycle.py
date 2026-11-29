@@ -15,6 +15,7 @@ from pvi_core.kernel.tag_types import canonical
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.config import StrictModel
 from pvi_core.workflows.collection_lifecycle import CollectionLifecycle
+from pvi_core.workflows.collection_storage import collection_storage
 
 
 class Selection(StrictModel):
@@ -46,6 +47,10 @@ class DesktopRetry(Retry):
 
 def register_collection_lifecycle(app, c, mutate, token):
     owner = CollectionLifecycle(c)
+
+    @app.get("/api/collections/{library_id}/storage")
+    def storage(library_id: UUID):
+        return collection_storage(c, str(library_id))
 
     def signature(selection, expiry, fingerprint):
         data = canonical([selection.model_dump(include=set(Selection.model_fields)), expiry, fingerprint])
