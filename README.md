@@ -1,33 +1,37 @@
-<h1 align="center">Personal Visual Intelligence</h1>
+<p align="center">
+  <img src="services/webui/public/img/vistara.svg" width="72" alt="Vistara-pvi 标志">
+</p>
 
-<p align="center">PVI · 面向个人插画收藏的本地图库</p>
+<h1 align="center">Vistara-pvi</h1>
+
+<p align="center">Personal Visual Intelligence · 面向个人插画收藏的本地图库</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/download/v0.1.0/PVI-0.1.0-windows-x64-setup.exe"><strong>⬇ 下载 Windows x64 安装包</strong></a>
-  · <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.1.0">发布说明与 SHA-256</a>
+  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/download/v0.2.0/Vistara-pvi-0.2.0-windows-x64-setup.exe"><strong>⬇ 下载 Windows x64 安装包</strong></a>
+  · <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.0">发布说明与 SHA-256</a>
   · <a href="#界面预览">界面预览</a>
 </p>
 
-安装包约 4.6 MB。下载后双击即可安装，无需预装 Git 或 Python。首次联网安装会下载并校验约 710 MB 的模型，完成后可从 Windows 开始菜单打开 **Personal Visual Intelligence**。
+下载后双击即可安装，无需预装 Git 或 Python。首次安装需要联网，程序会下载并校验约 710 MB 的模型。完成后可从 Windows 开始菜单打开 **Personal Visual Intelligence**。
 
 ## 界面预览
 
-![公开版 PVI 的 Home 图库，网格中展示自制的风景插画](docs/visuals/readme/home.png)
+![Vistara-pvi 浅色通透琉璃图库的文件夹导航、搜索栏和示例插画](docs/visuals/readme/home.png)
 
 | 图片详情 | 标签工作区 |
 | --- | --- |
-| [![公开版详情页的原图预览、评分与标签](docs/visuals/readme/detail.png)](docs/visuals/readme/detail.png) | [![公开版标签工作区中的示例标签和缩略图](docs/visuals/readme/tags.png)](docs/visuals/readme/tags.png) |
+| [![Vistara-pvi 看图器的适屏预览、底片条和信息栏](docs/visuals/readme/detail.png)](docs/visuals/readme/detail.png) | [![Vistara-pvi 标签工作区中的模型标签和图库筛选](docs/visuals/readme/tags.png)](docs/visuals/readme/tags.png) |
 
-截图采自公开安装包 v0.1.0 的实际界面。图库使用自制示例插画，标签由 WD 实际生成，绝对路径已替换为示例名称。
+截图采自 Vistara-pvi v0.2.0 的实际界面，使用「浅色 · 通透琉璃」。图库使用自制示例插画，标签由 WD 实际生成，目录路径已替换为示例名称。
 
 ## 能做什么
 
 | 入口 | 用法 |
 | --- | --- |
-| **Setting** | 添加本机图片目录，查看后台入库进度。相同内容的文件可复用资产记录。 |
-| **Home** | 浏览缩略图和原图，按目录、文件属性和标签筛选。打开详情可收藏和评分。 |
-| **Home → 标签** | 在选定合集运行本地打标，用已发布的标签搜索，并在词表里维护中文候选词和别名。 |
-| **Home → 人物** | 检测动漫插画中的人物，按外观相似度生成候选组，支持人工确认和命名。 |
+| **合集与文件夹** | 添加本机图片目录，查看后台入库进度。按目录、文件属性和标签筛选，支持规整、原图比例、瀑布流及详情列表。 |
+| **看图器与我的** | 缩放、平移、适屏，使用底片条连续看图，并收藏、评分或加入精选集。 |
+| **标签** | 在选定合集运行本地打标，用已发布的标签搜索，并在词表里维护中文候选词和别名。 |
+| **人物** | 检测动漫插画中的人物，按外观相似度生成候选组，支持人工确认和命名。 |
 
 ## 技术原理
 
@@ -64,14 +68,14 @@ uv sync --locked --python 3.11 --no-dev
 uv run --no-sync python .
 ```
 
-也可双击 `PVI.pyw`。在 **Setting** 添加图片目录，入库后回到 **Home**。默认数据目录为 `%LOCALAPPDATA%/PVI`。已有图库可用 `--config <配置文件>` 打开。
+也可双击 `Vistara-pvi.pyw`。在左栏 **合集** 添加图片目录，入库后进入 **文件夹** 浏览。默认数据目录为 `%LOCALAPPDATA%/PVI`。已有图库可用 `--config <配置文件>` 打开。
 
 </details>
 
 <details>
 <summary>手动配置 WD 打标和人物模型</summary>
 
-首次使用可以只安装基础环境，先从 **Setting** 添加几张图片试用。按目录、文件格式和大小筛选、查看原图、收藏与评分都可直接使用。以下两种模型功能可以独立安装。下载后在本机推理，扫描结果写入 PVI 图库。
+首次使用可以只安装基础环境，先从左栏 **合集** 添加几张图片试用。按目录、文件格式和大小筛选、查看原图、收藏与评分都可直接使用。以下两种模型功能可以独立安装。下载后在本机推理，扫描结果写入 PVI 图库。
 
 ### 自动标签（WD SwinV2，Windows CPU）
 
@@ -94,7 +98,7 @@ Copy-Item ./configs/wd-swinv2.example.json -Destination $manifest -ErrorAction S
 } | ConvertTo-Json | Set-Content -Encoding utf8 $installedModels
 ```
 
-4. 若 PVI 已运行，等待任务结束后用 `uv run --no-sync pvi stop` 停止本机默认项目，再以 `uv run --no-sync python .` 重新打开。进入 **Home → 标签 → 扫描**，点「启用本机已安装模型」。等待词表就绪后，选中 WD 和一个小合集，扫描结束后用生成的标签筛选图片。
+4. 若 PVI 已运行，等待任务结束后用 `uv run --no-sync pvi stop` 停止本机默认项目，再以 `uv run --no-sync python .` 重新打开。在左栏 **标签** 打开扫描控制台，点「启用本机已安装模型」。等待词表就绪后，选中 WD 和一个小合集，扫描结束后用生成的标签筛选图片。
 
 ### 动漫人物聚类（DeepGHS / CCIP，Windows CPU）
 
@@ -119,7 +123,7 @@ uv pip install --python $peoplePython 'numpy==1.26.4' 'scipy==1.17.1' 'scikit-le
 & $peoplePython -m pvi_core.people.configure --weights $weights --face (Join-Path $weights 'face_detect_v1.4_s\model.onnx')
 ```
 
-从 **Home → 人物** 扫描小合集，查看候选组并手动命名。功能面向动漫插画，按外观相似度分组。遮挡、画风变化或长相相似的不同角色都可能造成漏检、误分或合并。
+从左栏 **人物** 扫描小合集，查看候选组并手动命名。功能面向动漫插画，按外观相似度分组。遮挡、画风变化或长相相似的不同角色都可能造成漏检、误分或合并。
 
 </details>
 
