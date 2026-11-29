@@ -399,7 +399,19 @@ class BrowseNavigation:
             if variant == "preview":
                 raw = self.preview_content(item["asset_id"])
                 require(hashlib.sha256(raw).hexdigest() == value["preview_sha256"], "NAVIGATION_STALE")
-            if variant == "detail":
+            if variant == "detail" and value["renditions"]["fit1600"]["state"] == "READY":
+                raw = None
+                try:
+                    cached, current = self.assets.rendition_content(value["sha256"], "fit1600")
+                    if checksum(current) == value["renditions"]["fit1600"]["meta_hash"]:
+                        self.assets.verify_navigation_source(binding)
+                        raw = cached
+                except (OSError, PVIError) as exc:
+                    if isinstance(exc, PVIError) and exc.code not in {"RENDITION_NOT_READY", "RENDITION_CORRUPT"}:
+                        raise
+            elif variant == "detail":
+                raw = None
+            if variant == "detail" and raw is None:
                 try:
                     with (
                         self.assets.navigation_source(binding) as raw,
