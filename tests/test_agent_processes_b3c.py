@@ -22,7 +22,7 @@ from services.agent.connection import connection
 def test_lost_commit_old_session_and_long_lived_clients_recover(live_backend, source, monkeypatch):  # noqa: F811
     controller, settings, config = live_backend
     a, b = AgentClient(settings), AgentClient(settings)
-    previous = controller.probe(settings)
+    previous = controller.core_session(settings)
     session_file = settings.data_dir / "runtime/session.json"
     old_bytes = session_file.read_bytes()
     original = a.opener
@@ -61,7 +61,7 @@ def test_lost_commit_old_session_and_long_lived_clients_recover(live_backend, so
     finally:
         session_file.write_bytes(new_bytes)
     with monkeypatch.context() as patch:
-        patch.setattr(b.runtime, "probe", lambda _: previous)
+        patch.setattr(b.runtime, "core_session", lambda _: previous)
         with pytest.raises(PVIError) as caught:
             b.call("register_library", body=body, operation_key="stale-request")
         assert caught.value.status == 401

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>后台状态</title>
+<link rel="stylesheet" href="runtime.css">
+<main>
+    <header>
+        <h1>后台状态</h1>
+        <p id="status" role="status" aria-live="polite">正在读取后台状态…</p>
+    </header>
+    <p id="notice" role="status" hidden></p>
+    <section id="confirm" hidden>
+        <h2>停止后台并退出？</h2>
+        <p>浏览器入口也会断开。已提交结果会保留，未完成的作业可能需要重试。</p>
+        <div class="actions">
+            <button id="cancel" type="button">取消</button>
+            <button id="stop" class="danger" type="button">停止后台</button>
+        </div>
+    </section>
+    <section id="jobs" hidden>
+        <h2>可重试的入库作业</h2>
+        <ul id="retryable"></ul>
+    </section>
+    <footer class="actions">
+        <button id="refresh" type="button">刷新</button>
+        <button id="background" type="button">继续后台运行</button>
+        <button id="ask" class="danger" type="button" hidden>安全退出</button>
+        <button id="exit" class="danger" type="button" hidden>关闭桌面</button>
+    </footer>
+</main>
+<script src="runtime.js"></script>
+</html>

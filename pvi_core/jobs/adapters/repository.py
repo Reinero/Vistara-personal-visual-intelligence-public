@@ -394,6 +394,23 @@ class SQLJobs:
         }
         return d
 
+    def desktop_activity(self, tx):
+        active = tx.connection.execute(text(
+            "SELECT COUNT(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')"
+        )).scalar_one()
+        retryable = tx.connection.execute(text("""
+            SELECT j.job_id, j.state, l.display_name AS collection,
+                (SELECT op.operation_id FROM collection_lifecycle op
+                 WHERE op.library_id=j.library_id AND json_extract(op.result_json, '$.job_id')=j.job_id
+                 ORDER BY op.rowid DESC LIMIT 1) AS operation
+            FROM jobs j LEFT JOIN libraries l ON l.library_id=j.library_id
+            WHERE j.kind = 'workflows.library_ingest'
+                AND j.state IN ('CANCELLED','FAILED','PARTIAL')
+                AND NOT EXISTS (SELECT 1 FROM jobs child WHERE child.retry_of=j.job_id)
+            ORDER BY j.created_at DESC, j.job_id DESC LIMIT 20
+        """)).mappings().all()
+        return {"active": active, "retryable": [dict(row) for row in retryable]}
+
     def list(self, tx, before=None, limit=50):
         query = "SELECT job_id FROM jobs"
         args = {"limit": limit + 1}

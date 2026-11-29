@@ -256,9 +256,13 @@ def query_identity(page, rule):
     return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
 
 
-def create_client(pvi, dist, port, *, launch_token=None, request_shutdown=None, read_thumbnail=None):
+def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read_thumbnail=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     session = secrets.token_urlsafe(32)
+    def valid_cookie(request):
+        value = request.cookies.get(cookie, "")
+        return sessions.valid(value) if sessions is not None else secrets.compare_digest(value, session)
+
     cookie = COOKIE if port == 48682 else f"{COOKIE}_{port}"
     host = f"127.0.0.1:{port}"
     def libraries():
@@ -375,7 +379,7 @@ def create_client(pvi, dist, port, *, launch_token=None, request_shutdown=None, 
         protected = request.url.path.startswith(("/api/", "/media/"))
         if protected and (
             site not in {"none", "same-origin"}
-            or not secrets.compare_digest(request.cookies.get(cookie, ""), session)
+            or not valid_cookie(request)
         ):
             return error_response(401, "会话无效，请重新打开项目。")
         if protected:
@@ -391,7 +395,7 @@ def create_client(pvi, dist, port, *, launch_token=None, request_shutdown=None, 
             "img-src 'self' data: blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
         )
         if (
-            launch_token is None
+            sessions is None
             and response.headers.get("content-type", "").startswith("text/html")
             and response.status_code == 200
             and site in {"none", "same-origin"}
@@ -405,19 +409,25 @@ def create_client(pvi, dist, port, *, launch_token=None, request_shutdown=None, 
     def shutdown(request: BrowserRequest):
         if request.headers.get("origin") != "http://" + host or request.headers.get("x-pvi-action") != "shutdown":
             return error_response(403, "请从本地 Home 关闭服务。")
-        if request_shutdown is None or launch_token is None:
+        if request_shutdown is None or sessions is None:
             return error_response(409, "当前服务不由桌面启动器管理。")
         request_shutdown()
         return {"state": "STOP_REQUESTED"}
 
     @app.post("/ui-session")
     def unlock(request: BrowserRequest):
-        if (launch_token is None or request.headers.get("origin") != f"http://{host}"
-                or not secrets.compare_digest(request.headers.get("authorization", "").encode(),
-                                              ("Bearer " + launch_token).encode())):
+        if (
+            sessions is None
+            or request.headers.get("origin") != f"http://{host}"
+            or request.headers.get("sec-fetch-site", "none") not in {"none", "same-origin"}
+        ):
             return error_response(403, "请重新打开项目以建立会话。")
+        scheme, _, ticket = request.headers.get("authorization", "").partition(" ")
+        value = sessions.exchange(ticket) if scheme == "Bearer" and len(ticket) == 43 else None
+        if value is None:
+            return error_response(403, "启动票据已失效，请重新打开项目。")
         response = Response(status_code=204)
-        response.set_cookie(cookie, session, httponly=True, samesite="strict")
+        response.set_cookie(cookie, value, httponly=True, samesite="strict")
         return response
 
     @app.get("/api/pvi/people")
@@ -847,6 +857,8 @@ def create_client(pvi, dist, port, *, launch_token=None, request_shutdown=None, 
 
     @app.get("/{path:path}")
     def client(path: str, request: BrowserRequest):
+        if path == "session":
+            return FileResponse(Path(__file__).with_name("session.htm"), media_type="text/html")
         if path == "session.js":
             return FileResponse(Path(__file__).with_name("session.js"), media_type="text/javascript")
         if path.split("/", 1)[0] in {"albums", "annotations", "evaluation"} or path.startswith("browse/selections/"):
@@ -889,7 +901,7 @@ def create_client(pvi, dist, port, *, launch_token=None, request_shutdown=None, 
         ):
             if not (dist / "index.htm").is_file():
                 return error_response(503, "缺少 Szurubooru 客户端构建。")
-            if launch_token and not secrets.compare_digest(request.cookies.get(cookie, ""), session):
+            if sessions is not None and not valid_cookie(request):
                 return FileResponse(Path(__file__).with_name("session.htm"), media_type="text/html")
             return FileResponse(dist / "index.htm")
         file = (dist / path).resolve()

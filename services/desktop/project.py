@@ -5,16 +5,63 @@ import hashlib
 import json
 import os
 import webbrowser
-from dataclasses import replace
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from filelock import FileLock, Timeout
+
+from pvi_core.kernel.types import PVIError
 from pvi_core.platform.config import Settings, load_settings
+from pvi_core.platform.file_safety import directory_guard, has_link
 from services.desktop.model_defaults import installed, with_models
-from services.desktop.onboarding import Onboarding, _small_file
+from services.desktop.onboarding import Entry, Onboarding, _small_file
 from services.desktop.runtime_controller import initialize, write_profile
 
 
-def open_project(config=None, *, browser=webbrowser.open):
+@contextmanager
+def project_launch_lock(owner, data_dir):
+    """Serialize direct Web and Desktop operations for the same selected store."""
+    folder = owner.preferences
+    folder.mkdir(parents=True, exist_ok=True)
+    identity = hashlib.sha256(os.path.normcase(str(data_dir.resolve())).encode()).hexdigest()
+    lock = folder / (identity + ".launch.lock")
+    try:
+        with directory_guard(folder):
+            if has_link(lock):
+                raise PVIError("CONFIG_PATH_UNSAFE", "项目启动锁位置异常。", 409)
+            with FileLock(str(lock), timeout=45):
+                yield
+    except Timeout as exc:
+        raise PVIError("ENTRY_BUSY", "另一个项目窗口正在准备图库。", 409) from exc
+
+
+@dataclass
+class PreparedProject:
+    owner: Onboarding
+    entry: Entry
+    state: dict
+    restart_epoch: str | None
+
+    @property
+    def requires_upgrade(self):
+        return self.state["state"] == "NEEDS_UPGRADE"
+
+    def open(self, *, confirm_upgrade=False):
+        if self.requires_upgrade and not confirm_upgrade:
+            raise PVIError("UPGRADE_CONFIRMATION_REQUIRED", "请先确认备份及升级图库。", 409)
+        expected = self.state["identity"]
+        with project_launch_lock(self.owner, self.entry.data_dir):
+            if self.restart_epoch:
+                self.owner._check(self.entry, expected)
+                running = self.owner.runtime.probe(self.entry.settings)
+                if running and running["status"]["epoch"] == self.restart_epoch:
+                    self.owner.runtime.stop(self.entry.settings)
+            return self.owner.open(self.entry, expected, confirm_upgrade=confirm_upgrade)
+
+
+
+def prepare_project(config=None):
     owner = Onboarding()
     pointer = owner.preferences / "last-profile.json"
     config = config or os.environ.get("PVI_CONFIG")
@@ -24,17 +71,19 @@ def open_project(config=None, *, browser=webbrowser.open):
     if not config:
         settings = Settings(modules={"taxonomy": True, "collections": True})
         config = settings.data_dir / "config/local.toml"
-        if not config.exists():
-            if not (settings.data_dir / "db/pvi.sqlite3").exists():
-                initialize(settings)
-            else:
-                raise ValueError("已有数据库缺少运行配置；请用 --config 指定原项目配置。")
-            write_profile(settings, config)
+        with project_launch_lock(owner, settings.data_dir):
+            if not config.exists():
+                if not (settings.data_dir / "db/pvi.sqlite3").exists():
+                    initialize(settings)
+                else:
+                    raise ValueError("已有数据库缺少运行配置；请用 --config 指定原项目配置。")
+                write_profile(settings, config)
     config = Path(config)
     if explicit:
         settings = load_settings(config)
-        if not (settings.data_dir / "db/pvi.sqlite3").exists():
-            initialize(settings)
+        with project_launch_lock(owner, settings.data_dir):
+            if not (settings.data_dir / "db/pvi.sqlite3").exists():
+                initialize(settings)
     entry = owner.select(config)
     if not explicit:
         derived = with_models(entry.settings, installed())
@@ -51,21 +100,23 @@ def open_project(config=None, *, browser=webbrowser.open):
     running = owner.runtime.probe(entry.settings)
     needs_restart = running and (
         running["status"].get("project_entry") != "vistara-source-checkpoints-v1"
+        or running["status"].get("ui_ticket_version") != 1
         or running["status"].get("config_digest")
         != hashlib.sha256(entry.settings.model_dump_json().encode()).hexdigest()
     )
     if needs_restart and state.get("pending_jobs"):
-        raise RuntimeError("旧项目的任务仍在运行；任务结束后重新打开项目即可更新界面。")
-    confirm_upgrade = state["state"] == "NEEDS_UPGRADE"
-    if confirm_upgrade:
+        raise PVIError("RUNTIME_BUSY", "旧项目的任务仍在运行；任务结束后重新打开项目即可更新界面。", 409)
+    return PreparedProject(owner, entry, state, running["status"]["epoch"] if needs_restart else None)
+
+
+def open_project(config=None, *, browser=webbrowser.open):
+    prepared = prepare_project(config)
+    if prepared.requires_upgrade:
         from tkinter import messagebox
 
         if not messagebox.askyesno("升级 Vistara-pvi 图库", "打开前需要备份并升级当前数据库。现在继续？"):
             return
-    if needs_restart:
-        owner.runtime.stop(entry.settings)
-        state = owner.inspect(entry, count_assets=False)
-    result = owner.open(entry, state["identity"], confirm_upgrade=confirm_upgrade)
+    result = prepared.open(confirm_upgrade=prepared.requires_upgrade)
     if not browser(result["url"]):
         raise RuntimeError("默认浏览器未打开。")
     return result

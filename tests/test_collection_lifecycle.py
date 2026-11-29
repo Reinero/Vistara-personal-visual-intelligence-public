@@ -485,8 +485,11 @@ def test_browser_thumbnail_checks_session_and_current_visibility(container, clie
     with TestClient(create_app(container, "test-local-token"), base_url=origin) as browser:
         media = f"/media/{aid}/thumbnail"
         assert browser.get(media).status_code == 401
+        issued = browser.post("/api/runtime/ui-ticket", headers={"Authorization": "Bearer test-local-token"},
+                              json={"epoch": container.store.epoch()})
+        assert issued.status_code == 201
         assert browser.post(
-            "/ui-session", headers={"Authorization": "Bearer test-local-token", "Origin": origin}
+            "/ui-session", headers={"Authorization": "Bearer " + issued.json()["ticket"], "Origin": origin}
         ).status_code == 204
         thumbnail = browser.get(media)
         assert thumbnail.status_code == 200

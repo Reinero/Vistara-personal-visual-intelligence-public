@@ -28,7 +28,7 @@ class FakeRuntime:
         if self.fail:
             raise PVIError("START_FAILED", "合成启动失败", 409)
         return {
-            "url": f"http://127.0.0.1:{self.calls[-1].api.port}/#token=synthetic",
+            "url": f"http://127.0.0.1:{self.calls[-1].api.port}/session#ticket=synthetic",
             "status": {"worker_online": True},
         }
 
@@ -98,7 +98,7 @@ def test_create_registers_originals_but_does_not_scan_or_compute_and_opens_impor
     assert not (flow.preferences / "last-profile.json").exists()
     info = flow.inspect(entry)
     result = flow.open(entry, info["identity"])
-    assert "/#token=" in result["url"]
+    assert "/session#ticket=" in result["url"]
     assert runtime.calls and not runtime.calls[0].modules.vision_tagger
     assert phases == ["CREATING", "CREATED"]
     assert hashlib.sha256(original.read_bytes()).hexdigest() == digest
@@ -130,7 +130,7 @@ def test_existing_data_without_config_requires_explicit_basic_mode(existing, tmp
     assert caught.value.code == "BASIC_MODE_CONFIRMATION_REQUIRED"
     assert not runtime.calls
     result = flow.open(entry, state["identity"], confirm_basic=True)
-    assert "/#token=" in result["url"]
+    assert "/session#ticket=" in result["url"]
     assert not runtime.calls[0].modules.vision_tagger
     assert not runtime.calls[0].modules.evaluation_compute
 
@@ -283,7 +283,7 @@ def test_new_entry_opens_real_runtime_and_remembers_only_verified_session(tmp_pa
     try:
         result = flow.open(entry, flow.inspect(entry)["identity"])
         assert result["status"]["data_dir"] == str(entry.data_dir)
-        assert "/#token=" in result["url"]
+        assert "/session#ticket=" in result["url"]
         assert (flow.preferences / "last-profile.json").is_file()
     finally:
         if runtime.child is not None and runtime.child.poll() is None:

@@ -157,7 +157,13 @@ class RuntimeController:
         self.read_opener = read_opener
 
     def probe(self, settings):
-        """A stale session file or unrelated HTTP server is never sufficient."""
+        session = self.core_session(settings)
+        if session is not None:
+            return {"status": session["status"]}
+
+    def core_session(self, settings):
+        """Read credentials for trusted Core API callers after checking the instance."""
+
         path = settings.data_dir / "runtime/session.json"
         try:
             if has_link(path) or path.stat().st_size > 8192 or path.stat().st_nlink != 1:
@@ -192,14 +198,62 @@ class RuntimeController:
                 settings.data_dir
             ):
                 return None
-            return {"status": status, "url": url + "/#token=" + session["token"]}
+            return {"status": status, "origin": url, "token": session["token"]}
         except (OSError, ValueError, KeyError, PVIError, urllib.error.URLError, http.client.HTTPException):
             return None
 
+    def _runtime_request(self, session, path, *, data=None, key=None, read=False):
+        request = urllib.request.Request(
+            session["origin"] + path,
+            data=None if read else json.dumps(data or {"epoch": session["status"]["epoch"]}).encode(),
+            headers={"Authorization": "Bearer " + session["token"], "Content-Type": "application/json"},
+        )
+        if key:
+            request.add_header("Idempotency-Key", key)
+        opener = self.read_opener or urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect()
+        )
+        try:
+            with opener.open(request, timeout=3) as response:
+                return json.loads(read_bounded(response, 16384))
+        except (OSError, ValueError, http.client.HTTPException):
+            raise PVIError("RUNTIME_REQUEST_FAILED", "后台状态已变化，请刷新并重试。", 409) from None
+
+    def _launch_descriptor(self, session):
+        payload = self._runtime_request(session, "/api/runtime/ui-ticket")
+        ticket = payload.get("ticket")
+        if payload.get("epoch") != session["status"]["epoch"] or not isinstance(ticket, str) or len(ticket) != 43:
+            raise PVIError("UI_TICKET_INVALID", "未收到有效的本机启动票据。", 409)
+        return {
+            "status": session["status"],
+            "url": session["origin"] + "/session#ticket=" + ticket,
+            "expires_in": payload["expires_in"],
+        }
+
     def start(self, config, timeout=30):
         settings = load_settings(Path(config))
-        existing = self.probe(settings)
+        if not (settings.data_dir / "db/pvi.sqlite3").is_file():
+            if self.child is not None and self.child.poll() is None:
+                raise PVIError("START_PENDING", "上次启动仍在进行，请稍后重试。", 409)
+            raise PVIError("INITIALIZATION_REQUIRED", "请先初始化新数据目录，或选择已有数据配置", 409)
+        runtime = settings.data_dir / "runtime"
+        with directory_guard(settings.data_dir):
+            runtime.mkdir(exist_ok=True)
+        lock = runtime / "launch.lock"
+        try:
+            with directory_guard(runtime):
+                if has_link(lock):
+                    raise PVIError("DATA_DIRECTORY_UNSAFE", "启动锁路径异常", 409)
+                with FileLock(str(lock), timeout=timeout):
+                    return self._start(config, settings, timeout)
+        except Timeout as exc:
+            raise PVIError("START_PENDING", "另一个启动请求仍在准备服务，请稍后重试。", 409) from exc
+
+    def _start(self, config, settings, timeout):
+        existing = self.core_session(settings)
         if existing:
+            if existing["status"].get("stopping"):
+                raise PVIError("START_PENDING", "后台正在安全退出，请等待后重新打开。", 409)
             if (
                 existing["status"].get("config_digest")
                 != hashlib.sha256(settings.model_dump_json().encode()).hexdigest()
@@ -209,11 +263,9 @@ class RuntimeController:
                 )
             if existing["status"].get("web_client") != "szurubooru" or existing["status"].get("schema") != SCHEMA_HEAD:
                 raise PVIError("CONFIG_RESTART_REQUIRED", "旧服务仍在运行；请从 PVI 安全停止后重新进入图库。", 409)
-            return existing
+            return self._launch_descriptor(existing)
         if self.child is not None and self.child.poll() is None:
             raise PVIError("START_PENDING", "上次启动仍在进行，请稍后重试；不会重复启动后台进程", 409)
-        if not (settings.data_dir / "db/pvi.sqlite3").is_file():
-            raise PVIError("INITIALIZATION_REQUIRED", "请先初始化新数据目录，或选择已有数据配置", 409)
         from services.webui.delivery import ready
 
         if not ready():
@@ -256,9 +308,9 @@ class RuntimeController:
         )
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            value = self.probe(settings)
+            value = self.core_session(settings)
             if value:
-                return value
+                return self._launch_descriptor(value)
             if self.child.poll() is not None:
                 raise PVIError(
                     "START_FAILED",
@@ -267,6 +319,61 @@ class RuntimeController:
                 )
             time.sleep(0.2)
         raise PVIError("START_PENDING", "尚未确认启动完成；请刷新状态，不要重复启动或强制结束进程", 409)
+
+    def desktop_session(self, settings, expected_epoch=None):
+        session = self.core_session(settings)
+        if session:
+            status = session["status"]
+            digest = hashlib.sha256(settings.model_dump_json().encode()).hexdigest()
+            if status["config_digest"] != digest or (
+                expected_epoch is not None and status["epoch"] != expected_epoch
+            ):
+                raise PVIError("RUNTIME_CHANGED", "后台实例或配置已变化，请重新打开桌面。", 409)
+        return session
+
+    def request_stop(self, settings, *, expected_epoch=None):
+        session = self.desktop_session(settings, expected_epoch)
+        if session:
+            if session["status"].get("stopping"):
+                return {"state": "STOP_REQUESTED"}
+            return self._runtime_request(session, "/api/runtime/stop")
+        with offline(settings):
+            return {"state": "STOPPED"}
+
+    def desktop_activity(self, settings, expected_epoch=None):
+        session = self.desktop_session(settings, expected_epoch)
+        if session:
+            status = session["status"]
+            activity = self._runtime_request(session, "/api/runtime/activity", read=True)
+            phase = "STOPPING" if status.get("stopping") else "RUNNING"
+            return {"state": phase, "worker_online": status["worker_online"], **activity}
+        from pvi_core.bootstrap.container import maintenance_store
+        from pvi_core.jobs.adapters.repository import SQLJobs
+
+        with offline(settings):
+            store = maintenance_store(settings)
+            try:
+                with store.read() as tx:
+                    return {"state": "STOPPED", **SQLJobs(store).desktop_activity(tx)}
+            finally:
+                store.engine.dispose()
+
+    def retry_desktop_job(self, settings, job_id, expected_epoch):
+        session = self.desktop_session(settings, expected_epoch)
+        if not session or session["status"].get("stopping"):
+            raise PVIError("RETRY_CONTEXT", "请先重新打开图库，再重试任务。", 409)
+        activity = self._runtime_request(session, "/api/runtime/activity", read=True)
+        row = next((job for job in activity["retryable"] if job["job_id"] == job_id), None)
+        if not row:
+            raise PVIError("JOB_NOT_RETRYABLE", "任务已变化，请刷新。", 409)
+        payload = {"desktop_epoch": expected_epoch}
+        operation = row.get("operation")
+        path = "/api/jobs/" + job_id + "/retry"
+        if operation:
+            path = "/api/runtime/retry-collection"
+            payload["job_id"] = job_id
+        return self._runtime_request(session, path, data=payload, key="desktop-retry-" + job_id)
+
 
     def stop(self, settings, timeout=45):
         deadline = time.monotonic() + timeout

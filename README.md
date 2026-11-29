@@ -7,12 +7,10 @@
 <p align="center">Personal Visual Intelligence · 面向个人插画收藏的本地图库</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/download/v0.2.0/Vistara-pvi-0.2.0-windows-x64-setup.exe"><strong>⬇ 下载 Windows x64 安装包</strong></a>
-  · <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.0">发布说明与 SHA-256</a>
-  · <a href="#界面预览">界面预览</a>
+  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.1.0-early-access"><strong>⬇ 下载 Windows 11 x64 桌面版 · Early Access</strong></a>
 </p>
 
-下载后双击即可安装，无需预装 Git 或 Python。首次安装需要联网，程序会下载并校验约 710 MB 的模型。完成后可从 Windows 开始菜单打开 **Personal Visual Intelligence**。
+从上方发行页的 Assets 下载 Setup 后双击安装。首次安装需联网准备 Python、WebView2 和模型。安装后从开始菜单打开 **Vistara-pvi** 启动 Tauri 桌面应用，或选择 **Vistara-pvi Web** 使用同一图库。**Vistara-pvi 安装维护**提供程序回退和卸载。验收范围及尚待验证的系统工况见发行说明。
 
 ## 界面预览
 

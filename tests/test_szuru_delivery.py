@@ -12,7 +12,13 @@ def test_desktop_bootstrap_and_routes(container):
         assert web.get("/api/info").status_code == 401
         assert web.get("/api/libraries").status_code == 401
         assert web.post("/ui-session", headers={"Origin":origin}).status_code == 403
-        response = web.post("/ui-session", headers={"Origin":origin, "Authorization":"Bearer desktop-fixture"})
+        assert web.post("/ui-session", headers={"Origin": origin, "Authorization": "Bearer desktop-fixture"}).status_code == 403
+        issued = web.post("/api/runtime/ui-ticket", headers={"Authorization": "Bearer desktop-fixture"},
+                          json={"epoch": container.store.epoch()})
+        assert issued.status_code == 201
+        exchange = {"Origin": origin, "Authorization": "Bearer " + issued.json()["ticket"]}
+        response = web.post("/ui-session", headers=exchange)
+        assert web.post("/ui-session", headers=exchange).status_code == 403
         assert response.status_code == 204 and "HttpOnly" in response.headers["set-cookie"]
         for path in ("/", "/browse", "/imports", "/tag-browse-preview", "/tags/view=words"):
             assert "top-navigation-holder" in web.get(path).text

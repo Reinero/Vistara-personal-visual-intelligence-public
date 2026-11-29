@@ -26,8 +26,8 @@ def connected(container, client, monkeypatch):
     gateway = AgentClient(container.settings)
     monkeypatch.setattr(
         gateway.runtime,
-        "probe",
-        lambda settings: {"url": f"http://127.0.0.1:{settings.api.port}/#token=test-session", "status": {}},
+        "core_session",
+        lambda settings: {"token": "test-session", "status": {}},
     )
 
     class Bridge:
@@ -144,7 +144,7 @@ def test_unknown_write_result_keeps_original_key(gateway):
 
 
 def test_agent_does_not_assume_stale_session(gateway, monkeypatch):
-    monkeypatch.setattr(gateway.runtime, "probe", lambda settings: None)
+    monkeypatch.setattr(gateway.runtime, "core_session", lambda settings: None)
     with pytest.raises(PVIError) as caught:
         gateway.call("runtime")
     assert caught.value.code == "AGENT_BACKEND_UNAVAILABLE"

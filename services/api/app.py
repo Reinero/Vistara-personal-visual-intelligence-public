@@ -68,7 +68,10 @@ def public_job(job):
 
 
 def create_app(container, token: str, *, request_shutdown=None):
+    from services.webui.sessions import BrowserSessions
+
     c = container
+    ui_sessions = BrowserSessions()
 
     def job_view(job):
         result = public_job(job)
@@ -292,6 +295,9 @@ def create_app(container, token: str, *, request_shutdown=None):
     from services.api.system_logs import register_system_logs
     register_system_logs(app, c)
 
+    def stopping():
+        return request_shutdown is not None and (c.settings.data_dir / "runtime/stop.request").exists()
+
     @app.get("/api/runtime/status")
     def runtime_status():
         schema = c.store.schema_version()
@@ -305,10 +311,37 @@ def create_app(container, token: str, *, request_shutdown=None):
                 "worker_online": online,
                 "web_client": "szurubooru",
                 "project_entry": "vistara-source-checkpoints-v1",
+                "ui_ticket_version": 1,
+                "stopping": stopping(),
                 "modules": c.settings.modules.model_dump(),
                 "config_digest": hashlib.sha256(c.settings.model_dump_json().encode()).hexdigest(),
                 "maintenance_mode": "OFFLINE_DESKTOP",
             }
+
+    @app.get("/api/runtime/activity")
+    def runtime_activity():
+        with c.store.read() as tx:
+            return {"epoch": c.store.epoch(tx), **c.jobs.desktop_activity(tx)}
+
+    @app.post("/api/runtime/ui-ticket", status_code=201)
+    def issue_ui_ticket(request: Request):
+        # Core authentication runs first. A renderer cannot mint launch tickets.
+        with c.store.read() as tx:
+            epoch = c.store.epoch(tx)
+        if request.headers.get("origin") or request.state.payload != {"epoch": epoch}:
+            raise PVIError("UI_TICKET_CONTEXT", "运行实例已变化，请重新打开项目。", 409)
+        if stopping():
+            raise PVIError("STOP_PENDING", "后台正在安全退出，请等待后重新打开。", 409)
+        return {"ticket": ui_sessions.issue(), "epoch": epoch, "expires_in": ui_sessions.TICKET_TTL}
+
+    @app.post("/api/runtime/stop", status_code=202)
+    def stop_runtime(request: Request):
+        with c.store.read() as tx:
+            epoch = c.store.epoch(tx)
+        if request_shutdown is None or request.headers.get("origin") or request.state.payload != {"epoch": epoch}:
+            raise PVIError("STOP_CONTEXT", "服务已变化，请重新核对后台状态。", 409)
+        request_shutdown()
+        return {"state": "STOP_REQUESTED"}
 
     @app.get("/api/openapi.json")
     def openapi():
@@ -701,6 +734,13 @@ def create_app(container, token: str, *, request_shutdown=None):
     def retry(job_id: str, request: Request):
         def action(tx):
             previous = c.jobs.get(tx, job_id)
+            epoch = request.state.payload.get("desktop_epoch")
+            if "desktop_epoch" in request.state.payload:
+                if not epoch or request.headers.get("origin") or epoch != c.store.epoch(tx) or stopping():
+                    raise PVIError("RETRY_CONTEXT", "后台服务已变化，请刷新任务后重试。", 409)
+                allowed = c.jobs.desktop_activity(tx)["retryable"]
+                if not any(row["job_id"] == job_id and not row["operation"] for row in allowed):
+                    raise PVIError("JOB_NOT_RETRYABLE", "任务已变化，请刷新。", 409)
             if previous["kind"] in {"collections.manual_members", "assets.member_selection_prepare"}:
                 raise PVIError("MANUAL_CONTROL_REQUIRED", "请在原相册/成员批次中控制", 409)
             if previous["kind"] == "assets.selection_prepare":
@@ -764,7 +804,8 @@ def create_app(container, token: str, *, request_shutdown=None):
     from services.webui.delivery import DesktopFrontend
 
     app.add_middleware(
-        DesktopFrontend, port=c.settings.api.port, token=token, request_shutdown=request_shutdown,
+        DesktopFrontend, port=c.settings.api.port, token=token, sessions=ui_sessions, request_shutdown=request_shutdown,
         read_thumbnail=lambda asset_id: gallery_thumbnail_bytes(c.assets, asset_id),
     )
+    app.state.ui_sessions = ui_sessions
     return app

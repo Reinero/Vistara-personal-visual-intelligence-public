@@ -40,6 +40,10 @@ class Retry(StrictModel):
     job_id: UUID
 
 
+class DesktopRetry(Retry):
+    desktop_epoch: str = Field(min_length=1, max_length=128)
+
+
 def register_collection_lifecycle(app, c, mutate, token):
     owner = CollectionLifecycle(c)
 
@@ -102,36 +106,50 @@ def register_collection_lifecycle(app, c, mutate, token):
         with c.store.read() as tx:
             return lookup(tx, operation)
 
+    def retry_receipt(tx, operation, job_id):
+        result = lookup(tx, operation)
+        key, label = (
+            ("projection_job", "projection")
+            if result["projection_job"] == str(job_id)
+            else ("job_id", "scan")
+        )
+        if result[key] != str(job_id) or result[label]["state"] not in {
+            "FAILED",
+            "PARTIAL",
+            "CANCELLED",
+        }:
+            raise PVIError("COLLECTION_SCAN_CHANGED", "入库任务状态已变化，请刷新。", 409)
+        if key == "projection_job":
+            job = c.tag_projection.rebuild(tx)
+        else:
+            if c.jobs.busy(tx, result["library_id"]):
+                raise PVIError("LIBRARY_BUSY", "该合集已有入库任务。", 409)
+            job = c.workflows.queue(
+                tx, result["library_id"], force_verify=True, retry_of=result[key], catalog_only=True
+            )
+        result[key] = job["job_id"]
+        result.pop("scan", None)
+        result.pop("projection", None)
+        tx.connection.execute(
+            text("UPDATE collection_lifecycle SET result_json=:r WHERE operation_id=:i"),
+            {"r": json.dumps(result), "i": operation},
+        )
+        return 200, result
+
     @app.post("/api/collections/lifecycle/{operation}/retry")
     def retry(operation: str, body: Retry, request: Request):
+        return mutate(request, lambda tx: retry_receipt(tx, operation, body.job_id))
+
+    @app.post("/api/runtime/retry-collection")
+    def retry_from_desktop(body: DesktopRetry, request: Request):
         def action(tx):
-            result = lookup(tx, operation)
-            key, label = (
-                ("projection_job", "projection")
-                if result["projection_job"] == str(body.job_id)
-                else ("job_id", "scan")
-            )
-            if result[key] != str(body.job_id) or result[label]["state"] not in {
-                "FAILED",
-                "PARTIAL",
-                "CANCELLED",
-            }:
+            if (request.headers.get("origin") or body.desktop_epoch != c.store.epoch(tx)
+                    or (c.settings.data_dir / "runtime/stop.request").exists()):
+                raise PVIError("RETRY_CONTEXT", "后台已变化，请刷新。", 409)
+            row = next((job for job in c.jobs.desktop_activity(tx)["retryable"]
+                        if job["job_id"] == str(body.job_id) and job["operation"]), None)
+            if not row:
                 raise PVIError("COLLECTION_SCAN_CHANGED", "入库任务状态已变化，请刷新。", 409)
-            if key == "projection_job":
-                job = c.tag_projection.rebuild(tx)
-            else:
-                if c.jobs.busy(tx, result["library_id"]):
-                    raise PVIError("LIBRARY_BUSY", "该合集已有入库任务。", 409)
-                job = c.workflows.queue(
-                    tx, result["library_id"], force_verify=True, retry_of=result[key], catalog_only=True
-                )
-            result[key] = job["job_id"]
-            result.pop("scan", None)
-            result.pop("projection", None)
-            tx.connection.execute(
-                text("UPDATE collection_lifecycle SET result_json=:r WHERE operation_id=:i"),
-                {"r": json.dumps(result), "i": operation},
-            )
-            return 200, result
+            return retry_receipt(tx, row["operation"], body.job_id)
 
         return mutate(request, action)

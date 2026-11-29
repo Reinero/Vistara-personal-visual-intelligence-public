@@ -29,7 +29,7 @@ class Runtime:
         self.calls.append(settings)
         if self.failure:
             raise PVIError(self.failure, "合成启动尚未完成", 409)
-        return {"url": f"http://127.0.0.1:{settings.api.port}/#token=synthetic", "status": {}}
+        return {"url": f"http://127.0.0.1:{settings.api.port}/session#ticket=synthetic", "status": {}}
 
     def stop(self, settings):
         self.child = None
@@ -98,7 +98,7 @@ def case_first_use(root, flow, runtime, folder, urls):
     )
     target.invoke()
     settle(root)
-    assert root.opened and "/#token=" in urls[0]
+    assert root.opened and "/session#ticket=" in urls[0]
     assert (originals / "example.png").read_bytes() == before
     with sqlite3.connect(folder / "data/db/pvi.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM libraries").fetchone()[0] == 1
@@ -113,7 +113,7 @@ def case_resume(root, flow, runtime, folder, urls):
     runtime.calls.clear()
     root.discover(resume=True)
     settle(root)
-    assert len(runtime.calls) == 1 and "/#token=" in urls[0]
+    assert len(runtime.calls) == 1 and "/session#ticket=" in urls[0]
     assert root.opened
 
 
@@ -133,7 +133,7 @@ def case_upgrade(root, flow, runtime, folder, urls):
     assert root.opened and root.opened["backup"]
     assert (Path(root.opened["backup"]) / "manifest.json").is_file()
     assert (originals / "untouched.bin").read_bytes() == before
-    assert "/#token=" in urls[0]
+    assert "/session#ticket=" in urls[0]
 
 
 def case_upgrade_back(root, flow, runtime, folder, urls):
@@ -166,7 +166,7 @@ def case_failed_first_open(root, flow, runtime, folder, urls):
     runtime.failure = None
     button(root, "重新检查并继续").invoke()
     settle(root)
-    assert root.opened and "/#token=" in urls[0]
+    assert root.opened and "/session#ticket=" in urls[0]
     with sqlite3.connect(folder / "data/db/pvi.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM libraries").fetchone()[0] == 1
 

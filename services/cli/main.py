@@ -239,11 +239,16 @@ def start(config: Path | None = typer.Option(None)):
     except Timeout:
         typer.echo("Another PVI instance or maintenance command owns this data directory", err=True)
         raise typer.Exit(1)
+    install = Path(__file__).resolve().parents[2]
+    lease_path = install / ".pvi-in-use"
+    install_lease = None
     worker = None
     c = None
     owns_runtime = False
     stop_event = threading.Event()
     try:
+        if (install / ".pvi-release").is_file() and lease_path.is_file():
+            install_lease = lease_path.open("rb")
         with socket.socket() as probe:
             probe.bind((settings.api.host, settings.api.port))
         c = build(settings)
@@ -300,9 +305,10 @@ def start(config: Path | None = typer.Option(None)):
             ],
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
+        application = create_app(c, token, request_shutdown=stop_file.touch)
         server = uvicorn.Server(
             uvicorn.Config(
-                create_app(c, token, request_shutdown=stop_file.touch),
+                application,
                 host=settings.api.host,
                 port=settings.api.port,
                 access_log=False,
@@ -325,9 +331,8 @@ def start(config: Path | None = typer.Option(None)):
 
         watcher = threading.Thread(target=supervise, daemon=True)
         watcher.start()
-        typer.echo(
-            f"Open in your browser (local session, do not share): http://127.0.0.1:{settings.api.port}/#token={token}"
-        )
+        ticket = application.state.ui_sessions.issue()
+        typer.echo(f"Open in your browser within 30 seconds: http://127.0.0.1:{settings.api.port}/session#ticket={ticket}")
         server.run()
     finally:
         stop_event.set()
@@ -343,6 +348,8 @@ def start(config: Path | None = typer.Option(None)):
             if owns_runtime:
                 (settings.data_dir / "runtime" / "session.json").unlink(missing_ok=True)
             c.store.engine.dispose()
+        if install_lease is not None:
+            install_lease.close()
         lock.release()
 
 

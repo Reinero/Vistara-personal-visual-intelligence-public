@@ -1,4 +1,4 @@
-param([switch]$Launch, [string]$LogPath)
+﻿param([switch]$Launch, [string]$LogPath)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -9,6 +9,13 @@ $repo = Split-Path -Parent $PSScriptRoot
 $root = Join-Path $env:LOCALAPPDATA 'PVI-models'
 $pythonVersion = (Get-Content -Raw -LiteralPath (Join-Path $repo '.python-version')).Trim()
 $environment = Join-Path $repo '.venv'
+
+# Setup reads this stream; normal CLI users still receive the transcript and curl output.
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+function Write-SetupEvent($kind, $message, $file = '') {
+    $safe = $message -replace '[|\r\n]+', ' '
+    [Console]::WriteLine("PVI_SETUP|$kind|$safe|$file")
+}
 
 function Invoke-Checked($program, [string[]]$arguments) {
     & $program @arguments
@@ -36,10 +43,12 @@ function Receive-Verified($url, $path, $digest) {
     if (Test-Hash $path $digest) { return }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
     $partial = "$path.$([guid]::NewGuid()).part"
+    Write-SetupEvent download "正在下载 $(Split-Path -Leaf $path)" $partial
     Write-Host "Downloading $(Split-Path -Leaf $path)..."
     try {
         Invoke-Checked 'curl.exe' @('--fail', '--location', '--progress-bar', '--show-error',
             '--connect-timeout', '30', '--max-time', '900', '--retry', '3', '--output', $partial, $url)
+        Write-SetupEvent stage "正在校验 $(Split-Path -Leaf $path)"
         if (!(Test-Hash $partial $digest)) { throw "SHA-256 mismatch: $url" }
         Move-Item -LiteralPath $partial -Destination $path -Force
     } finally {
@@ -131,8 +140,10 @@ function Install-People($uv) {
     if (!(Test-Path -LiteralPath $peoplePython)) {
         Invoke-Checked $uv @('venv', '--python', $pythonVersion, '--managed-python', $peopleEnv)
     }
+    Write-SetupEvent stage "安装人物模型依赖"
     Invoke-Checked $uv @('pip', 'install', '--python', $peoplePython, 'numpy==1.26.4', 'scipy==1.17.1',
         'scikit-learn==1.7.2', 'Pillow==13.0.0', 'onnxruntime==1.32.0')
+    Write-SetupEvent stage "校验人物运行环境"
     Invoke-Checked $peoplePython @('-c', 'import onnxruntime, scipy, sklearn')
     Invoke-Checked $peoplePython @('-m', 'pvi_core.people.configure', '--weights', $weights, '--face', $face)
     Save-ManagedConfigHash $target
@@ -150,21 +161,30 @@ try {
     New-Item -ItemType Directory -Force -Path $root | Out-Null
     $lock = [IO.File]::Open((Join-Path $root 'windows-install.lock'), 'OpenOrCreate', 'Write', 'None')
     try {
+        Write-SetupEvent stage "准备下载工具"
         $uv = Get-Uv
+        Write-SetupEvent stage "准备 Python $pythonVersion 与锁定依赖"
         Write-Host 'Installing the PVI Python runtime...'
         Invoke-Checked $uv @('python', 'install', $pythonVersion, '--no-bin', '--no-registry')
         Invoke-Checked $uv @('sync', '--locked', '--python', $pythonVersion, '--managed-python',
             '--no-dev', '--extra', 'tagger', '--inexact')
         $python = Join-Path $environment 'Scripts/python.exe'
+        Write-SetupEvent stage "校验 Python 运行环境"
         Confirm-OnnxRuntime $python
+        Write-SetupEvent stage "准备标签模型"
         Install-Tagger $python
+        Write-SetupEvent stage "准备人物模型"
         Install-People $uv
+        Write-SetupEvent stage "检查图库配置"
         Invoke-Checked $python @('-m', 'scripts.initialize_windows_models', 'default-library')
     } finally {
         $lock.Dispose()
     }
     Write-Host 'PVI installation complete.'
     if ($Launch) { Invoke-Checked $python @('.') }
+} catch {
+    Write-SetupEvent error $_.Exception.Message
+    throw
 } finally {
     $env:UV_PROJECT_ENVIRONMENT = $previousEnvironment
     Pop-Location

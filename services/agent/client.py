@@ -197,15 +197,14 @@ class AgentClient:
             raise PVIError("AGENT_BODY_INVALID", "Body must be finite JSON data", 422) from exc
         if len(raw) > 65536:
             raise PVIError("AGENT_BODY_TOO_LARGE", "Request exceeds 64KiB", 422)
-        session = self.runtime.probe(self.settings)
+        session = self.runtime.core_session(self.settings)
         if not session:
             raise PVIError(
                 "AGENT_BACKEND_UNAVAILABLE",
                 "Start the configured PVI API and worker first; no session was assumed from a stale file",
                 503,
             )
-        parsed = urllib.parse.urlsplit(session["url"])
-        token = urllib.parse.parse_qs(parsed.fragment).get("token", [""])[0]
+        token = session["token"]
         url = f"http://127.0.0.1:{self.settings.api.port}" + route
         if query:
             url += "?" + urllib.parse.urlencode(query, doseq=True)

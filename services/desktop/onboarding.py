@@ -493,13 +493,15 @@ class Onboarding:
                 parts.scheme == "http"
                 and parts.hostname == "127.0.0.1"
                 and parts.port == entry.settings.api.port
-                and parts.fragment.startswith("token="),
+                and parts.path == "/session"
+                and not parts.username and not parts.password
+                and not parts.query
+                and parts.fragment.startswith("ticket="),
                 "ENTRY_RUNTIME_INVALID",
                 "未确认正确的本机会话，打开记录未更新",
                 409,
             )
-            path = "/"
-            url = urlunsplit((parts.scheme, parts.netloc, path, "", parts.fragment))
+            url = urlunsplit((parts.scheme, parts.netloc, "/session", "", parts.fragment))
             remember_profile(self.preferences, profile, opened=True)
             updated = replace(
                 entry,

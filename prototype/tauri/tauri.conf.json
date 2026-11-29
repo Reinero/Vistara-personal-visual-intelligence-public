@@ -1,0 +1,14 @@
+{
+  "productName": "Vistara-pvi",
+  "version": "0.1.0",
+  "identifier": "local.pvi.desktop",
+  "build": {"frontendDist": "chrome"},
+  "app": {
+    "windows": [],
+    "withGlobalTauri": false,
+    "security": {"csp": "default-src 'self'; style-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost"}
+  },
+  "bundle": {
+    "active": false
+  }
+}

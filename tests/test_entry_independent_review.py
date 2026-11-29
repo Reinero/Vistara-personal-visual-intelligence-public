@@ -28,7 +28,7 @@ class Runtime:
         self.calls.append(settings)
         if self.failure:
             raise PVIError("SYNTHETIC_START_FAILURE", "synthetic startup failure", 409)
-        return {"url": f"http://127.0.0.1:{settings.api.port}/#token=synthetic-only", "status": {}}
+        return {"url": f"http://127.0.0.1:{settings.api.port}/session#ticket=synthetic-only", "status": {}}
 
 
 def old_library(tmp_path):
@@ -141,7 +141,7 @@ def test_first_use_registers_selected_root_without_scanning_or_predicting(tmp_pa
         assert db.execute("SELECT root FROM libraries").fetchone()[0] == str(originals)
     assert digest(originals / "example.png") == before
     result = service.open(entry, service.inspect(entry)["identity"])
-    assert "/#token=" in result["url"]
+    assert "/session#ticket=" in result["url"]
     assert entry.new_library_id == result["entry"].new_library_id
 
 

@@ -13,14 +13,14 @@ def test_direct_first_open_and_resume(tmp_path, monkeypatch):
 
     def start(self, config):
         opened.append(Path(config))
-        return {"url": "http://127.0.0.1:8765/#token=fixture", "status": {}}
+        return {"url": "http://127.0.0.1:8765/session#ticket=fixture", "status": {}}
 
     monkeypatch.setattr(RuntimeController, "start", start)
     monkeypatch.setattr(RuntimeController, "probe", lambda *a: None)
     urls = []
     for _ in range(2):
         open_project(browser=lambda url: urls.append(url) or True)
-    assert urls == ["http://127.0.0.1:8765/#token=fixture"] * 2
+    assert urls == ["http://127.0.0.1:8765/session#ticket=fixture"] * 2
     assert opened[0] == opened[1] and opened[0].is_file()
 
 

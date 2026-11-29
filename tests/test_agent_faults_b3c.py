@@ -62,7 +62,7 @@ def test_real_http_short_frame_is_not_success(tmp_path, monkeypatch, write):
         settings = Settings(data_dir=tmp_path / "data", api={"port": port})
         client = AgentClient(settings)
         monkeypatch.setattr(
-            client.runtime, "probe", lambda _: {"url": f"http://127.0.0.1:{port}/#token=fixture"}
+            client.runtime, "core_session", lambda _: {"token": "fixture"}
         )
         with pytest.raises(PVIError) as caught:
             client.call(
@@ -76,7 +76,7 @@ def test_real_http_short_frame_is_not_success(tmp_path, monkeypatch, write):
 
 def test_incomplete_chunked_response_keeps_original_key(tmp_path, monkeypatch):
     client = AgentClient(Settings(data_dir=tmp_path / "data"))
-    monkeypatch.setattr(client.runtime, "probe", lambda _: {"url": "http://127.0.0.1:8765/#token=fixture"})
+    monkeypatch.setattr(client.runtime, "core_session", lambda _: {"token": "fixture"})
 
     class Broken:
         def open(self, *args, **kwargs):
