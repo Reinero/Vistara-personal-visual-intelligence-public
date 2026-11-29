@@ -33,8 +33,8 @@ function storageDetails(libraryId){
         return number.format(bytes)+" "+units[unit];
     }
     let loading=false;
-    details.addEventListener("toggle",async()=>{
-        if(!details.open || loading)return;
+    async function load(){
+        if(loading)return;
         loading=true;
         values.replaceChildren();
         status.textContent="正在统计…";
@@ -48,7 +48,50 @@ function storageDetails(libraryId){
             status.textContent="原图按最近入库记录统计。共享产物可能出现在多个合集的明细中。收起后再展开可重新统计。";
         }catch(e){status.textContent="无法获取空间占用。收起后再展开可重试。";}
         finally{loading=false;}
-    });
+    }
+    async function confirmCleanup(kind,title,opener){
+        const selection=await call("collection_cleanup_preview",libraryId,{kind});
+        const {d,body,status:message}=popup(title);
+        d.setAttribute("aria-label",title);
+        body.append(element("strong",selection.library));
+        if(kind==="tags"){
+            body.append(element("p","涉及 "+selection.tagged_assets+" 张独占图片。保留有历史引用或共享存储的预测 "+
+                selection.retained_results+" 条，可移除的预测 "+selection.removable_results+" 条。"));
+        }else{
+            body.append(element("p","移除 "+selection.scanned_assets+" 张独占图片的扫描记录及 "+
+                selection.face_count+" 个人脸框，并更新涉及的分组。"));
+        }
+        body.append(element("p","共享图片保留扫描结果。原图、缩略图和预览缓存保留。"));
+        const affected=kind==="tags"?selection.tagged_assets:selection.scanned_assets;
+        if(selection.blocked){message.textContent="相关任务仍在排队或运行。任务完成后可重新预览。";}
+        else if(!affected){message.textContent="没有可清理的独占扫描结果。";}
+        else{
+            const key=crypto.randomUUID();
+            const close=d.lastElementChild;
+            const confirm=safe("确认"+title,async()=>{
+                close.disabled=true;
+                try{
+                    const result=await call("collection_cleanup_confirm",libraryId,{kind,preview:selection.preview},{},key);
+                    confirm.remove();
+                    await load();
+                    message.textContent=kind==="people"
+                        ?"已清理人脸记录。已释放的数据库页可供图库复用。"
+                        :"已清理当前预测。已释放文件 "+format(result.released_bytes)+
+                        (result.projection_job?"，标签索引正在更新。":"。");
+                }finally{close.disabled=false;}
+            },message);
+            d.addEventListener("cancel",e=>{if(close.disabled)e.preventDefault();});
+            body.append(confirm);
+        }
+        d.addEventListener("close",()=>{if(opener.isConnected)opener.focus();});
+    }
+    const actions=element("div","",{class:"collection-actions"});
+    for(const [kind,title] of [["tags","清理标签预测"],["people","清理人脸数据"]]){
+        const opener=safe(title,()=>confirmCleanup(kind,title,opener),status);
+        actions.append(opener);
+    }
+    details.append(actions);
+    details.addEventListener("toggle",()=>{if(details.open)load();});
     return details;
 }
 function setting(){

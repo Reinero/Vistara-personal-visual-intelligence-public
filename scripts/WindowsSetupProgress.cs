@@ -51,9 +51,7 @@ internal sealed class SetupProgress : Form
         detail.Multiline = true;
         detail.ReadOnly = true;
         detail.ScrollBars = ScrollBars.Vertical;
-        detail.Text = browse.Enabled
-            ? "选择应用安装位置，也可使用上方默认目录。请选择与图库分开的目录。首次安装需要联网准备依赖。"
-            : "更新使用上方已安装目录，保留已有版本回退入口。图库和原图保留在各自目录。";
+        detail.Text = LocationDescription();
         primary.SetBounds(344, 270, 106, 32);
         close.SetBounds(459, 270, 84, 32);
         primary.Text = "安装";
@@ -92,13 +90,20 @@ internal sealed class SetupProgress : Form
                 selected.ValidateNewDirectory();
                 chosen = selected;
                 location.Text = chosen.Root;
-                detail.Text = "即将安装到上方目录。可在安装目录中双击 Uninstall-PVI.exe 卸载。";
+                detail.Text = LocationDescription();
             }
             catch (Exception error)
             {
                 detail.Text = error.Message;
             }
         }
+    }
+
+    private string LocationDescription()
+    {
+        return "新建图库的数据库、缩略图、预览缓存和扫描结果默认放在：\r\n" +
+            Path.Combine(chosen.Root, "library-data") +
+            "\r\n已配置图库仍使用原位置。原图保留在用户登记的目录。";
     }
 
     private void StartInstall()

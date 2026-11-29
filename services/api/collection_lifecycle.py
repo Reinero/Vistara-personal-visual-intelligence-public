@@ -15,6 +15,7 @@ from pvi_core.kernel.tag_types import canonical
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.config import StrictModel
 from pvi_core.workflows.collection_lifecycle import CollectionLifecycle
+from pvi_core.workflows.collection_scan_cleanup import apply_cleanup, plan_cleanup, reclaim_loose_predictions
 from pvi_core.workflows.collection_storage import collection_storage
 
 
@@ -45,12 +46,54 @@ class DesktopRetry(Retry):
     desktop_epoch: str = Field(min_length=1, max_length=128)
 
 
+class CleanupSelection(StrictModel):
+    kind: Literal["tags", "people"]
+
+
+class CleanupConfirmation(CleanupSelection):
+    preview: str = Field(pattern=r"^[0-9]+\.[a-f0-9]{64}\.[a-f0-9]{64}$")
+
+
 def register_collection_lifecycle(app, c, mutate, token):
     owner = CollectionLifecycle(c)
 
     @app.get("/api/collections/{library_id}/storage")
     def storage(library_id: UUID):
         return collection_storage(c, str(library_id))
+
+    def cleanup_signature(library_id, kind, expiry, fingerprint):
+        data = canonical([str(library_id), kind, expiry, fingerprint])
+        return hmac.new(token.encode(), data.encode(), hashlib.sha256).hexdigest()
+
+    @app.post("/api/collections/{library_id}/storage/cleanup/preview")
+    def cleanup_preview(library_id: UUID, body: CleanupSelection):
+        with c.store.read() as tx:
+            view, fingerprint, *_ = plan_cleanup(c, tx, str(library_id), body.kind)
+        expires = int(time.time()) + 600
+        signed = cleanup_signature(library_id, body.kind, expires, fingerprint)
+        return dict(view, preview=f"{expires}.{fingerprint}.{signed}")
+
+    @app.post("/api/collections/{library_id}/storage/cleanup/confirm")
+    def cleanup_confirm(library_id: UUID, body: CleanupConfirmation, request: Request):
+        def action(tx):
+            expires, fingerprint, signed = body.preview.split(".")
+            expiry = int(expires)
+            if expiry < time.time() or not hmac.compare_digest(
+                signed, cleanup_signature(library_id, body.kind, expiry, fingerprint)
+            ):
+                raise PVIError("COLLECTION_PREVIEW_STALE", "清理预览已失效，请重新预览。", 409)
+            return 200, apply_cleanup(c, tx, str(library_id), body.kind, fingerprint)
+
+        _, result = c.store.mutate(
+            request.method, request.url.path, request.headers.get("idempotency-key", ""),
+            request.state.payload, action,
+        )
+        files = result.pop("reclaim_files")
+        try:
+            released = reclaim_loose_predictions(c, files)
+        except (OSError, PVIError):
+            released = 0
+        return dict(result, released_bytes=released)
 
     def signature(selection, expiry, fingerprint):
         data = canonical([selection.model_dump(include=set(Selection.model_fields)), expiry, fingerprint])

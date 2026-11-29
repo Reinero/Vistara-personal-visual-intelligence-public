@@ -510,7 +510,10 @@ class TaggerRegistry:
         fp = profile["fingerprint"]
         # Preserve the legacy default, but a READY assignment selects an exact
         # artifact ahead of that cache entry, regardless of execution device.
-        outputs = {row["asset_id"]: row for row in self.predictions_for(tx, fp)}
+        cleared = {
+            row["asset_id"] for row in assignments if row.get("reason_code") == "COLLECTION_PREDICTIONS_CLEARED"
+        }
+        outputs = {row["asset_id"]: row for row in self.predictions_for(tx, fp) if row["asset_id"] not in cleared}
         for assignment in assignments:
             if assignment["state"] != "READY" or not assignment["prediction_id"]:
                 continue

@@ -8,6 +8,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 WORKSPACE = Path(__file__).resolve().parents[2]
 
 
+def default_data_dir() -> Path:
+    legacy = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "PVI"
+    if WORKSPACE.parent.name == "versions" and (WORKSPACE / ".pvi-release").is_file():
+        installed = WORKSPACE.parent.parent / "library-data"
+        if not (installed / "config/local.toml").is_file() and (legacy / "db/pvi.sqlite3").is_file():
+            return legacy
+        return installed
+    return legacy
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -110,7 +120,7 @@ class Settings(StrictModel):
     model_inputs: ModelInputsConfig = Field(default_factory=ModelInputsConfig)
     display_cache: DisplayCacheConfig = Field(default_factory=DisplayCacheConfig)
     config_version: Literal[1] = 1
-    data_dir: Path = Field(default_factory=lambda: Path(os.environ.get("LOCALAPPDATA", Path.home())) / "PVI")
+    data_dir: Path = Field(default_factory=default_data_dir)
     api: APIConfig = Field(default_factory=APIConfig)
     modules: Modules = Field(default_factory=Modules)
     encoder: EncoderConfig = Field(default_factory=EncoderConfig)

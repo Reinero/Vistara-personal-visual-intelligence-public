@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from pvi_core.bootstrap.container import build
-from pvi_core.platform.config import Settings, load_settings
+from pvi_core.platform.config import Settings, default_data_dir, load_settings
 from services.desktop.model_defaults import activate_installed, installed, register_installed, with_models
 from services.desktop.onboarding import Onboarding
 from services.desktop.runtime_controller import initialize, offline, write_profile
@@ -39,9 +39,14 @@ def default_library():
         return
 
     appdata = Path(os.environ["LOCALAPPDATA"])
-    target = appdata / "PVI"
+    target = default_data_dir()
     settings_path = target / "config/local.toml"
-    pending = appdata / "PVI-models/windows-install-pending"
+    if target == appdata / "PVI":
+        pending_name = "windows-install-pending"
+    else:
+        identity = hashlib.sha256(os.fsencode(os.path.normcase(str(target)))).hexdigest()
+        pending_name = "windows-install-pending-" + identity
+    pending = appdata / "PVI-models" / pending_name
     tagger = Path(os.environ.get("PVI_INSTALLED_TAG_MODELS") or appdata / "PVI-models/tags/models.json")
     stamp = tagger.with_name(tagger.name + ".pvi-managed")
     if not stamp.is_file() or not tagger.is_file():
