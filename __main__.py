@@ -14,7 +14,7 @@ def main():
         / ("pythonw.exe" if sys.executable.lower().endswith("pythonw.exe") else "python.exe")
     )
     if runtime.is_file() and Path(sys.prefix).resolve() != (root / ".venv").resolve():
-        raise SystemExit(subprocess.call([str(runtime), str(root), *sys.argv[1:]], cwd=root))
+        raise SystemExit(subprocess.call([str(runtime), str(root), *sys.argv[1:]]))
     from services.desktop.project import main as open_project
 
     open_project()

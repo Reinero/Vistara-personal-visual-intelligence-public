@@ -1,14 +1,16 @@
 """JSON lines protocol for the installed desktop host. Stdout is its private pipe."""
 import argparse
+import hashlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
 from uuid import UUID
 
 from pvi_core.kernel.types import PVIError
-from pvi_core.platform.config import load_settings
-from services.desktop.project import prepare_project
+from pvi_core.platform.config import Settings, load_settings
+from services.desktop.project import prepare_project, select_config
 from services.desktop.runtime_controller import RuntimeController, offline
 
 
@@ -18,13 +20,13 @@ def emit(state, **details):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("prepare", "stop", "status", "activity", "watch-stop", "retry"))
+    parser.add_argument("action", choices=("select", "prepare", "stop", "status", "activity", "watch-stop", "retry"))
     parser.add_argument("--config", type=Path)
     parser.add_argument("--epoch")
     parser.add_argument("--job")
     args = parser.parse_args()
     try:
-        if args.action != "prepare":
+        if args.action not in {"select", "prepare"}:
             if args.config is None:
                 raise PVIError("PROFILE_REQUIRED", "请使用已打开项目的运行配置。", 422)
             settings = load_settings(args.config)
@@ -70,7 +72,17 @@ def main():
                     with offline(settings):
                         emit("STOPPED")
             return
-        prepared = prepare_project(args.config)
+        selection = select_config(args.config)
+        if args.action == "select":
+            selected, _ = selection
+            path = selected or Settings().data_dir / "config/local.toml"
+            settings = load_settings(path) if selected or path.is_file() else Settings()
+            identity = hashlib.sha256(os.fsencode(os.path.normcase(str(settings.data_dir)))).hexdigest()
+            emit("SELECTED", identity=identity)
+            # A duplicate instance exits here without starting Core or issuing a ticket.
+            if sys.stdin.readline(64).strip() != "open":
+                return
+        prepared = prepare_project(selection=selection)
         if prepared.requires_upgrade:
             emit("UPGRADE_REQUIRED", current_schema=prepared.state["schema"],
                  target_schema=prepared.state["current_schema"])
@@ -91,6 +103,9 @@ def main():
              expires_in=result["expires_in"], worker_online=result["status"]["worker_online"],
              config=str(result["entry"].source_config))
     except PVIError as exc:
+        if exc.code == "ENTRY_CANCELLED":
+            emit("CANCELLED")
+            return
         emit("BUSY" if exc.code in {"RUNTIME_BUSY", "START_PENDING", "ENTRY_BUSY"} else "ERROR",
              code=exc.code, message=exc.message)
     except (OSError, ValueError):

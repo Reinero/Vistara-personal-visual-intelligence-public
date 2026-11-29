@@ -61,13 +61,38 @@ class PreparedProject:
 
 
 
-def prepare_project(config=None):
-    owner = Onboarding()
-    pointer = owner.preferences / "last-profile.json"
+def remembered_config(pointer):
+    raw = _small_file(pointer, 8192)
+    try:
+        record = json.loads(raw)
+        saved = record.get("config") if isinstance(record, dict) else None
+        if isinstance(saved, str) and Path(saved).is_absolute() and Path(saved).is_file():
+            return Path(saved)
+    except (ValueError, OSError):
+        pass
+    from tkinter import filedialog
+
+    selected = filedialog.askopenfilename(
+        title="上次图库配置已移动或记录损坏，请选择原图库的配置文件",
+        filetypes=[("图库配置", "*.toml"), ("所有文件", "*.*")],
+    )
+    if not selected:
+        raise PVIError("ENTRY_CANCELLED", "已取消选择图库。", 409)
+    return Path(selected)
+
+
+def select_config(config=None):
+    pointer = Onboarding().preferences / "last-profile.json"
     config = config or os.environ.get("PVI_CONFIG")
     explicit = bool(config)
     if not config and pointer.exists():
-        config = json.loads(_small_file(pointer, 8192))["config"]
+        config = remembered_config(pointer)
+    return (Path(config).absolute() if config else None), explicit
+
+
+def prepare_project(config=None, *, selection=None):
+    owner = Onboarding()
+    config, explicit = select_config(config) if selection is None else selection
     if not config:
         settings = Settings(modules={"taxonomy": True, "collections": True})
         config = settings.data_dir / "config/local.toml"
@@ -129,6 +154,8 @@ def main():
     try:
         open_project(args.config)
     except Exception as exc:
+        if isinstance(exc, PVIError) and exc.code == "ENTRY_CANCELLED":
+            return
         from tkinter import messagebox
 
         messagebox.showerror("无法打开 Vistara-pvi", str(exc))

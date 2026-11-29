@@ -129,13 +129,22 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
+    let selected = match bridge::select(&install, config.as_deref())? {
+        Some(selected) => selected,
+        None => return Ok(()),
+    };
+    let mut context = tauri::generate_context!();
+    context
+        .config_mut()
+        .identifier
+        .push_str(&format!(".{}", selected.identity));
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_desktop(app)))
         .manage(CaptionState(std::sync::Mutex::new((false, "darkroom".into(), "dark".into()))))
         .manage(lifecycle::Lifecycle::default())
         .invoke_handler(tauri::generate_handler![caption_action, lifecycle::runtime_action])
         .setup(move |app| {
-            let launch = match bridge::prepare(&install, config.as_deref()) {
+            let launch = match bridge::prepare(selected) {
                 Ok(Some(launch)) => launch,
                 Ok(None) => { app.handle().exit(0); return Ok(()); }
                 Err(message) => { bridge::show_error(&message); app.handle().exit(1); return Ok(()); }
@@ -149,7 +158,7 @@ fn run() -> Result<(), String> {
                 .inner_size(1280.0, 850.0)
                 .min_inner_size(400.0, 300.0)
                 .build()?;
-            let data = data.unwrap_or(app.path().app_local_data_dir()?.join("webview"));
+            let data = data.unwrap_or(app.path().local_data_dir()?.join("local.pvi.desktop").join("webview"));
             let caption = WebviewBuilder::new("caption", WebviewUrl::App("index.html".into()))
                 .data_directory(data.clone())
                 .on_navigation(local_chrome)
@@ -226,6 +235,6 @@ fn run() -> Result<(), String> {
             });
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .map_err(|error| error.to_string())
 }

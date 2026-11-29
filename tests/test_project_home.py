@@ -71,3 +71,37 @@ def test_remove_collection_keeps_original_and_revives_registration(container,cli
     run_worker(container,once=True)
     assert len(client.get("/api/assets").json()["items"])==1
     assert hashlib.sha256(raw.read_bytes()).digest()==before
+
+def test_recover_last_config_only_after_successful_open(tmp_path, monkeypatch):
+    import json
+    from tkinter import filedialog
+
+    import pytest
+
+    from pvi_core.kernel.types import PVIError
+    from pvi_core.platform.config import Settings
+    from services.desktop.runtime_controller import initialize, write_profile
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.delenv("PVI_CONFIG", raising=False)
+    settings = Settings(data_dir=tmp_path / "selected")
+    initialize(settings)
+    config = write_profile(settings, tmp_path / "original.toml")
+    pointer = tmp_path / "PVI-launcher/last-profile.json"
+    pointer.parent.mkdir()
+    monkeypatch.setattr(RuntimeController, "probe", lambda *_: None)
+    monkeypatch.setattr(RuntimeController, "start", lambda *_: {
+        "url": f"http://127.0.0.1:{settings.api.port}/session#ticket=fixture", "status": {},
+    })
+    for invalid in ("{", json.dumps({"config": str(tmp_path / "moved.toml")})):
+        pointer.write_text(invalid)
+        monkeypatch.setattr(filedialog, "askopenfilename", lambda **_: "")
+        with pytest.raises(PVIError) as cancelled:
+            open_project(browser=lambda _: pytest.fail("Cancelled selection opened a browser"))
+        assert cancelled.value.code == "ENTRY_CANCELLED"
+        assert pointer.read_text() == invalid
+        monkeypatch.setattr(filedialog, "askopenfilename", lambda **_: str(config))
+        opened = open_project(browser=lambda _: True)
+        assert opened["entry"].data_dir == settings.data_dir
+        assert Path(json.loads(pointer.read_text())["config"]).is_file()
+        assert not (tmp_path / "PVI/db/pvi.sqlite3").exists()

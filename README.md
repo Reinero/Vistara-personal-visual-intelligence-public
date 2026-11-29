@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="services/webui/public/img/vistara.svg" width="72" alt="Vistara-pvi 标志">
+  <img src="prototype/tauri/icons/readme-app-icon.png" width="72" alt="Vistara-pvi 应用图标">
 </p>
 
 <h1 align="center">Vistara-pvi</h1>

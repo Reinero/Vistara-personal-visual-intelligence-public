@@ -3,7 +3,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 use tauri::Url;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -40,8 +40,16 @@ fn command(install: &Path, config: Option<&Path>, action: &str) -> Command {
     command
 }
 
-pub fn prepare(install: &Path, config: Option<&Path>) -> Result<Option<Launch>, String> {
-    let mut command = command(install, config, "prepare");
+pub struct Selected {
+    pub identity: String,
+    install: PathBuf,
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+pub fn select(install: &Path, config: Option<&Path>) -> Result<Option<Selected>, String> {
+    let mut command = command(install, config, "select");
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -49,8 +57,45 @@ pub fn prepare(install: &Path, config: Option<&Path>) -> Result<Option<Launch>, 
         .creation_flags(0x08000000)
         .spawn()
         .map_err(|_| "找不到已安装的 PVI Python 环境。".to_owned())?;
-    let mut input = child.stdin.take().ok_or("无法连接启动桥。")?;
+    let input = child.stdin.take().ok_or("无法连接启动桥。")?;
     let mut output = BufReader::new(child.stdout.take().ok_or("无法连接启动桥。")?);
+    let mut line = String::new();
+    output
+        .read_line(&mut line)
+        .map_err(|_| "无法读取图库标识。")?;
+    let event: Value = serde_json::from_str(&line).map_err(|_| "启动桥未返回图库标识。")?;
+    match event["state"].as_str() {
+        Some("CANCELLED") => Ok(None),
+        Some("SELECTED") => {
+            let identity = event["identity"]
+                .as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or("图库标识无效。")?
+                .to_owned();
+            Ok(Some(Selected {
+                identity,
+                install: install.to_owned(),
+                child,
+                input,
+                output,
+            }))
+        }
+        _ => Err(event["message"]
+            .as_str()
+            .unwrap_or("无法选择图库。")
+            .to_owned()),
+    }
+}
+
+pub fn prepare(selected: Selected) -> Result<Option<Launch>, String> {
+    let Selected {
+        install,
+        mut child,
+        mut input,
+        mut output,
+        ..
+    } = selected;
+    writeln!(input, "open").map_err(|_| "启动桥已关闭。")?;
     let result = loop {
         let mut line = String::new();
         output
