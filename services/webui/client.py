@@ -19,15 +19,20 @@ from fastapi import Request as BrowserRequest
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from pvi_core.assets.query_types import CatalogClause
+from pvi_core.assets.raster import MIME, RasterFormat
+from pvi_core.assets.query_types import BrowseSortKey, CatalogClause, GalleryGroup
 from pvi_core.kernel.navigation import MAX_CATALOG_OFFSET
+from pvi_core.kernel.types import PVIError
 
 PAGE_SIZE = 42
 COOKIE = "pvi_szuru_m0"
+
+
+def detail_around(result):
+    return {**result, **{key: {"id": result[key]} if result[key] else None for key in ("prev", "next")}}
 MODEL_KEYS = {"SmilingWolf-wd-swinv2-tagger-v3": "wd", "pixai-tagger-v1.0": "pixai"}
 Source = Literal["any", "wd", "pixai", "all"]
 PostSort = Literal["name_asc", "name_desc", "imported_desc", "imported_asc", "tags"]
-MIME = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}
 IDENTITY_FIELDS = (
     "store_id",
     "catalog_revision",
@@ -52,7 +57,7 @@ class TagTerm(BaseModel, extra="forbid"):
 
 
 class HomeTerm(TagTerm):
-    field: Literal["tag", "canonical", "raw_tag", "folder", "name", "date", "score", "favorite", "tagged"] = (
+    field: Literal["tag", "canonical", "raw_tag", "folder", "name", "date", "score", "favorite", "tagged", "orientation"] = (
         "tag"
     )
     start: str | None = None
@@ -66,6 +71,8 @@ class FeedbackChange(BaseModel, extra="forbid"):
 
 
 class HomeState(BaseModel, extra="forbid"):
+    sort_keys: list[BrowseSortKey] | None = Field(default=None, max_length=3)
+    group_by: GalleryGroup = "none"
     order: Literal[
         "name_asc",
         "name_desc",
@@ -92,7 +99,7 @@ class HomeState(BaseModel, extra="forbid"):
     tab: Literal["folders", "tags", "dates", "mine"] = "folders"
     browse_version: str | None = Field(default=None, max_length=160)
     presence: Literal["", "has_tags", "no_tags"] = ""
-    file_format: Literal["", "JPEG", "PNG", "WEBP"] = ""
+    file_format: Literal[""] | RasterFormat = ""
     people_group: str | None = None
     people_version: str | None = None
     min_width: int | None = Field(default=None, ge=0)
@@ -111,6 +118,7 @@ class HomeState(BaseModel, extra="forbid"):
     rating: int | None = Field(default=None, ge=1, le=5)
     history_start: str | None = None
     history_before: str | None = None
+    personal_album: UUID | None = None
     offset: int = Field(default=0, ge=0, le=MAX_CATALOG_OFFSET)
 
 
@@ -119,6 +127,9 @@ def home_state(serialized):
         state = HomeState.model_validate_json(serialized) if serialized else HomeState()
     except ValidationError:
         raise PreviewError(422, "图库导航条件无效。") from None
+    keys = state.sort_keys or []
+    if len({key.rsplit("_", 1)[0] for key in keys}) != len(keys):
+        raise PreviewError(422, "排序条件不能重复。")
     if state.offset % PAGE_SIZE:
         raise PreviewError(422, "图库分页位置无效。")
     return state
@@ -193,12 +204,12 @@ class PVI:
                 self.connections.connection = None
                 if attempt == 0 and method == "GET" and isinstance(error, http.client.RemoteDisconnected):
                     continue
-                raise PreviewError(503, "PVI 服务暂不可用，请检查桌面运行状态。") from None
+                raise PreviewError(503, "Vistara-pvi 服务暂不可用，请检查桌面运行状态。") from None
             self.connections.used = monotonic()
             break
         if 200 <= status < 300:
             return (raw, mime) if image else json.loads(raw)
-        message, code = "PVI 无法读取该结果。", None
+        message, code = "Vistara-pvi 无法读取该结果。", None
         try:
             value = json.loads(raw).get("error", {})
             message = value.get("message") or message
@@ -217,7 +228,11 @@ def post_record(asset, file_size=None):
         "type": "image",
         "thumbnailUrl": f"/media/{aid}/thumbnail",
         "displayName": asset["display_name"],
+        "width": asset.get("width"),
+        "height": asset.get("height"),
     }
+    if "group_key" in asset:
+        post.update(groupKey=asset["group_key"], groupLabel=asset["group_label"])
     if file_size is not None:
         post.update(
             contentUrl=f"/media/{aid}/original",
@@ -241,7 +256,7 @@ def query_identity(page, rule):
     return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
 
 
-def create_client(pvi, dist, port, *, launch_token=None):
+def create_client(pvi, dist, port, *, launch_token=None, request_shutdown=None, read_thumbnail=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     session = secrets.token_urlsafe(32)
     cookie = COOKIE if port == 48682 else f"{COOKIE}_{port}"
@@ -264,12 +279,13 @@ def create_client(pvi, dist, port, *, launch_token=None):
 
     def active_models():
         state = pvi.read("/api/tags/source-set-state")
-        context = pvi.read("/api/ingest/source-context")
-        if not state["valid"] or state["active_source_set_id"] != context["source_set_id"]:
+        if state.get("reason_code") == "TAG_PROJECTION_VALIDATING":
+            raise PreviewError(503, "正在核验已发布标签，请稍后重试。")
+        if not state["valid"] or not state["read_members"]:
             raise PreviewError(409, "当前没有可用的活动发布。")
-        registry = {row["fingerprint"]: row for row in models()}
-        active = [{**member, **registry[member["fingerprint"]]} for member in context["members"]]
-        return state["projection_id"], context["source_set_id"], active
+        active = [{"key": MODEL_KEYS.get(row["tagger_id"], row["tagger_id"]), **row}
+                  for row in state["read_members"]]
+        return state["projection_id"], state["active_source_set_id"], active
 
     def fixed_scope(source, active):
         matches = [model["source_id"] for model in active if model["key"] == source]
@@ -354,7 +370,7 @@ def create_client(pvi, dist, port, *, launch_token=None):
     @app.middleware("http")
     async def browser_session(request: BrowserRequest, call_next):
         if request.headers.get("host") != host:
-            return error_response(403, "请使用 PVI 的本机地址。")
+            return error_response(403, "请使用 Vistara-pvi 的本机地址。")
         site = request.headers.get("sec-fetch-site", "none")
         protected = request.url.path.startswith(("/api/", "/media/"))
         if protected and (
@@ -372,7 +388,7 @@ def create_client(pvi, dist, port, *, launch_token=None):
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+            "img-src 'self' data: blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
         )
         if (
             launch_token is None
@@ -385,6 +401,15 @@ def create_client(pvi, dist, port, *, launch_token=None):
             response.set_cookie(cookie, session, httponly=True, samesite="strict")
         return response
 
+    @app.post("/api/pvi/shutdown", status_code=202)
+    def shutdown(request: BrowserRequest):
+        if request.headers.get("origin") != "http://" + host or request.headers.get("x-pvi-action") != "shutdown":
+            return error_response(403, "请从本地 Home 关闭服务。")
+        if request_shutdown is None or launch_token is None:
+            return error_response(409, "当前服务不由桌面启动器管理。")
+        request_shutdown()
+        return {"state": "STOP_REQUESTED"}
+
     @app.post("/ui-session")
     def unlock(request: BrowserRequest):
         if (launch_token is None or request.headers.get("origin") != f"http://{host}"
@@ -396,8 +421,8 @@ def create_client(pvi, dist, port, *, launch_token=None):
         return response
 
     @app.get("/api/pvi/people")
-    def people(mode: str="standard", face: str="", after: int = -1, page_version: str = ""):
-        return pvi.read("/api/people?" + urlencode(dict(mode=mode, face=face, after=after, page_version=page_version)))
+    def people(mode: str="standard", face: str="", after: int = -1, page_version: str = "", group: str = ""):
+        return pvi.read("/api/people?" + urlencode(dict(mode=mode, face=face, after=after, page_version=page_version, group=group)))
 
     @app.get("/api/pvi/people-neighbors")
     def people_neighbors(face: str, limit: int = 32):
@@ -410,6 +435,10 @@ def create_client(pvi, dist, port, *, launch_token=None):
         raw,mime=pvi.read("/api/people/portrait/"+face,image=True)
         return Response(raw,media_type=mime)
 
+    @app.get("/api/pvi/people-asset/{aid}")
+    def people_asset(aid: UUID):
+        return pvi.read(f"/api/people/asset/{aid}")
+
     @app.get("/api/pvi/people-preflight/{identity}")
     def people_preflight(identity: UUID):
         return pvi.read(f"/api/people/preflight/{identity}")
@@ -418,7 +447,7 @@ def create_client(pvi, dist, port, *, launch_token=None):
     def info():
         return {
             "config": {
-                "name": "PVI 本地图库",
+                "name": "Vistara-pvi",
                 "enableSafety": False,
                 "privileges": {
                     "posts:list": "anonymous",
@@ -435,6 +464,8 @@ def create_client(pvi, dist, port, *, launch_token=None):
         scoped = {
             **filters,
             "sort": state.order if state.order != "tags" else "imported_desc",
+            "sort_keys": state.sort_keys or (["tags_asc"] if state.order == "tags" and state.group_by != "none" else []),
+            "group_by": state.group_by,
             "library_ids": [state.library] if state.library else filters["library_ids"],
             "directory": state.directory,
             "formats": [state.file_format] if state.file_format else [],
@@ -478,7 +509,7 @@ def create_client(pvi, dist, port, *, launch_token=None):
         rule = search_rule("", state.source, json.dumps(tags), state.mode, scoped, next(iter(states), state.presence or None))
         if states and state.presence:
             rule["label_presence"] = state.presence
-        if state.order == "tags":
+        if state.order == "tags" or any(key.startswith("tags_") for key in scoped["sort_keys"]):
             rule["order_by_tags"] = True
             if state.source not in {"any", "all"}:
                 rule["prediction_scope"].update(
@@ -503,6 +534,50 @@ def create_client(pvi, dist, port, *, launch_token=None):
             params["cursor"] = cursor
         return pvi.read("/api/browse/directories?" + urlencode(params))
 
+    def gallery_filters(state):
+        return {"sort_keys": state.sort_keys or [], "group_by": state.group_by}
+
+    def ordered(state):
+        return bool(state.sort_keys or state.group_by != "none")
+
+    def mine_gallery(state, **position):
+        return pvi.read("/api/browse/gallery-scope", {
+            "area": "mine", "filters": gallery_filters(state),
+            "view": state.view, "sort": state.sort, "rating": state.rating,
+            "start": state.history_start, "before": state.history_before,
+            "album": str(state.personal_album) if state.personal_album else None,
+            "limit": PAGE_SIZE, **position,
+        })
+
+    def people_gallery(selection, **position):
+        try:
+            scope = HomeState.model_validate({
+                "sort_keys": selection.get("sort_keys"), "group_by": selection.get("group_by", "none"),
+            })
+            keys = scope.sort_keys or []
+            if len({key.rsplit("_", 1)[0] for key in keys}) != len(keys):
+                raise ValueError("repeated sort")
+            mode, group = selection.get("mode") or "standard", selection.get("group") or ""
+        except (ValueError, AttributeError):
+            raise PreviewError(422, "人物浏览参数无效。") from None
+        return pvi.read("/api/browse/gallery-scope", {
+            "area": "people", "filters": gallery_filters(scope),
+            "mode": mode, "group": group, "limit": PAGE_SIZE, **position,
+        })
+
+    @app.get("/api/pvi/people-ordered")
+    def people_ordered(state: str = Query(max_length=512), offset: int = Query(0, ge=0),
+                       resume: UUID | None = None):
+        try:
+            selection = json.loads(state)
+        except ValueError:
+            raise PreviewError(422, "人物浏览参数无效。") from None
+        page = people_gallery(selection, offset=offset, resume=str(resume) if resume else None)
+        return {
+            "items": [post_record(row) | {"faceCount": row["face_count"]} for row in page["items"]],
+            "offset": page["page_offset"], "total_count": page["total_count"], "limit": PAGE_SIZE,
+        }
+
     @app.get("/api/pvi/library-items")
     def home_items(state: str = "", home_view: str | None = Query(None, max_length=160)):
         current = home_state(state)
@@ -511,10 +586,10 @@ def create_client(pvi, dist, port, *, launch_token=None):
             if current.people_group:
                 page, _ = read_page(rule, "", current.offset, clamp=True)
             else:
-                target = "/api/browse/home"
+                target = "/api/browse/home?bootstrap=true"
                 expected = home_view or current.browse_version
                 if expected:
-                    target += "?" + urlencode({"view": expected})
+                    target += "&" + urlencode({"view": expected})
                 page = pvi.read(target, {**rule, "limit": PAGE_SIZE, "page_offset": current.offset})
             return {
                 "offset": page["page_offset"],
@@ -525,6 +600,12 @@ def create_client(pvi, dist, port, *, launch_token=None):
                 "items": [post_record(row) for row in page["items"]],
                 "home_view": page.get("home_view"),
             }
+        if ordered(current):
+            page = mine_gallery(current, offset=current.offset)
+            return {
+                **page, "offset": page["page_offset"], "limit": PAGE_SIZE,
+                "items": [{**row, **post_record(row)} for row in page["items"]],
+            }
         params = {"view": current.view, "sort": current.sort, "limit": PAGE_SIZE}
         for key, value in (
             ("rating", current.rating),
@@ -534,15 +615,28 @@ def create_client(pvi, dist, port, *, launch_token=None):
             if value is not None:
                 params[key] = value
         page = pvi.read("/api/browse/personal?" + urlencode({**params, "page_offset": current.offset}))
+        if current.view == "favorites" and current.personal_album:
+            identity = current.personal_album
+            album = pvi.read(f"/api/manual-albums/{identity}")
+            selected = pvi.read(f"/api/manual-albums/{identity}/members?" + urlencode({
+                "visibility": "VISIBLE", "limit": PAGE_SIZE, "page_offset": current.offset,
+            }))
+            selected["summary"] = page["summary"]
+            page = selected
+        else:
+            album = None
         return {
             "offset": page["page_offset"],
             "limit": PAGE_SIZE,
             "total_count": page["total_count"],
+            "summary": page["summary"],
+            "previous_history_at": page.get("previous_history_at"),
+            "album_name": album["name"] if album else None,
             "items": [
                 {
                     **item,
                     "id": item["asset_id"],
-                    "displayName": item["display_name"],
+                    "displayName": item.get("display_name") or f"精选集图片 {item.get('position', '')}",
                     "thumbnailUrl": f"/media/{item['asset_id']}/thumbnail",
                 }
                 for item in page["items"]
@@ -614,16 +708,42 @@ def create_client(pvi, dist, port, *, launch_token=None):
         terms: str = "",
         mode: Literal["AND", "OR"] = "AND",
         home: str = "",
+        people: str = Query("", max_length=512),
         sort: PostSort = "imported_desc",
     ):
         state = home_state(home) if home else None
+        if people:
+            try:
+                selection = json.loads(people)
+                params = {"mode": selection.get("mode") or "standard", "group": selection.get("group") or ""}
+            except (ValueError, AttributeError):
+                raise PreviewError(422, "人物浏览参数无效。") from None
+            if selection.get("view") == "originals" and (selection.get("sort_keys") or selection.get("group_by", "none") != "none"):
+                return detail_around(people_gallery(selection, anchor=str(aid)))
+            return detail_around(pvi.read(f"/api/people/around/{aid}?" + urlencode(params)))
         if state and state.tab == "mine":
             asset(aid)
-            return {"prev": None, "next": None}
+            if ordered(state):
+                return detail_around(mine_gallery(state, anchor=str(aid)))
+            if state.view == "favorites" and state.personal_album:
+                album_id = state.personal_album
+                album = pvi.read(f"/api/manual-albums/{album_id}")
+                origin = {"kind": "MANUAL_ALBUM", "album_id": album_id, "visibility": "VISIBLE",
+                          "expected_album_revision": album["revision"]}
+                return detail_around(pvi.read("/api/browse/navigation/adjacent", {
+                    "version": 1, "action": "OPEN", "origin": origin, "current_asset_id": str(aid),
+                }))
+            params = {"view": state.view, "sort": state.sort, "anchor": str(aid)}
+            for key, value in (("rating", state.rating), ("start", state.history_start),
+                               ("before", state.history_before)):
+                if value is not None:
+                    params[key] = value
+            return detail_around(pvi.read("/api/browse/personal?" + urlencode(params)))
         rule = home_rule(state) if state else posts_rule(query, source, terms, mode, sort)
-        page, _ = read_page(rule, snapshot)
+        uses_tags = rule["filter_query"] or rule.get("tag_status") or rule.get("order_by_tags")
+        page = read_page(rule, snapshot)[0] if snapshot or uses_tags else None
         origin = {"kind": "CATALOG", "filters": rule["filters"]}
-        if rule["filter_query"] or rule.get("tag_status") or rule.get("order_by_tags"):
+        if uses_tags:
             origin = {
                 "kind": "QUERY",
                 **rule,
@@ -632,16 +752,12 @@ def create_client(pvi, dist, port, *, launch_token=None):
                 "expected_tag_aliases_revision": page.get("tag_aliases_revision"),
             }
         result = pvi.read(
-            "/api/browse/navigation",
+            "/api/browse/navigation/adjacent",
             {"version": 1, "action": "OPEN", "origin": origin, "current_asset_id": str(aid)},
         )
-        read_page(rule, snapshot or query_identity(page, rule))
-        return {
-            "prev": {"id": result["previous"]["asset_id"]} if result["previous"] else None,
-            "next": {"id": result["next"]["asset_id"]} if result["next"] else None,
-            "projection": page.get("projection_version"),
-            "sourceSet": page.get("source_set_id"),
-        }
+        if snapshot:
+            read_page(rule, snapshot)
+        return detail_around(result)
 
     @app.get("/api/pvi/published/{aid}")
     def published(aid: UUID, projection: str | None = None):
@@ -662,6 +778,7 @@ def create_client(pvi, dist, port, *, launch_token=None):
     @app.get("/api/pvi/tag-index")
     def tag_index(
         source: Source = "any",
+        category: Literal["artist", "character", "copyright", "general", "meta", "rating"] | None = None,
         q: str = "",
         cursor: str | None = None,
         asset_id: UUID | None = None,
@@ -675,6 +792,8 @@ def create_client(pvi, dist, port, *, launch_token=None):
         if projection and current != projection:
             raise PreviewError(409, "发布投影已变化，请重新搜索。")
         params = {"source": fixed_scope(source, active), "projection_id": current, "q": q}
+        if category:
+            params["category"] = category
         if home_view:
             params["home_view"] = home_view
         if asset_id:
@@ -705,13 +824,16 @@ def create_client(pvi, dist, port, *, launch_token=None):
         return pvi.read(f"/api/tags/predictors/{model}/catalogue?" + urlencode(params))
 
     @app.get("/media/{aid}/{variant}")
-    def media(aid: UUID, variant: Literal["thumbnail", "original"]):
+    def media(aid: UUID, variant: Literal["thumbnail", "original", "detail"]):
         if variant == "thumbnail":
-            asset(aid)
-            raw, mime = pvi.read(f"/api/assets/{aid}/thumbnail", image=True)
+            try:
+                raw, mime = (read_thumbnail(str(aid)) if read_thumbnail else
+                             pvi.read(f"/api/browse/assets/{aid}/thumbnail", image=True))
+            except PVIError as exc:
+                raise PreviewError(exc.status, exc.message, exc.code) from exc
         else:
             result = pvi.read(
-                "/api/browse/navigation",
+                "/api/browse/navigation/detail" if variant == "detail" else "/api/browse/navigation",
                 {
                     "version": 1,
                     "action": "OPEN",
@@ -719,7 +841,7 @@ def create_client(pvi, dist, port, *, launch_token=None):
                     "current_asset_id": str(aid),
                 },
             )
-            params = urlencode({"ticket": result["current"]["media_ticket"], "variant": "original"})
+            params = urlencode({"ticket": result["current"]["media_ticket"], "variant": variant})
             raw, mime = pvi.read(f"/api/browse/media?{params}", image=True)
         return Response(raw, media_type=mime)
 
@@ -762,7 +884,7 @@ def create_client(pvi, dist, port, *, launch_token=None):
             return RedirectResponse("/?" + urlencode({"state": state}) if state else "/")
         if (
             path == ""
-            or path == "setting"
+            or path in {"setting", "system"}
             or re.fullmatch(r"post/[0-9a-f-]{36}(/[a-z_]+=.+)?", path)
         ):
             if not (dist / "index.htm").is_file():

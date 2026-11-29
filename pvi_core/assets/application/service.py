@@ -1,6 +1,8 @@
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from pvi_core.assets.public import AssetRepository, ImageFiles
+from pvi_core.assets.raster import INLINE_SOURCE_BYTES
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.public import Store
 
@@ -49,10 +51,55 @@ class Assets:
             and entry["status"] == "AVAILABLE",
             "NAVIGATION_STALE",
         )
-        return {"path": entry["normalized_path"], "root": library["root"], "sha256": sha256}
+        return {"path": entry["normalized_path"], "root": library["root"], "sha256": sha256, "size": entry["size"]}
 
     def navigation_content(self, binding):
         return self.files.content(Path(binding["path"]), Path(binding["root"]), binding["sha256"])
+
+    def verify_navigation_source(self, binding):
+        if binding.get("size", 0) <= INLINE_SOURCE_BYTES:
+            self.navigation_content(binding)
+        else:
+            self.files.stream_source(
+                Path(binding["path"]), Path(binding["root"]), self.files.source_limit("preview"),
+                expected=binding["sha256"],
+            )
+
+    @contextmanager
+    def navigation_source(self, binding):
+        with self.files.processing_input(
+            Path(binding["path"]), Path(binding["root"]), "preview", expected=binding["sha256"]
+        ) as (source, _):
+            yield source
+
+    @contextmanager
+    def prediction_source(self, asset_id):
+        with self.store.read() as tx:
+            data = self.repository.detail(tx, asset_id)
+        files = [entry for entry in data["files"] if entry["enabled"] and entry["status"] == "AVAILABLE"]
+        maximum = self.files.source_limit("tag")
+        if files and files[0]["size"] > maximum:
+            raise PVIError("PREDICTION_INPUT_UNSUPPORTED", "源文件超过标签读取限额。", 422)
+        if not files or files[0]["size"] <= INLINE_SOURCE_BYTES:
+            raw, _ = self.original(asset_id)
+            yield raw
+            return
+        last_error = None
+        for entry in files:
+            with ExitStack() as stack:
+                try:
+                    source, _ = stack.enter_context(self.files.processing_input(
+                        Path(entry["normalized_path"]), Path(entry["root"]), "tag", expected=data["sha256"]
+                    ))
+                except PVIError as exc:
+                    last_error = exc
+                    if exc.code in {"ASSET_CONTENT_CHANGED", "ASSET_FILE_MISSING", "CHANGED_DURING_READ"}:
+                        with self.store.write() as tx:
+                            self.repository.invalidate(tx, entry["file_id"], exc.code)
+                    continue
+                yield source
+                return
+        raise last_error or PVIError("ASSET_FILE_MISSING", "没有可用的原图副本。", 404)
 
     def freeze_selection(self, tx, data):
         return self.repository.freeze_selection(tx, data)
@@ -125,8 +172,15 @@ class Assets:
     def library(self, tx, identity):
         return self.repository.library(tx, identity)
 
-    def inspect(self, path, root):
-        return self.files.inspect(path, root)
+    def inspect(self, path, root, *, warm_display=True, defer_thumbnail=False):
+        if defer_thumbnail and not warm_display:
+            def existing_thumbnail(digest):
+                with self.store.read() as tx:
+                    return self.repository.compacted_thumbnail(tx, digest)
+
+            return self.files.inspect(path, root, warm_display=False, defer_thumbnail=True,
+                                      existing_thumbnail=existing_thumbnail)
+        return self.files.inspect(path, root, warm_display=warm_display, defer_thumbnail=defer_thumbnail)
 
     def libraries(self, tx):
         return self.repository.libraries(tx)
@@ -181,16 +235,23 @@ class Assets:
                 continue
             try:
                 raw = self.files.content(Path(entry["normalized_path"]), Path(entry["root"]), data["sha256"])
-                return raw, {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}[data["format"]]
+                from pvi_core.assets.raster import MIME
+
+                return raw, MIME[data["format"]]
             except PVIError as exc:
                 last_error = exc
-                with self.store.write() as tx:
-                    self.repository.invalidate(tx, entry["file_id"], exc.code)
+                if exc.code != "FILE_TOO_LARGE":
+                    with self.store.write() as tx:
+                        self.repository.invalidate(tx, entry["file_id"], exc.code)
         raise last_error or PVIError("ASSET_FILE_MISSING", "No available original file", 404)
 
-    def thumbnail(self, asset_id):
+    def thumbnail(self, asset_id, *, browsable=False):
         with self.store.read() as tx:
             asset = self.repository.detail(tx, asset_id)
+            if browsable and (
+                asset["hidden"] or not any(f["enabled"] and f["status"] == "AVAILABLE" for f in asset["files"])
+            ):
+                raise PVIError("ASSET_NOT_FOUND", "图像不在当前图库。", 404)
         if not asset["thumbnail_ref"]:
             raise PVIError("THUMBNAIL_NOT_READY", "Thumbnail not ready", 404)
         return self.files.thumbnail(asset["thumbnail_ref"])

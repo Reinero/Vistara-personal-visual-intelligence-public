@@ -1,10 +1,14 @@
 """Taxonomy-owned immutable format3 chunks and legacy views."""
 
+import json
 from bisect import bisect_left
 from dataclasses import dataclass
 from functools import lru_cache
+from threading import Lock
 
 from sqlalchemy import text
+
+from pvi_core.taxonomy.adapters import source_checkpoints as checkpoints
 
 from pvi_core.kernel.confirmed_initialization import validate_input
 from pvi_core.kernel.source_publication_input import MARKER, read_input
@@ -13,6 +17,16 @@ from pvi_core.kernel.types import PVIError, now, uid
 from pvi_core.taxonomy.source_input_artifact import read_pages, stamp
 
 SOURCE_READ_SEAL = "tag_source_read_seal:"
+
+
+def stable_chunk(chunk):
+    return chunk.get("storage") == "stable-v1"
+
+
+def chunk_belongs(chunk, publication, index):
+    if publication.get("chunk_storage") == "stable-v1":
+        return stable_chunk(chunk)
+    return not stable_chunk(chunk) and chunk["input_hash"] == publication["input_hash"] and chunk["index"] == index
 
 
 @dataclass(frozen=True)
@@ -34,6 +48,7 @@ class SourcePublications:
         self.root = self.store.path.parent.parent
         self._validated = None  # At most one immutable generation; never persisted or used for commit.
         self._paged_certificate = None
+        self._certificate_validation = Lock()
 
     def build(self, tx, bid):
         rows = self.repo.rows(tx, "tag_source_builds", build_id=bid)
@@ -42,6 +57,9 @@ class SourcePublications:
         frozen = checked(row["input_json"], row["checksum"])
         if frozen.get("build_version") == "source-publication-v2":
             validate_input(frozen)
+        if row["chunks_json"] == checkpoints.MARK:
+            ids = checkpoints.chunks(tx.connection.connection.driver_connection, bid, checkpoints.MARK)
+            row = {**row, "chunks_json": json.dumps(ids, separators=(",", ":"))}
         return row
 
     def chunk(self, tx, cid):
@@ -50,7 +68,8 @@ class SourcePublications:
         value = checked(rows[0]["data_json"], rows[0]["checksum"])
         require(
             rows[0]["checksum"] == cid
-            and set(value) == {"input_hash", "index", "rows"}
+            and set(value) == ({"input_hash", "index", "rows", "storage"} if stable_chunk(value)
+                               else {"input_hash", "index", "rows"})
             and isinstance(value["input_hash"], str)
             and type(value["index"]) is int
             and value["index"] >= 0
@@ -160,8 +179,7 @@ class SourcePublications:
         if verify_observations:
             self.validate_observations(tx, chunk, data["source_headers"])
         require(
-            chunk["input_hash"] == data["input_hash"]
-            and chunk["index"] == index
+            chunk_belongs(chunk, data, index)
             and all(set(item["sources"]) == set(data["source_headers"]) for item in chunk["rows"]),
             "TAG_ARTIFACT_INVALID",
         )
@@ -226,22 +244,28 @@ class SourcePublications:
         try:
             key = (row["projection_id"], row["checksum"], self.repo.read_integrity(tx))
             cached = self._paged_certificate
-            if cached is not None and cached[0] == key:
-                _, data, metadata, sid, sealed = cached
-            else:
-                data = checked(row["data_json"], row["checksum"])
-                if "chunk_ends" not in data:
-                    return None
-                metadata, sid = self._metadata(tx, row, data)
-                sealed = tx.connection.execute(
-                    text("SELECT value FROM app_state WHERE name=:name"),
-                    {"name": SOURCE_READ_SEAL + row["projection_id"]},
-                ).scalar()
-                sealed = sealed == f"{key[2]}:{row['checksum']}"
-                if not sealed:
-                    for _ in self._scan(tx, data):
-                        pass
-                self._paged_certificate = (key, data, metadata, sid, sealed)
+            if cached is None or cached[0] != key:
+                if not self._certificate_validation.acquire(blocking=False):
+                    raise PVIError("TAG_PROJECTION_VALIDATING", "正在核验已发布标签，请稍后重试。", 503)
+                try:
+                    cached = self._paged_certificate
+                    if cached is None or cached[0] != key:
+                        data = checked(row["data_json"], row["checksum"])
+                        if "chunk_ends" not in data:
+                            return None
+                        metadata, sid = self._metadata(tx, row, data)
+                        sealed = tx.connection.execute(
+                            text("SELECT value FROM app_state WHERE name=:name"),
+                            {"name": SOURCE_READ_SEAL + row["projection_id"]},
+                        ).scalar()
+                        sealed = sealed == f"{key[2]}:{row['checksum']}"
+                        if not sealed:
+                            for _ in self._scan(tx, data):
+                                pass
+                        cached = self._paged_certificate = (key, data, metadata, sid, sealed)
+                finally:
+                    self._certificate_validation.release()
+            _, data, metadata, sid, sealed = cached
             ends = data["chunk_ends"]
         except (KeyError, TypeError, ValueError) as exc:
             raise PVIError("TAG_ARTIFACT_INVALID", "来源集合投影目录损坏", 409) from exc
@@ -302,10 +326,9 @@ class SourcePublications:
             chunk = self.chunk(tx, cid)
             self.validate_observations(tx, chunk, data["source_headers"])
             require(
-                chunk["input_hash"] == data["input_hash"]
-                and chunk["index"] == index
+                chunk_belongs(chunk, data, index)
                 and [r["asset_id"] for r in chunk["rows"]]
-                == [a["asset_id"] for a in frozen["assets"][index * 100 : (index + 1) * 100]],
+                == [a["asset_id"] for a in frozen["assets"][count : count + len(chunk["rows"])]],
                 "TAG_ARTIFACT_INVALID",
             )
             require(
@@ -337,7 +360,7 @@ class SourcePublications:
         build = self.build(tx, bid)
         require(build["job_id"] == expected_job_id, "LEASE_LOST")
         require(build["checksum"] == data["input_hash"], "TAG_ARTIFACT_INVALID")
-        require(__import__("json").loads(build["chunks_json"]) == data["chunks"], "TAG_ARTIFACT_INVALID")
+        require(json.loads(build["chunks_json"]) == data["chunks"], "TAG_ARTIFACT_INVALID")
         require(verified.input_hash == data["input_hash"] and verified.ids == tuple(data["chunks"]),
                 "TAG_ARTIFACT_INVALID")
         require(self.repo.read_integrity(tx) == verified.integrity
@@ -441,8 +464,10 @@ class SourcePublications:
                 ),
             )
         self.repo.update(
-            tx, "tag_source_builds", {"build_id": bid}, {"state": "SUCCEEDED", "projection_id": version}
+            tx, "tag_source_builds", {"build_id": bid},
+            {"state": "SUCCEEDED", "projection_id": version, "chunks_json": canonical(data["chunks"])}
         )
+        tx.connection.exec_driver_sql("DELETE FROM tag_source_progress WHERE build_id=?", (bid,))
         self.store.audit(
             tx,
             "tags.source_set.publish",
@@ -497,6 +522,7 @@ class SourcePublications:
         }
 
     def frozen_input(self, tx, row, *, expected=None):
+        require(row["state"] != "RETIRED", "SOURCE_PUBLICATION_RETIRED", "旧来源投影已回收。")
         header = checked(row["input_json"], row["checksum"])
         pages = self.repo.source_input_pages(tx, row["build_id"]) if MARKER in header else ()
         try:
@@ -508,17 +534,23 @@ class SourcePublications:
             raise PVIError("TAG_ARTIFACT_INVALID", "来源集合输入分片结构损坏", 409) from exc
 
     def add_build(self, tx, row, pages=()):
-        checked(row["input_json"], row["checksum"])
+        header = checked(row["input_json"], row["checksum"])
         if row.get("input_artifact") is not None:
             stamp(self.root, row["input_artifact"])
-        self.repo.insert(tx, "tag_source_builds", row)
-        self.repo.insert_source_input_pages(tx, row["build_id"], pages)
+        require(row["chunks_json"] == "[]", "TAG_ARTIFACT_INVALID")
+        self.repo.insert(tx, "tag_source_builds", row | {"chunks_json": checkpoints.MARK})
+        tx.connection.exec_driver_sql("INSERT INTO tag_source_progress VALUES(?,0,?)",
+                                      (row["build_id"], checkpoints.EMPTY))
+        self.repo.insert_source_input_pages(tx, row["build_id"], header, pages)
 
     def update_build(self, tx, bid, values):
         require(
-            set(values) <= {"job_id", "state", "chunks_json", "projection_id"}, "VALIDATION_ERROR", status=422
+            set(values) <= {"job_id", "state", "projection_id"}, "VALIDATION_ERROR", status=422
         )
         self.repo.update(tx, "tag_source_builds", {"build_id": bid}, values)
+
+    def append_checkpoint(self, tx, bid, chunks):
+        checkpoints.append(tx.connection.connection.driver_connection, bid, chunks)
 
     def projection_header(self, tx, pid):
         return self.repo.projection_header(tx, pid)
@@ -530,19 +562,81 @@ class SourcePublications:
         checked(row["data_json"], row["checksum"])
         self.repo.insert(tx, "tag_source_prediction_groups", row)
 
-    def gc(self, tx, apply=False):
+    def retired_publications(self, tx, apply=False, *, batch=False):
+        """Offline reclamation of superseded standalone source builds."""
+        active = tx.connection.execute(text("""
+            SELECT projection_id FROM tag_active WHERE projection_id IS NOT NULL
+            UNION SELECT projection_id FROM tag_source_active WHERE projection_id IS NOT NULL
+        """)).scalars().all()
+        busy = tx.connection.execute(text("""
+            SELECT 1 FROM jobs WHERE state IN ('QUEUED','RUNNING') LIMIT 1
+        """)).scalar()
+        require(not busy, "SOURCE_PUBLICATION_BUSY", "请等待后台任务完成后再回收来源投影。")
+        rows = tx.connection.execute(text("""
+            SELECT b.build_id,b.job_id,b.projection_id,b.input_json,b.checksum,p.data_json AS projected_json,p.checksum AS projected_checksum,
+                   (SELECT h.handoff_id FROM ingest_handoff_publications h WHERE h.job_id=b.job_id) AS handoff
+            FROM tag_source_builds b
+            JOIN tag_projections p USING(projection_id)
+            JOIN jobs j ON j.job_id=b.job_id
+            WHERE b.state='SUCCEEDED' AND j.state='SUCCEEDED' AND p.format_version=3
+              AND b.input_artifact IS NULL
+              AND NOT EXISTS (SELECT 1 FROM tag_projection_builds old WHERE old.projection_id=p.projection_id)
+              AND NOT EXISTS (SELECT 1 FROM tag_source_builds other
+                             WHERE other.projection_id=p.projection_id AND other.build_id!=b.build_id)
+        """)).mappings()
+        retired = []
+        for row in rows:
+            if row["projection_id"] in active:
+                continue
+            header = checked(row["input_json"], row["checksum"])
+            projected = checked(row["projected_json"], row["projected_checksum"])
+            if header.get("build_version") != "source-publication-v1" or projected.get("postings"):
+                continue
+            if header.get("scope_handoff_id") != row["handoff"] or header.get("previous_source_set_id") not in (
+                None, header.get("source_set_id"),
+            ):
+                continue
+            retired.append((row["build_id"], row["projection_id"], bool(row["handoff"])))
+        if batch:
+            retired = retired[:1]
+        if apply:
+            for bid, pid, scoped in retired:
+                if scoped:
+                    # The completed ingest still owns the original signed build header.
+                    tx.connection.execute(text("DELETE FROM tag_source_input_pages WHERE build_id=:id"), {"id": bid})
+                    tx.connection.execute(text("""UPDATE tag_source_builds
+                        SET state='RETIRED',projection_id=NULL,chunks_json='[]' WHERE build_id=:id"""), {"id": bid})
+                else:
+                    tx.connection.execute(text("DELETE FROM tag_source_builds WHERE build_id=:id"), {"id": bid})
+                tx.connection.execute(text("DELETE FROM tag_projections WHERE projection_id=:id"), {"id": pid})
+                tx.connection.execute(text("DELETE FROM app_state WHERE name=:key"), {"key": SOURCE_READ_SEAL + pid})
+            if retired:
+                self.store.audit(tx, "tags.projection.reclaim", uid(), {"retired": len(retired)})
+        return {"retired_projections": len(retired), **self.gc(tx, apply=apply, batch=batch)}
+
+    def gc(self, tx, apply=False, *, batch=False):
         import json
 
         self.tags.available()
+        checkpoints.validate_layout(tx.connection.connection.driver_connection)
         protected = set()
         for row in self.repo.rows(tx, "tag_projections"):
             if row["format_version"] == 3:
                 protected.update(checked(row["data_json"], row["checksum"])["chunks"])
         for row in self.repo.rows(tx, "tag_source_builds"):
-            protected.update(json.loads(row["chunks_json"]))
-        candidates = [
-            r["chunk_id"] for r in self.repo.rows(tx, "tag_source_chunks") if r["chunk_id"] not in protected
-        ]
+            protected.update(checkpoints.chunks(tx.connection.connection.driver_connection,
+                                                row["build_id"], row["chunks_json"]))
+        candidates = []
+        selected_bytes = 0
+        for cid, size in tx.connection.execute(text(
+            "SELECT chunk_id,length(CAST(data_json AS BLOB)) FROM tag_source_chunks ORDER BY chunk_id"
+        )):
+            if cid in protected:
+                continue
+            if batch and candidates and (len(candidates) >= 64 or selected_bytes + size > 32 * 1024**2):
+                break
+            candidates.append(cid)
+            selected_bytes += size
         if apply:
             self.repo.delete_source_chunks(tx, candidates)
             self.store.audit(tx, "tags.source_chunks.gc", uid(), {"deleted": len(candidates)})

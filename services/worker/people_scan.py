@@ -1,6 +1,5 @@
 """Execute a frozen asset selection and publish its observation generation atomically."""
 
-import hashlib
 import json
 import os
 import shutil
@@ -136,6 +135,7 @@ def run(c, job, stopping):
                 delta_watermark(tx, pointer)
             else:
                 exact_budget(tx, folder, old_count, old_count)
+        hashes = {}
         for asset in fresh:
             with c.store.read() as tx:
                 detail = c.assets.detail(tx, asset)
@@ -144,12 +144,13 @@ def run(c, job, stopping):
                     raise PVIError("SOURCE_CHANGED", "图片已不可用", 409)
                 src = available[0]
                 lib = c.scopes.library(tx, src["library_id"])
-            raw, _ = files.snapshot(Path(src["normalized_path"]), Path(lib["root"]))
-            if hashlib.sha256(raw).hexdigest() != detail["sha256"]:
-                raise PVIError("SOURCE_CHANGED", "原图内容变化，请重新入库。", 409)
-            check_staging(folder, len(raw))
-            (folder / asset).write_bytes(raw)
-        (folder / "request.json").write_text(json.dumps(dict(cfg, assets=fresh)), encoding="utf8")
+            check_staging(folder, src["size"])
+            with (folder / asset).open("xb") as staged:
+                _, hashes[asset] = files.stream_source(
+                    Path(src["normalized_path"]), Path(lib["root"]),
+                    min(files.source_limit("people"), src["size"]), expected=detail["sha256"], output=staged,
+                )
+        (folder / "request.json").write_text(json.dumps(dict(cfg, assets=fresh, source_hashes=hashes)), encoding="utf8")
         returncode = run_model(c, cfg, folder, "detect", jid, token, counts, stopping)
         if not model_succeeded(c, jid, token, stopping, returncode):
             return

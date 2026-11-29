@@ -4,6 +4,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import time
 from pathlib import Path
 from threading import BoundedSemaphore
 
@@ -16,6 +18,7 @@ from pvi_core.kernel.tag_types import canonical, checksum, require
 from pvi_core.kernel.types import PVIError, uid
 
 RECIPES = {"fit1600": 1600, "fit2560": 2560}
+_CACHE_KEY = re.compile(r"[0-9a-f]{64}")
 _slots = BoundedSemaphore(1)
 
 
@@ -43,6 +46,26 @@ class RenditionFiles:
         self.root = Path(data_dir) / "renditions-cache"
         self.limits = limits
         self.cache_bytes = cache_bytes
+        self.allocation_unit = self._allocation_unit(Path(data_dir))
+
+    @staticmethod
+    def _allocation_unit(path):
+        path = path.resolve()
+        if os.name != "nt":
+            existing = next(candidate for candidate in (path, *path.parents) if candidate.is_dir())
+            return os.statvfs(existing).f_frsize
+        import ctypes
+        from ctypes import wintypes
+
+        sectors, sector_bytes = wintypes.DWORD(), wintypes.DWORD()
+        ok = ctypes.windll.kernel32.GetDiskFreeSpaceW(
+            path.anchor, ctypes.byref(sectors), ctypes.byref(sector_bytes), None, None,
+        )
+        return sectors.value * sector_bytes.value if ok else 4096
+
+    def cache_charge(self, size):
+        unit = self.allocation_unit
+        return (size + unit - 1) // unit * unit
 
     def key(self, sha, name):
         require(
@@ -123,8 +146,11 @@ class RenditionFiles:
         path = self.root / f"{meta['recipe_key']}-{meta['content_hash']}.bin"
         with directory_guard(self.root):
             require(not has_link(path), "RENDITION_CORRUPT")
-            with path.open("rb") as stream:
-                raw = stream.read(32 * 1024**2 + 1)
+            try:
+                with path.open("rb") as stream:
+                    raw = stream.read(32 * 1024**2 + 1)
+            except FileNotFoundError as exc:
+                raise PVIError("RENDITION_NOT_READY", "屏幕预览尚未准备", 409) from exc
         require(
             len(raw) == meta["byte_size"] and hashlib.sha256(raw).hexdigest() == meta["content_hash"],
             "RENDITION_CORRUPT",
@@ -140,15 +166,77 @@ class RenditionFiles:
                 image.verify()
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             raise PVIError("RENDITION_CORRUPT", "派生预览文件损坏，请重新准备", 409) from exc
+        manifest = self.root / (meta["recipe_key"] + ".json")
+        try:
+            with directory_guard(self.root):
+                if not has_link(manifest) and time.time() - manifest.stat().st_mtime >= 2:
+                    os.utime(manifest)
+        except OSError:
+            pass
         return raw, meta
 
+    def _reserve_cache(self, needed, key):
+        # Called under the cross-process write lock. Temporary and unrecognized files count
+        # against quota but are outside the set of manifest-owned evictable previews.
+        entries = {}
+        for path in self.root.iterdir():
+            if path.suffix in {".bin", ".json", ".tmp"} and not has_link(path) and path.is_file():
+                entries[path.name] = path.stat()
+        remaining = sum(self.cache_charge(stat.st_size) for stat in entries.values()) + needed - self.cache_bytes
+        if remaining <= 0:
+            return
+        candidates = []
+        for name, stat in entries.items():
+            stem = Path(name).stem
+            if not name.endswith(".json") or stem == key or not _CACHE_KEY.fullmatch(stem) or stat.st_size > 16384:
+                continue
+            try:
+                envelope = json.loads((self.root / name).read_bytes())
+                data = envelope["data"]
+                digest = data["content_hash"]
+                media = f"{stem}-{digest}.bin"
+                if (
+                    not _CACHE_KEY.fullmatch(digest)
+                    or data["recipe_key"] != stem
+                    or checksum({"asset_sha256": data["asset_sha256"], "recipe": data["recipe"]}) != stem
+                    or data["file"] != media
+                    or checksum(data) != envelope["checksum"]
+                    or media not in entries
+                    or data["byte_size"] != entries[media].st_size
+                ):
+                    continue
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            size = self.cache_charge(stat.st_size) + self.cache_charge(entries[media].st_size)
+            candidates.append((stat.st_mtime_ns, name, media, size))
+        require(
+            sum(size for _, _, _, size in candidates) >= remaining,
+            "RENDITION_CACHE_FULL", "预览缓存容量已达配置上限；仍可使用已有低档预览", 409,
+        )
+        for _, manifest, media, size in sorted(candidates):
+            first, second = self.root / media, self.root / manifest
+            if has_link(first) or has_link(second):
+                continue
+            try:
+                first.unlink()
+            except OSError:
+                continue
+            media_charge = self.cache_charge(entries[media].st_size)
+            remaining -= media_charge
+            try:
+                second.unlink()
+            except OSError:
+                pass
+            else:
+                remaining -= size - media_charge
+            if remaining <= 0:
+                return
+        require(False, "RENDITION_CACHE_FULL", "预览文件正被读取，请稍后重试", 409)
+
     def generate(self, raw, sha, name, guard=lambda: None):
-        require(hashlib.sha256(raw).hexdigest() == sha, "ASSET_CONTENT_CHANGED")
-        with Image.open(io.BytesIO(raw)) as image:
-            require(
-                image.width * image.height <= self.limits.max_pixels and getattr(image, "n_frames", 1) == 1,
-                "RENDITION_INPUT_UNSUPPORTED",
-            )
+        from pvi_core.assets.raster import raster_source, source_digest
+        require(source_digest(raw) == sha, "ASSET_CONTENT_CHANGED")
+        with raster_source(raw, self.limits.max_pixels, recipe(name)["edge"]) as (image, _, __):
             return self.generate_image(image, sha, name, guard)
 
     def generate_image(self, source, sha, name, guard=lambda: None):
@@ -219,17 +307,8 @@ class RenditionFiles:
                     "byte_size": len(encoded),
                     "file": filename,
                 }
-                used = sum(
-                    p.stat().st_size
-                    for p in self.root.iterdir()
-                    if p.suffix in {".bin", ".json", ".tmp"} and p.is_file()
-                )
-                require(
-                    used + len(encoded) + 16384 <= self.cache_bytes,
-                    "RENDITION_CACHE_FULL",
-                    "预览缓存容量已达配置上限；仍可使用已有低档预览",
-                    409,
-                )
+                guard()
+                self._reserve_cache(self.cache_charge(len(encoded)) + self.cache_charge(16384), key)
                 guard()
                 for target, content in [
                     (self.root / filename, encoded),

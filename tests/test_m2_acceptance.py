@@ -13,7 +13,7 @@ from test_tag_projection import projected  # noqa: F401
 from test_visual_search import TestEncoder
 
 from pvi_core.bootstrap.container import build, maintenance
-from pvi_core.platform.adapters.database import Database
+from pvi_core.platform.adapters.database import SCHEMA_HEAD, Database
 from pvi_core.platform.config import Settings
 from services.api.app import create_app
 from services.worker.main import run_worker
@@ -103,7 +103,7 @@ def test_legacy_backup_upgrade_and_restore_original_version(tmp_path, version):
     operations.backup(store, tmp_path / "old", tmp_path / "before-backup")
     store.check_schema(allow_old=True)
     store.initialize()
-    assert store.schema_version() == "0034_source_input_artifact"
+    assert store.schema_version() == SCHEMA_HEAD
     with store.read() as tx:
         assert store.local_user(tx) == "compatibility-user"
         assert tx.connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
@@ -381,5 +381,5 @@ def test_cli_backup_then_migrate_old_database_without_loading_sealed_config(tmp_
     assert json.loads((tmp_path / "cli-backup" / "manifest.json").read_text())["schema"] == version
     result = runner.invoke(app, ["migrate", "--config", str(config)])
     assert result.exit_code == 0, (result.output, result.exception)
-    assert store.schema_version() == "0034_source_input_artifact"
+    assert store.schema_version() == SCHEMA_HEAD
     store.engine.dispose()

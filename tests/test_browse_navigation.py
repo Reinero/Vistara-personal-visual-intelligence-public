@@ -65,6 +65,17 @@ def test_catalog_neighbors_match_existing_order(container, client, source, sort)
     assert media(client, first["current"], "original").status_code == 200
     assert media(client, first["next"], "original").status_code == 403
 
+    if sort == "name_asc":
+        ids = [row["asset_id"] for row in expected]
+        for index, start in [(0, 0), (10, 7), (len(ids) - 1, len(ids) - 8)]:
+            reply = client.post("/api/browse/navigation/adjacent", json={
+                "version": 1, "action": "OPEN", "origin": origin, "current_asset_id": ids[index],
+            })
+            assert reply.status_code == 200, reply.text
+            assert reply.json()["filmstrip"] == ids[start:start + 8]
+            assert reply.json()["filmstrip_start"] == start
+            assert reply.json()["position"] == index
+
 
 def test_scope_exact_copy_no_fallback_and_no_writes(container, client, source):
     (source / "inner").mkdir()

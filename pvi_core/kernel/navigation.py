@@ -29,6 +29,23 @@ def target_position(position, count, action):
     }[action]
 
 
+def film_window(count, position):
+    start = max(0, min(position - 3, count - 8))
+    return start, min(8, count - start)
+
+
+def film_neighbors(ids, position, total, start):
+    local = position - start
+    return {
+        "prev": ids[local - 1] if local else None,
+        "next": ids[local + 1] if local + 1 < len(ids) else None,
+        "position": position,
+        "total_count": total,
+        "filmstrip": ids,
+        "filmstrip_start": start,
+    }
+
+
 class NavigationTokens:
     def __init__(self):
         self.key = secrets.token_bytes(32)

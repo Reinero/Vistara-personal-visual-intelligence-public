@@ -242,7 +242,7 @@ def _inventory(settings):
                 require(info.st_nlink == 1, "MAINTENANCE_UNSAFE_PATH", "缓存文件有硬链接，已停止清理", 409)
                 relative = path.relative_to(root).as_posix()
                 owned = (
-                    bool(re.fullmatch(rf"{_HEX}\.png", path.name)) and relative not in refs
+                    bool(re.fullmatch(rf"{_HEX}\.(?:png|webp)", path.name)) and relative not in refs
                     if pattern is None
                     else bool(pattern.fullmatch(path.name))
                 )

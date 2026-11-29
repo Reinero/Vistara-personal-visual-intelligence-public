@@ -7,7 +7,7 @@ from sqlalchemy import text
 
 from pvi_core.bootstrap.container import build, maintenance
 from pvi_core.kernel.types import PVIError
-from pvi_core.platform.adapters.database import Database
+from pvi_core.platform.adapters.database import SCHEMA_HEAD, Database
 from pvi_core.platform.config import Settings
 from services.worker.main import run_worker
 
@@ -23,7 +23,7 @@ def test_upgrade_foundation_preserves_existing_state(tmp_path):
         conn.execute(text("INSERT INTO app_state(name,value) VALUES('local_user_id','keep-me')"))
     assert store.schema_version() == "0001_foundation"
     store.initialize()
-    assert store.schema_version() == "0034_source_input_artifact"
+    assert store.schema_version() == SCHEMA_HEAD
     with store.read() as tx:
         assert (
             tx.connection.execute(text("SELECT value FROM app_state WHERE name='local_user_id'")).scalar_one()

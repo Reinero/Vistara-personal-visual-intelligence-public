@@ -926,3 +926,147 @@ def test_prediction_unavailable_batch_remains_readable_and_retry_action_matches_
     assert s1.post(api, route, {"expected_revision": ready["revision"]}, uid()).status_code == 202
     drain(c)
     assert view(dual, batch)["state"] == "SUCCEEDED"
+
+def test_reclaim_keeps_scoped_publication_receipt_in_backup(dual, tmp_path):
+    from pvi_core.platform.adapters.maintenance import backup, restore
+
+    c, api, _, _, sid, _ = dual
+    predict(dual)
+    activate(dual)
+    sources = [m["source_id"] for m in api.get("/api/ingest/source-context").json()["members"]]
+    batch, _, _ = intake(dual, review_sources=sources)
+    drain(c)
+    path = "/api/ingest/batches/" + batch["batch_id"]
+    review = api.post(path + "/publish-preview", json={}).json()
+    assert s1.post(api, path + "/publish", {"review": review["review"]}, uid()).status_code == 202
+    drain(c)
+    assert view(dual, batch)["publication_state"] == "CURRENT"
+    with c.store.write() as tx:
+        previous = c.tags.sources.pointer(tx)["projection_id"]
+        owner = next(row for row in c.source_sets.pub.build_records(tx)
+                     if row["projection_id"] == previous)
+        queued = c.source_sets.queue(tx, c.source_sets.freeze(tx, sid))
+    drain(c)
+    with c.store.write() as tx:
+        assert c.jobs.get(tx, queued["job_id"])["state"] == "SUCCEEDED"
+        r = c.source_sets.pub.retired_publications(tx, apply=True)
+        assert r["retired_projections"] >= 1
+        archive = c.source_sets.pub.build(tx, owner["build_id"])
+        assert archive["state"] == "RETIRED"
+        assert archive["input_json"] == owner["input_json"]
+        assert archive["projection_id"] is None
+    assert view(dual, batch)["publication_state"] == "CURRENT"
+    package = tmp_path / "archive-backup"
+    backup(c.store, c.settings.data_dir, package)
+    assert json.loads((package / "manifest.json").read_text())["format_version"] == 9
+    restore(package, tmp_path / "archive-restored")
+
+def submit_scan_request(dual, key):
+    c, api, *_ = dual
+    with c.store.read() as tx:
+        library = c.assets.libraries(tx)[0]
+    context = api.get("/api/ingest/source-context").json()
+    body = {
+        "scopes": [{"library_id": library["library_id"], "expected_library_revision": library["revision"],
+                    "selection": {"include": [{"kind": "DIRECTORY", "relative_path": "", "recursive": True}]}}],
+        "expected_source_context": context | {"review_sources": [m["source_id"] for m in context["members"]]},
+    }
+    return s1.post(api, "/api/ingest/scan-requests", body, key), body
+
+
+def test_scan_request_receipt_replay_and_worker_handoff(dual, monkeypatch, tmp_path):
+    c, api, *_ = dual
+    predict(dual)
+    activate(dual)
+    key = uid()
+    original = c.ingest_tagging.preflight
+    called = []
+    def track(context):
+        called.append(context)
+        return original(context)
+    monkeypatch.setattr(c.ingest_tagging, "preflight", track)
+    response, body = submit_scan_request(dual, key)
+    assert response.status_code == 202, response.text
+    receipt = response.json()["requests"][0]
+    assert not called and receipt["state"] == "QUEUED"
+    assert s1.post(api, "/api/ingest/scan-requests", body, key).json() == response.json()
+    assert api.get("/api/ingest/workstation/batches").json()["requests"][0]["job_id"] == receipt["job_id"]
+    drain(c)
+    assert len(called) == 1
+    result = api.get("/api/ingest/workstation/batches").json()
+    assert result["requests"] == []
+    assert result["items"][0]["publication_state"] == "CURRENT"
+    from pvi_core.platform.adapters.maintenance import backup, restore
+    import sqlite3
+
+    archive, restored = tmp_path/"scan-request-backup", tmp_path/"scan-request-restored"
+    backup(c.store, c.settings.data_dir, archive)
+    restore(archive, restored)
+    with sqlite3.connect(restored/"db/pvi.sqlite3") as db:
+        encoded = db.execute("SELECT payload_json FROM jobs WHERE job_id=?", (receipt["job_id"],)).fetchone()[0]
+        batch = db.execute("SELECT accepted_batch_id FROM ingest_preparations WHERE preparation_id=?",
+                           (receipt["preparation_id"],)).fetchone()[0]
+    assert json.loads(encoded)["tag_context"] == body["expected_source_context"]
+    assert batch == result["items"][0]["batch_id"]
+
+
+def test_scan_request_failed_preflight_releases_library(dual, monkeypatch):
+    from pvi_core.kernel.types import PVIError
+    c, api, *_ = dual
+    predict(dual)
+    activate(dual)
+    def fail(_):
+        raise PVIError("MODEL_PROCESS_UNAVAILABLE", "模型预检失败", 503)
+    monkeypatch.setattr(c.ingest_tagging, "preflight", fail)
+    response, body = submit_scan_request(dual, uid())
+    assert response.status_code == 202
+    drain(c)
+    receipt = response.json()["requests"][0]
+    prep = api.get("/api/ingest/preparations/"+receipt["preparation_id"]).json()
+    assert prep["state"] == "FAILED" and prep["error"]["code"] == "MODEL_PROCESS_UNAVAILABLE"
+    result = api.get("/api/ingest/workstation/batches").json()
+    assert result["requests"][0]["state"] == "FAILED" and not result["items"]
+    assert s1.post(api, "/api/ingest/scan-requests", body, uid()).status_code == 202
+
+
+def test_scan_request_rolls_back_all_scopes_on_conflict(dual):
+    c, api, *_ = dual
+    predict(dual)
+    activate(dual)
+    response,body = submit_scan_request(dual, uid())
+    assert response.status_code == 202
+    with c.store.write() as tx:
+        c.jobs.cancel(tx, response.json()["requests"][0]["job_id"])
+    bad = body | {"scopes": body["scopes"]*2}
+    assert s1.post(api, "/api/ingest/scan-requests", bad, uid()).status_code == 409
+    assert len(api.get("/api/ingest/workstation/batches").json()["requests"]) == 1
+
+
+def test_scan_request_cancel_during_preflight_and_restart_during_discovery(dual, monkeypatch):
+    from threading import Event
+    c, api, *_ = dual
+    predict(dual)
+    activate(dual)
+    response, body = submit_scan_request(dual, uid())
+    receipt = response.json()["requests"][0]
+    def cancel(_):
+        with c.store.write() as tx:
+            c.jobs.cancel(tx, receipt["job_id"])
+    monkeypatch.setattr(c.ingest_tagging, "preflight", cancel)
+    run_worker(c, once=True)
+    assert api.get("/api/jobs/"+receipt["job_id"]).json()["state"] == "CANCELLED"
+    assert not api.get("/api/ingest/workstation/batches").json()["items"]
+
+    response = s1.post(api, "/api/ingest/scan-requests", body, uid())
+    job = c.jobs.claim("previous-process")
+    assert job["job_id"] == response.json()["requests"][0]["job_id"]
+    stopping = Event()
+    monkeypatch.setattr(c.ingest_tagging, "preflight", lambda _: stopping.set())
+    c.ingest_tagging.run_scan_request(job, stopping)
+    assert api.get("/api/jobs/"+job["job_id"]).json()["state"] == "RUNNING"
+    c.store.begin_epoch()
+    monkeypatch.undo()
+    run_worker(c, once=True)
+    drain(c)
+    rows = api.get("/api/ingest/workstation/batches").json()["items"]
+    assert len(rows) == 1 and rows[0]["publication_state"] == "CURRENT"

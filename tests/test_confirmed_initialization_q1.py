@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from pvi_core.bootstrap.container import build
+from pvi_core.platform.adapters.database import SCHEMA_HEAD
 from pvi_core.kernel.tag_types import canonical, checksum
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.adapters import maintenance
@@ -383,11 +384,15 @@ def test_ai18_manifest_v2_declares_reader_without_database_migration(fresh, tmp_
 
     c, api = fresh
     v = submit(api, body(api))
+    # An inline legacy checkpoint needs only the original v2 reader.
+    with c.store.write() as tx:
+        tx.connection.exec_driver_sql("DELETE FROM tag_source_progress WHERE build_id=?", (v["build_id"],))
+        tx.connection.exec_driver_sql("UPDATE tag_source_builds SET chunks_json='[]' WHERE build_id=?", (v["build_id"],))
     maintenance.backup(c.store, c.settings.data_dir, tmp_path / "package")
     manifest = json.loads((tmp_path / "package/manifest.json").read_text())
     assert manifest["format_version"] == 2
     assert manifest["schema"] == {
-        "database_revision": "0034_source_input_artifact",
+        "database_revision": SCHEMA_HEAD,
         "required_formats": {"source_publication_build": ["source-publication-v1", "source-publication-v2"]},
     }
     # Old reader's mandatory schema-is-str predicate cannot accept this package.
@@ -407,7 +412,7 @@ def test_ai18_v2_records_cannot_masquerade_as_manifest_v1(fresh, tmp_path):
     maintenance.backup(c.store, c.settings.data_dir, tmp_path / "package")
     p = tmp_path / "package/manifest.json"
     manifest = json.loads(p.read_text())
-    manifest.update(format_version=1, schema="0034_source_input_artifact")
+    manifest.update(format_version=1, schema=SCHEMA_HEAD)
     p.write_text(json.dumps(manifest))
     with pytest.raises(PVIError) as error:
         maintenance.restore(tmp_path / "package", tmp_path / "forbidden")

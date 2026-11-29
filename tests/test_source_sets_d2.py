@@ -361,7 +361,7 @@ def test_resource_failure_preserves_old_pointer_and_retry_reuses_complete_chunks
     assert api.get("/api/tags/source-set-state").json() == before
     with c.store.read() as tx:
         chunks = json.loads(c.source_sets.pub.build(tx, submit["build_id"])["chunks_json"])
-        assert len(chunks) == 1
+        assert sum(len(c.source_sets.pub.chunk(tx, cid)["rows"]) for cid in chunks) == 4
     retried = post(api, "/api/jobs/" + submit["job_id"] + "/retry", {}, status=202)
     drain(c)
     assert api.get("/api/jobs/" + retried["job_id"]).json()["state"] == "SUCCEEDED"
@@ -984,8 +984,11 @@ def test_multiple_chunks_resume_only_complete_prefix(dual, monkeypatch, tmp_path
     )
     original = c.source_sets.pub.save_chunk
 
+    writes = []
+
     def fail_second(tx, data):
-        if data["index"] == 1:
+        writes.append(data)
+        if len(writes) == 2:
             raise OSError(errno.ENOSPC, "synthetic second chunk failure")
         return original(tx, data)
 
@@ -1011,7 +1014,8 @@ def test_multiple_chunks_resume_only_complete_prefix(dual, monkeypatch, tmp_path
             with copied.store.read() as tx:
                 assert copied.jobs.get(tx, retry["job_id"])["state"] == "SUCCEEDED"
                 restored_chunks = json.loads(copied.source_sets.pub.build(tx, run["build_id"])["chunks_json"])
-                assert len(restored_chunks) == 2 and restored_chunks[:1] == prefix
+                assert len(restored_chunks) > 1 and restored_chunks[:1] == prefix
+                assert sum(len(copied.source_sets.pub.chunk(tx, cid)["rows"]) for cid in restored_chunks) == 105
                 assert copied.tags.sources.pointer(tx)["source_set_id"] == sid
                 assert len(copied.tag_governance.projection(tx)["data"]["assets"]) == 105
         finally:
@@ -1023,7 +1027,8 @@ def test_multiple_chunks_resume_only_complete_prefix(dual, monkeypatch, tmp_path
     assert api.get("/api/jobs/" + retry["job_id"]).json()["state"] == "SUCCEEDED"
     with c.store.read() as tx:
         chunks = json.loads(c.source_sets.pub.build(tx, run["build_id"])["chunks_json"])
-        assert len(chunks) == 2 and chunks[:1] == prefix
+        assert len(chunks) > 1 and chunks[:1] == prefix
+        assert sum(len(c.source_sets.pub.chunk(tx, cid)["rows"]) for cid in chunks) == 105
         assert len(c.tag_governance.projection(tx)["data"]["assets"]) == 105
 
 
@@ -1177,6 +1182,104 @@ def test_missing_input_page_rejects_backup(dual, monkeypatch, tmp_path):
     with pytest.raises(PVIError) as error:
         maintenance().backup(c.store, c.settings.data_dir, tmp_path / "bad-paged-backup")
     assert error.value.code == "BACKUP_CORRUPT"
+
+
+@pytest.mark.parametrize("old_format,old_schema", [
+    (9, "0034_source_input_artifact"),
+    (10, "0035_source_input_page_codec"),
+])
+def test_source_page_upgrade_keeps_old_backup_and_guards_shared_backup(dual, monkeypatch, tmp_path, old_format, old_schema):
+    from sqlalchemy import text
+
+    from pvi_core.kernel import source_publication_input
+    from pvi_core.kernel.types import PVIError
+    from pvi_core.platform.adapters.source_storage import reclaim_reusable_pages
+    from pvi_core.taxonomy.adapters.source_page_storage import POOL_TRIGGERS, SHARED_PAGE_CODEC
+    from services.desktop.maintenance import migrate
+
+    c, _, _, _, sid, _ = dual
+    monkeypatch.setattr(source_publication_input, "PAGE_ROWS", 2)
+    monkeypatch.setattr("pvi_core.workflows.source_sets.STABLE_CHUNK_MIN_ASSETS", 1)
+    predict(dual)
+
+    def insert_inline(tx, build_id, header, pages):
+        tx.connection.execute(text("""
+            INSERT INTO tag_source_input_pages(build_id,ordinal,data_json) VALUES(:id,:ordinal,:page)
+        """), [{"id": build_id, "ordinal": i, "page": page} for i, page in enumerate(pages)])
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr("pvi_core.taxonomy.adapters.repository.store_input_pages", insert_inline)
+        if old_format == 9:
+            legacy.setattr("pvi_core.taxonomy.source_input_artifact.encode_page", lambda page: page)
+        activate(dual)
+    with c.store.write() as tx:
+        old = tx.connection.execute(text("SELECT build_id FROM tag_source_builds")).scalar_one()
+        expected = [tuple(row)[:2] for row in c.source_sets.pub.repo.source_input_pages(tx, old)]
+        assert expected and any(isinstance(row[1], bytes) for row in expected) == (old_format == 10)
+        for name in POOL_TRIGGERS:
+            tx.connection.execute(text(f"DROP TRIGGER {name}"))
+        assert not tx.connection.exec_driver_sql("SELECT 1 FROM tag_source_progress").first()
+        tx.connection.exec_driver_sql("DROP TABLE tag_source_progress_parts")
+        tx.connection.exec_driver_sql("DROP TABLE tag_source_progress")
+        tx.connection.execute(text("DROP INDEX tag_source_input_page_digest"))
+        tx.connection.execute(text("ALTER TABLE tag_source_input_pages DROP COLUMN blob_digest"))
+        tx.connection.execute(text("DROP TABLE tag_source_input_blobs"))
+        tx.connection.execute(text("UPDATE alembic_version SET version_num=:revision"), {"revision": old_schema})
+
+    old_backup = tmp_path / "old-page-backup"
+    assert migrate(c.settings, old_backup)["previous_schema"] == old_schema
+    restore_target = tmp_path / "old-page-restored"
+    service = maintenance()
+    old_manifest, old_revision = service.inspect_backup(old_backup)
+    assert (old_manifest["format_version"], old_revision) == (old_format, old_schema)
+    service.restore(old_backup, restore_target)
+    restored = build(c.settings.model_copy(update={"data_dir": restore_target}), allow_old=True)
+    try:
+        with restored.store.read() as tx:
+            assert [tuple(row) for row in restored.source_sets.pub.repo.source_input_pages(tx, old)] == expected
+            assert restored.tag_governance.projection(tx)["data"]["assets"]
+    finally:
+        restored.store.engine.dispose()
+
+    with pytest.raises(RuntimeError, match="injected reference adoption failure"):
+        with c.store.write() as tx:
+            c.source_sets.queue(tx, c.source_sets.freeze(tx, sid))
+            assert tx.connection.execute(text("SELECT count(*) FROM tag_source_input_blobs")).scalar_one() > 0
+            raise RuntimeError("injected reference adoption failure")
+    with c.store.write() as tx:
+        assert tx.connection.execute(text("SELECT count(*) FROM tag_source_input_blobs")).scalar_one() == 0
+        assert [tuple(row)[:2] for row in c.source_sets.pub.repo.source_input_pages(tx, old)] == expected
+        old_input = c.source_sets.pub.frozen_input(tx, c.source_sets.pub.build(tx, old))
+        queued = c.source_sets.queue(tx, c.source_sets.freeze(tx, sid))
+        assert c.source_sets.pub.frozen_input(tx, c.source_sets.pub.build(tx, old)) == old_input
+    drain(c)
+    with c.store.read() as tx:
+        assert c.jobs.get(tx, queued["job_id"])["state"] == "SUCCEEDED"
+        new_pages = list(c.source_sets.pub.repo.source_input_pages(tx, queued["build_id"]))
+        old_shared = {row[2] for row in c.source_sets.pub.repo.source_input_pages(tx, old) if row[2] is not None}
+        assert old_shared and old_shared <= {row[2] for row in new_pages}
+
+    mixed_backup = tmp_path / "mixed-page-backup"
+    service.backup(c.store, c.settings.data_dir, mixed_backup)
+    manifest, _ = service.inspect_backup(mixed_backup)
+    assert manifest["format_version"] == 11
+    assert manifest["schema"]["required_formats"]["source_input_page_storage"] == [
+        source_publication_input.PAGE_CODEC, SHARED_PAGE_CODEC,
+    ]
+    service.restore(mixed_backup, tmp_path / "mixed-page-restored")
+    manifest["format_version"] = 10
+    manifest["schema"]["required_formats"]["source_input_page_storage"].remove(SHARED_PAGE_CODEC)
+    (mixed_backup / "manifest.json").write_text(json.dumps(manifest), encoding="utf8")
+    rejected = tmp_path / "rejected-page-backup"
+    with pytest.raises(PVIError) as error:
+        service.restore(mixed_backup, rejected)
+    assert error.value.code == "BACKUP_INCOMPATIBLE"
+    assert not rejected.exists()
+    assert reclaim_reusable_pages(c)["retired_projections"] >= 1
+    with c.store.write() as tx:
+        assert list(c.source_sets.pub.repo.source_input_pages(tx, queued["build_id"])) == new_pages
+        tx.connection.execute(text("DELETE FROM tag_source_input_pages WHERE build_id=:id"), {"id": queued["build_id"]})
+        assert tx.connection.execute(text("SELECT count(*) FROM tag_source_input_blobs")).scalar_one() == 0
 
 
 @pytest.mark.parametrize("trigger", ["tag_assignment_integrity_update", "people_face_changes_update"])
@@ -1412,6 +1515,61 @@ def test_cold_source_reader_reuses_seal_until_observation_changes(dual, monkeypa
     assert exc.value.code == "TAG_ARTIFACT_INVALID" and len(scans) == 1
 
 
+def test_unsealed_projection_validation_coalesces_parallel_reads(dual, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from sqlalchemy import text
+
+    from pvi_core.kernel.types import PVIError
+
+    c, _, _, _, _, _ = dual
+    predict(dual)
+    activate(dual)
+    reader = c.tag_governance.source_publications
+    reader._paged_certificate = None
+    with c.store.write() as tx:
+        tx.connection.execute(text("DELETE FROM app_state WHERE name LIKE 'tag_source_read_seal:%'"))
+    original = reader._scan
+    entered, release = Event(), Event()
+
+    def scan(tx, data):
+        entered.set()
+        assert release.wait(5)
+        yield from original(tx, data)
+
+    monkeypatch.setattr(reader, "_scan", scan)
+
+    def read():
+        with c.store.read() as tx:
+            return c.tag_governance.projection(tx, paged=True)["projection_id"]
+
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(read)
+        try:
+            assert entered.wait(5)
+            with pytest.raises(PVIError) as busy:
+                read()
+            assert (busy.value.code, busy.value.status) == ("TAG_PROJECTION_VALIDATING", 503)
+        finally:
+            release.set()
+        assert first.result(timeout=5) == read()
+
+
+def test_published_read_members_do_not_require_inference(dual, monkeypatch):
+    c, api, _, _, _, _ = dual
+    predict(dual)
+    activate(dual)
+    monkeypatch.setattr(c.tagging, "enabled", False)
+    state = api.get("/api/tags/source-set-state").json()
+    assert api.get("/api/ingest/source-context").status_code == 503
+    assert state["valid"]
+    assert {item["source_id"] for item in state["read_members"]} == {
+        item["source_id"] for item in state["members"]
+    }
+    assert all(item["fingerprint"] and item["tagger_id"] for item in state["read_members"])
+
+
 def test_persisted_source_postings_match_live_masks_and_restore(dual, monkeypatch, tmp_path):
     from pvi_core.kernel.types import PVIError
     from pvi_core.workflows.browse_tag_masks import PublishedMasks, published_index
@@ -1471,3 +1629,196 @@ def test_published_missing_evidence_is_not_reported_valid(dual):
         tx.connection.execute(text("DELETE FROM tag_raw_observations WHERE origin_kind='MODEL'"))
     state = api.get("/api/tags/source-set-state").json()
     assert not state["valid"] and state["reason_code"] == "TAG_ARTIFACT_INVALID"
+
+
+def test_unchanged_republication_reuses_chunks_and_reclaims_old_generation(dual, tmp_path, monkeypatch):
+    c, _, _, _, sid, _ = dual
+    predict(dual)
+    activate(dual)
+    monkeypatch.setattr("pvi_core.workflows.source_sets.STABLE_CHUNK_MIN_ASSETS", 1)
+    with c.store.write() as tx:
+        seeded = c.source_sets.queue(tx, c.source_sets.freeze(tx, sid))
+    drain(c)
+    with c.store.write() as tx:
+        assert c.jobs.get(tx, seeded["job_id"])["state"] == "SUCCEEDED"
+        old = c.tags.sources.pointer(tx)["projection_id"]
+        old_row = c.source_sets.pub.projection_record(tx, old)
+        old_chunks = json.loads(old_row["data_json"])["chunks"]
+        queued = c.source_sets.queue(tx, c.source_sets.freeze(tx, sid))
+    drain(c)
+    with c.store.write() as tx:
+        assert c.jobs.get(tx, queued["job_id"])["state"] == "SUCCEEDED"
+        active = c.tags.sources.pointer(tx)["projection_id"]
+        assert active != old
+        result = c.source_sets.pub.projection_record(tx, active)
+        assert json.loads(result["data_json"])["chunks"] == old_chunks
+        preview = c.source_sets.pub.retired_publications(tx)
+        assert preview["retired_projections"] >= 1
+        assert c.source_sets.pub.projection_record(tx, old)
+        c.source_sets.pub.retired_publications(tx, apply=True)
+        assert c.source_sets.pub.projection_header(tx, old) is None
+    ops = maintenance()
+    ops.backup(c.store, c.settings.data_dir, tmp_path / "backup")
+    ops.restore(tmp_path / "backup", tmp_path / "restored")
+    restored = build(c.settings.model_copy(update={"data_dir": tmp_path / "restored"}))
+    try:
+        with restored.store.read() as tx:
+            assert restored.tags.sources.pointer(tx)["projection_id"] == active
+            assert len(restored.tag_governance.projection(tx)["data"]["assets"]) == 4
+    finally:
+        restored.store.engine.dispose()
+
+
+@pytest.mark.parametrize("legacy_storage", [False, True])
+def test_reclaim_returns_pages_to_volume_and_rolls_back_failed_delete(dual, tmp_path, monkeypatch, legacy_storage):
+    import sqlite3
+    from contextlib import closing
+
+    from typer.testing import CliRunner
+
+    from pvi_core.platform.adapters.source_storage import reclaim_reusable_pages
+    from services.cli import main as cli
+
+    c, api, _, _, sid, _ = dual
+    predict(dual)
+    activate(dual)
+    with c.store.write() as tx:
+        first = c.source_sets.queue(tx, c.source_sets.freeze(tx, sid))
+    drain(c)
+    with c.store.write() as tx:
+        old_projection = c.tags.sources.pointer(tx)["projection_id"]
+        second = c.source_sets.queue(tx, c.source_sets.freeze(tx, sid))
+    drain(c)
+    with c.store.read() as tx:
+        assert c.jobs.get(tx, first["job_id"])["state"] == c.jobs.get(tx, second["job_id"])["state"] == "SUCCEEDED"
+        active = c.tags.sources.pointer(tx)["projection_id"]
+        expected = c.tag_governance.projection(tx)["data"]["assets"]
+
+    def search():
+        payload = {
+            "filter_query": "raw_tag:test_shape",
+            "limit": 2,
+            "prediction_scope": {"selection": "ALL_ACTIVE", "support": "ANY", "source_ids": []},
+        }
+        response = post(api, "/api/browse/home", payload)
+        return response["total_count"], [item["asset_id"] for item in response["items"]]
+
+    expected_search = search()
+    assert expected_search[0] == 4
+
+    if legacy_storage:
+        c.store.engine.dispose()
+        with closing(sqlite3.connect(c.store.path, isolation_level=None)) as db:
+            db.execute("PRAGMA auto_vacuum=NONE")
+            db.execute("VACUUM")
+            assert db.execute("PRAGMA auto_vacuum").fetchone() == (0,)
+
+    def fail_before_commit(*args, **kwargs):
+        raise RuntimeError("test transaction rollback")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(c.source_sets.pub.repo, "delete_source_chunks", fail_before_commit)
+        with pytest.raises(RuntimeError, match="transaction rollback"):
+            reclaim_reusable_pages(c)
+    with c.store.read() as tx:
+        assert c.source_sets.pub.projection_header(tx, old_projection)
+        assert c.tags.sources.pointer(tx)["projection_id"] == active
+
+    with closing(sqlite3.connect(c.store.path, isolation_level=None)) as db:
+        assert db.execute("pragma wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    before_size = c.store.path.stat().st_size
+    c.store.engine.dispose()
+    monkeypatch.setattr(cli, "load_settings", lambda config: c.settings)
+    command = CliRunner().invoke(cli.app, ["artifacts", "source-storage", "reclaim"])
+    assert command.exit_code == 0, command.exception or command.output
+    result = json.loads(command.output)
+    assert result["database_rewritten"] is legacy_storage
+    assert result["retired_projections"] >= 1
+    assert result["database_bytes"] < before_size
+    assert result["reusable_bytes"] == 0
+    assert result["released_pages"] > 0
+    journal = c.store.path.with_name("pvi.sqlite3-wal")
+    assert not journal.exists() or journal.stat().st_size == 0
+    with c.store.read() as tx:
+        assert c.tag_governance.projection(tx)["data"]["assets"] == expected
+        assert c.source_sets.pub.projection_header(tx, old_projection) is None
+    retry = reclaim_reusable_pages(c)
+    assert retry["retired_projections"] == retry["deleted"] == retry["transactions"] == 0
+    assert search() == expected_search
+
+    restored_dir = tmp_path / "reclaim-restored"
+    maintenance().restore(Path(result["backup"]), restored_dir)
+    restored = build(c.settings.model_copy(update={"data_dir": restored_dir}))
+    try:
+        with restored.store.read() as tx:
+            assert restored.source_sets.pub.projection_header(tx, old_projection)
+            assert restored.tag_governance.projection(tx)["data"]["assets"] == expected
+    finally:
+        restored.store.engine.dispose()
+
+
+def test_incremental_conversion_failure_preserves_legacy_database(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from pvi_core.kernel.types import PVIError
+    from pvi_core.platform.adapters import source_storage
+    from pvi_core.platform.adapters.database import SCHEMA_HEAD, Database
+
+    store = Database(tmp_path)
+    store.path.parent.mkdir()
+    with closing(sqlite3.connect(store.path, isolation_level=None)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE alembic_version(version_num TEXT)")
+        db.execute("INSERT INTO alembic_version VALUES (?)", (SCHEMA_HEAD,))
+        db.execute("CREATE TABLE facts(id INTEGER PRIMARY KEY, value TEXT)")
+        db.execute("INSERT INTO facts VALUES(1, 'preserved')")
+        db.execute("CREATE TABLE collection_lifecycle(operation_id TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO collection_lifecycle(rowid,operation_id) VALUES(3,'first'),(7,'second')")
+        db.execute("CREATE TABLE people_imports(batch_id TEXT PRIMARY KEY)")
+    before = store.path.read_bytes()
+
+    def fail_replace(*args):
+        raise PermissionError("injected replacement failure")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(source_storage.os, "replace", fail_replace)
+        with pytest.raises(PVIError) as error:
+            source_storage.enable_incremental_reclaim(store)
+        assert error.value.code == "SOURCE_RECLAIM_REPLACE_FAILED"
+    assert store.path.read_bytes() == before
+    assert source_storage.enable_incremental_reclaim(store)
+    assert not source_storage.enable_incremental_reclaim(store)
+    with closing(sqlite3.connect(store.path)) as db:
+        assert db.execute("PRAGMA auto_vacuum").fetchone() == (2,)
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert db.execute("SELECT * FROM facts").fetchall() == [(1, "preserved")]
+
+
+def test_incremental_reclaim_checkpoints_by_batch(dual, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from pvi_core.platform.adapters import source_storage
+
+    c, *_ = dual
+    with closing(sqlite3.connect(c.store.path, isolation_level=None)) as db:
+        db.execute("CREATE TABLE temporary_rows(value BLOB)")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany("INSERT INTO temporary_rows VALUES (zeroblob(3600))", [()] * 300)
+        db.execute("DROP TABLE temporary_rows")
+        free = db.execute("PRAGMA freelist_count").fetchone()[0]
+    assert free > 256
+    calls = []
+    checkpoint = source_storage._checkpoint
+
+    def capture(db):
+        calls.append(db.execute("PRAGMA freelist_count").fetchone()[0])
+        return checkpoint(db)
+
+    monkeypatch.setattr(source_storage, "_checkpoint", capture)
+    result = source_storage.reclaim_reusable_pages(c)
+    assert result["reusable_pages"] == 0
+    assert result["released_pages"] >= free
+    assert calls[-3:] == [free - 128, free - 256, 0]

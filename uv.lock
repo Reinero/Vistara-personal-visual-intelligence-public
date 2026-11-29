@@ -825,7 +825,7 @@ wheels = [
 
 [[package]]
 name = "pvi"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
@@ -837,6 +837,7 @@ dependencies = [
     { name = "sqlalchemy" },
     { name = "typer" },
     { name = "uvicorn" },
+    { name = "zstandard" },
 ]
 
 [package.optional-dependencies]
@@ -905,6 +906,7 @@ requires-dist = [
     { name = "transformers", marker = "extra == 'vision'", specifier = ">=4.53,<5" },
     { name = "typer", specifier = ">=0.15,<1" },
     { name = "uvicorn", specifier = ">=0.34,<1" },
+    { name = "zstandard", specifier = "==0.23.0" },
     { name = "zstandard", marker = "extra == 'prediction-packs'", specifier = "==0.23.0" },
 ]
 provides-extras = ["tagger", "vision", "prediction-packs", "people-ann", "pixai", "agent"]

@@ -51,7 +51,7 @@ class ScopePreparations:
         return self.files.root(library)[1]
 
     def decode_limits(self):
-        return self.images.model_dump()
+        return self.images.model_dump() | {"max_bytes": self.files.images.source_limit("ingest", self.images)}
 
     def batch(self, tx, identity):
         return self.records.batch(tx, identity)
@@ -115,7 +115,7 @@ class ScopePreparations:
         return library
 
     def check_policy(self, row):
-        for key, maximum in {**self.budgets, "max_bytes": self.images.max_bytes}.items():
+        for key, maximum in {**self.budgets, "max_bytes": self.decode_limits()["max_bytes"]}.items():
             value = row["limits"].get(key)
             require(type(value) is int and 0 <= value <= maximum, "RESOURCE_POLICY_CHANGED")
 
@@ -159,20 +159,24 @@ class ScopePreparations:
         except OSError as exc:
             raise PVIError("PATH_UNREADABLE", "Directory cannot be read", 409) from exc
 
-    def prepare(self, tx, library_id, revision, selection):
+    def prepare(self, tx, library_id, revision, selection, *, tag_context=None):
         library = self.library(tx, library_id)
         require(library["revision"] == revision, "REVISION_CONFLICT")
         require(not self.jobs.busy(tx, library_id), "LIBRARY_BUSY")
         root, root_id = self.files.root(library)
         f = selection.filters
-        require(f.max_bytes is None or f.max_bytes <= self.images.max_bytes, "INVALID_SCOPE", status=422)
+        maximum = self.decode_limits()["max_bytes"]
+        require(f.max_bytes is None or f.max_bytes <= maximum, "INVALID_SCOPE", status=422)
         limits = {
             **self.budgets,
-            "max_bytes": f.max_bytes if f.max_bytes is not None else self.images.max_bytes,
+            "max_bytes": f.max_bytes if f.max_bytes is not None else maximum,
         }
         require(f.min_bytes <= limits["max_bytes"], "INVALID_SCOPE", status=422)
         identity = uid()
-        job = self.jobs.submit_scope(tx, library_id, {"preparation_id": identity})
+        payload = {"preparation_id": identity}
+        if tag_context is not None:
+            payload.update(payload_version=2, tag_context=tag_context)
+        job = self.jobs.submit_scope(tx, library_id, payload)
         self.records.create(
             tx, identity, library, root_id, selection.model_dump(mode="json"), limits, job["job_id"]
         )
@@ -194,6 +198,7 @@ class ScopePreparations:
             "revision": row["revision"],
             "state": state,
             "job_id": row["job_id"],
+            "batch_id": row["accepted_batch_id"],
             "manifest_hash": row["manifest_hash"],
             "expires_at": row["expires_at"],
             "counts": job["checkpoint"],
@@ -297,7 +302,7 @@ class ScopePreparations:
         job = self.enqueue_batch(tx, batch_id, row)
         return {"batch_id": batch_id, "job_id": job["job_id"], "revision": 1, "state": "QUEUED"}
 
-    def run(self, job, stopping):
+    def run(self, job, stopping, *, on_ready=None):
         identity, token = job["job_id"], job["lease_token"]
         prep = job["payload"]["preparation_id"]
         last_saved = 0.0
@@ -355,12 +360,22 @@ class ScopePreparations:
                 self.records.ready(tx, prep, ref, digest)
                 self.jobs.checkpoint(tx, identity, token, counts)
                 self.jobs.finish(tx, identity, token, "SUCCEEDED")
+                if on_ready is not None:
+                    # Readiness, acceptance and the queued ingestion either all commit or all roll back.
+                    ready = self.records.get(tx, prep)
+                    batch = self.accept(tx, prep, ready["revision"], digest, {
+                        "preparation_id": prep, "manifest_hash": digest, "items": items,
+                    })
+                    on_ready(tx, batch)
         except (PVIError, OSError) as exc:
             if getattr(exc, "code", None) == "LEASE_LOST":
                 raise
             code = getattr(
                 exc, "code", "DISK_FULL" if getattr(exc, "errno", None) == errno.ENOSPC else "PATH_UNREADABLE"
             )
+            if on_ready is not None and stopping.is_set() and code == "PREPARATION_CANCELLED":
+                # Service shutdown releases this lease. Recovery rediscovers the uncommitted manifest.
+                return
             with self.store.write() as tx:
                 self.records.bump(tx, prep)
                 self.jobs.finish(
@@ -368,5 +383,5 @@ class ScopePreparations:
                     identity,
                     token,
                     "CANCELLED" if code == "PREPARATION_CANCELLED" else "FAILED",
-                    {"code": code, "message": "Scope preparation did not complete"},
+                    {"code": code, "message": exc.message if isinstance(exc, PVIError) else "读取扫描范围失败。"},
                 )

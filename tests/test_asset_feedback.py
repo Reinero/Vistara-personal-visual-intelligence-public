@@ -70,6 +70,18 @@ def test_personal_library_uses_field_transitions_and_stable_order(dual, monkeypa
 
     rated = api.get(base, params={"view": "rated", "sort": "highest"}).json()
     assert [(item["asset_id"], item["rating"]) for item in rated["items"]] == [(a, 5), (b, 4)]
+    ordering = {"area": "mine", "view": "rated",
+                "filters": {"sort_keys": ["rating_asc"], "group_by": "format"}}
+    sorted_ratings = api.post("/api/browse/gallery-scope", json=ordering)
+    assert sorted_ratings.status_code == 200, sorted_ratings.text
+    assert [(row["asset_id"], row["rating"], row["group_label"]) for row in sorted_ratings.json()["items"]] == [
+        (b, 4, "PNG"), (a, 5, "PNG")
+    ]
+    film = api.post("/api/browse/gallery-scope", json=ordering | {"anchor": a})
+    assert film.json()["filmstrip"] == [b, a]
+    ordered_history = api.post("/api/browse/gallery-scope", json=ordering | {"view": "history"}).json()
+    assert [row["asset_id"] for row in ordered_history["items"]] == [b, a, a]
+    assert len({row["event_id"] for row in ordered_history["items"]}) == 3
     assert [
         item["asset_id"] for item in api.get(base, params={"view": "rated", "rating": 4}).json()["items"]
     ] == [b]

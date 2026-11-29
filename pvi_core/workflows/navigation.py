@@ -5,28 +5,35 @@ import io
 import time
 from threading import BoundedSemaphore
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from pvi_core.assets.query_types import BrowseFilters
+from pvi_core.assets.raster import BROWSER_ORIGINAL_FORMATS, MIME, raster_source
 from pvi_core.collections.mixed_rule import base_only
-from pvi_core.kernel.navigation import NavigationTokens
+from pvi_core.kernel.navigation import NavigationTokens, film_neighbors
 from pvi_core.kernel.tag_types import canonical, checksum, require
 from pvi_core.kernel.types import PVIError
 
 MEDIA_BUDGET = 128 * 1024**2
 ORIGINAL_SUPPORTED_BYTES = 32 * 1024**2
-MIME = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}
 
 
 class BrowseNavigation:
-    def __init__(self, store, assets, manual, albums):
+    def __init__(self, store, assets, manual, albums, max_pixels=40_000_000):
+        self.max_pixels = max_pixels
         self.store, self.assets, self.manual, self.albums = store, assets, manual, albums
         self.tokens = NavigationTokens()
         self.slots = BoundedSemaphore(2)
 
-    def stamp(self, tx, origin):
+    def stamp(self, tx, origin, *, detail=False):
         value = {k: self.store.revision(tx, k) for k in ("catalog", "asset_user", "capability")}
+        if detail:
+            value["catalog"] -= self.store.revision(tx, "catalog_append")
+            value["detail"] = True
         value.update(store_id=self.store.local_user(tx), boot_epoch=self.store.epoch(tx))
+        if origin.get("filters", {}).get("group_by") == "people":
+            from pvi_core.people.catalog import gallery_revision
+            value["people"] = gallery_revision(tx)
         if origin["kind"] == "MANUAL_ALBUM":
             value["album"] = self.manual.navigation_revision(tx, origin["album_id"])
         elif origin["kind"] == "QUERY" and (
@@ -64,13 +71,13 @@ class BrowseNavigation:
         return value
 
     def assert_stamp(self, tx, origin, expected):
-        current = self.stamp(tx, origin)
+        current = self.stamp(tx, origin, detail=expected.get("detail") is True)
         require(current["store_id"] == expected["store_id"], "NAVIGATION_CONTEXT_INVALID", status=403)
         require(current == expected, "NAVIGATION_STALE", "结果集已变化，请刷新")
 
-    def window(self, tx, body):
+    def window(self, tx, body, *, filmstrip=False):
         origin = body["origin"]
-        navigation = {k: body[k] for k in ("action", "current_asset_id")}
+        navigation = {k: body[k] for k in ("action", "current_asset_id")} | {"filmstrip": filmstrip}
         filters = BrowseFilters().model_dump() | {"cursor": None, "limit": 3}
         if origin["kind"] == "CATALOG":
             filters.update(BrowseFilters.model_validate(origin["filters"]).model_dump())
@@ -138,7 +145,7 @@ class BrowseNavigation:
             raw
         ).hexdigest()
 
-    def navigate(self, body):
+    def navigate(self, body, *, detail=False):
         origin = body["origin"]
         context = self.tokens.open(body["context"], "navigation") if body["context"] else None
         if context:
@@ -149,7 +156,7 @@ class BrowseNavigation:
                 status=403,
             )
         with self.store.read() as tx:
-            stamp = self.stamp(tx, origin)
+            stamp = self.stamp(tx, origin, detail=detail)
             if context:
                 require(
                     context["stamp"]["store_id"] == stamp["store_id"],
@@ -191,6 +198,18 @@ class BrowseNavigation:
             "total_count": result["total_count"],
         }
 
+    def adjacent(self, body):
+        origin = body["origin"]
+        with self.store.read() as tx:
+            stamp = self.stamp(tx, origin, detail=True)
+            result = self.window(tx, body, filmstrip=True)
+        with self.store.read() as tx:
+            self.assert_stamp(tx, origin, stamp)
+        ids = [item["asset_id"] for item in result["items"]]
+        return film_neighbors(ids, result["position"], result["total_count"], result["window_start"]) | {
+            "projection": stamp.get("projection"), "sourceSet": stamp.get("source_set"),
+        }
+
     def present(self, item, origin, stamp, expires, original_allowed=False):
         public = {
             k: item[k]
@@ -220,7 +239,9 @@ class BrowseNavigation:
         )
         public["original_byte_size"] = item["size"]
         public["original_supported"] = (
-            item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES and item["size"] <= 32 * 1024**2
+            item["format"] in BROWSER_ORIGINAL_FORMATS
+            and item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES
+            and item["size"] <= 32 * 1024**2
         )
         preview, digest = self.preview(item["asset_id"])
         public["renditions"] = {
@@ -345,6 +366,7 @@ class BrowseNavigation:
 
     def preparation_input(self, tx, ticket, recipe):
         value = self.open_media(ticket)
+        require(not value["stamp"].get("detail"), "NAVIGATION_CONTEXT_INVALID", status=403)
         require(
             recipe in value["variants"] and recipe in {"fit1600", "fit2560"},
             "NAVIGATION_CONTEXT_INVALID",
@@ -356,7 +378,9 @@ class BrowseNavigation:
 
     def media(self, ticket, variant):
         value = self.open_media(ticket)
-        require(variant in value["variants"], "NAVIGATION_CONTEXT_INVALID", status=403)
+        require(variant in value["variants"] or (variant == "detail" and "fit1600" in value["variants"]),
+                "NAVIGATION_CONTEXT_INVALID", status=403)
+        require(not value["stamp"].get("detail") or variant == "detail", "NAVIGATION_CONTEXT_INVALID", status=403)
         item = value["file"]
         require(self.slots.acquire(blocking=False), "MEDIA_BUSY", status=429)
         try:
@@ -368,10 +392,34 @@ class BrowseNavigation:
                     item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES, "MEDIA_RESOURCE_LIMIT"
                 )
             # Verify precisely this source copy even for a cached thumbnail. No invalidation writes.
-            raw = self.assets.navigation_content(binding)
+            if variant == "original":
+                raw = self.assets.navigation_content(binding)
+            elif variant != "detail":
+                self.assets.verify_navigation_source(binding)
             if variant == "preview":
                 raw = self.preview_content(item["asset_id"])
                 require(hashlib.sha256(raw).hexdigest() == value["preview_sha256"], "NAVIGATION_STALE")
+            if variant == "detail":
+                try:
+                    with (
+                        self.assets.navigation_source(binding) as raw,
+                        raster_source(raw, self.max_pixels, 1600) as (source, _, original_size),
+                    ):
+                        if original_size is None:
+                            source.draft("RGB", (1600, 1600))
+                        image = ImageOps.exif_transpose(source)
+                        image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                        alpha = "A" in image.getbands() or "transparency" in image.info
+                        output = io.BytesIO()
+                        if alpha:
+                            image.convert("RGBA").save(output, "PNG", compress_level=1,
+                                                       icc_profile=image.info.get("icc_profile"))
+                        else:
+                            image.convert("RGB").save(output, "JPEG", quality=92, subsampling=0,
+                                                      icc_profile=image.info.get("icc_profile"))
+                        raw = output.getvalue()
+                except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                    raise PVIError("MEDIA_DESCRIPTION_INVALID", "详情预览无法解码", 409) from exc
             if variant in {"fit1600", "fit2560"}:
                 meta = value["renditions"][variant]
                 require(meta["state"] == "READY", "RENDITION_NOT_READY", "屏幕预览尚未准备", 409)
@@ -383,7 +431,7 @@ class BrowseNavigation:
                 current
                 if variant in {"fit1600", "fit2560"}
                 else description  # preview bytes already matched the signed digest
-                if variant == "preview"
+                if variant in {"preview", "detail"}
                 else item
             )
             # Original EXIF orientation can swap display dimensions; pixel count remains identical.

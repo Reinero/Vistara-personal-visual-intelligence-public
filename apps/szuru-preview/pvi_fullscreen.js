@@ -1,6 +1,8 @@
 "use strict";
 
 const PostList = require("./models/post_list.js");
+const Post = require("./models/post.js");
+const { originalSupported } = require("./pvi_detail_preview.js");
 const router = require("./router.js");
 const { call } = require("./pvi_workstation.js");
 
@@ -13,12 +15,13 @@ function register() {
         dialog.setAttribute("aria-label", "全屏原图");
         const status = document.createElement("span");
         status.setAttribute("role", "status");
-        const image = new Image();
+        let image = new Image();
         image.alt = "原图";
         const bar = document.createElement("div");
         bar.className = "pvi-full-controls";
         let prevId,
             nextId,
+            pendingImage,
             sequence = 0,
             ownsFullscreen = false;
         function control(label, fn) {
@@ -42,6 +45,7 @@ function register() {
             () => {
                 sequence++;
                 document.removeEventListener("fullscreenchange", changed);
+                if (pendingImage) pendingImage.removeAttribute("src");
                 image.removeAttribute("src");
                 if (ownsFullscreen && document.fullscreenElement)
                     document.exitFullscreen().catch(() => {});
@@ -72,26 +76,37 @@ function register() {
         async function load(asset) {
             if (!asset) return;
             const ticket = ++sequence;
-            prevId = nextId = null;
+            if (pendingImage) pendingImage.removeAttribute("src");
+            pendingImage = null;
             previous.disabled = next.disabled = true;
-            image.hidden = true;
             status.textContent = "正在读取原图…";
             try {
-                const around = await PostList.getAround(asset, params);
+                const [around, post] = await Promise.all([PostList.getAround(asset, params), Post.get(asset, {noProgress: true})]);
                 if (ticket !== sequence) return;
+                const original = originalSupported(post);
+                const replacement = new Image();
+                pendingImage = replacement;
+                replacement.alt = original ? "原图" : "适屏预览";
+                replacement.src = "/media/" + encodeURIComponent(asset) + (original ? "/original" : "/detail");
+                await replacement.decode();
+                if (ticket !== sequence) return;
+                replacement.dataset.assetId = asset;
+                image.replaceWith(replacement);
+                image.removeAttribute("src");
+                image = replacement;
                 prevId = around.prev && around.prev.id;
                 nextId = around.next && around.next.id;
-                previous.disabled = !prevId;
-                next.disabled = !nextId;
-                image.src = "/media/" + encodeURIComponent(asset) + "/original";
-                await image.decode();
-                if (ticket !== sequence) return;
-                image.hidden = false;
-                image.dataset.assetId = asset;
-                status.textContent = "";
+                status.textContent = original ? "" : "正在全屏显示适屏预览";
             } catch (error) {
                 if (ticket === sequence)
                     status.textContent = "无法显示此原图：" + error.message;
+            } finally {
+                if (ticket === sequence) {
+                    if (pendingImage && pendingImage !== image) pendingImage.removeAttribute("src");
+                    pendingImage = null;
+                    previous.disabled = !prevId;
+                    next.disabled = !nextId;
+                }
             }
         }
         viewer = { dialog, previous, next };

@@ -59,6 +59,11 @@ def register_collection_lifecycle(app, c, mutate, token):
             if result[key]:
                 job = c.jobs.get(tx, result[key])
                 result[field] = {k: job[k] for k in ("state", "checkpoint", "error")}
+                if field == "scan" and job["checkpoint"].get("failed"):
+                    result[field]["failure_counts"] = dict(tx.connection.execute(text(
+                        "SELECT error_code,count(*) FROM job_items WHERE job_id=:id "
+                        "AND state='FAILED' AND error_code IS NOT NULL GROUP BY error_code"
+                    ), {"id": job["job_id"]}).all())
         return result
 
     @app.post("/api/collections/lifecycle/preview")

@@ -3,6 +3,7 @@
 from sqlalchemy import bindparam, text
 
 from pvi_core.kernel.tag_types import require
+from pvi_core.taxonomy.adapters.source_page_storage import INLINE_PAGE_SQL, SHARED_PAGE_SQL, store_input_pages
 
 
 class TagTaxonomyRecords:
@@ -76,19 +77,16 @@ class TagTaxonomyRecords:
         return dict(row) if row else None
 
     def source_input_pages(self, tx, build_id):
+        pooled = tx.connection.execute(text(
+            "SELECT 1 FROM sqlite_master WHERE name='tag_source_input_blobs'"
+        )).scalar()
         return tx.connection.execute(
-            text("SELECT ordinal,data_json FROM tag_source_input_pages WHERE build_id=:id ORDER BY ordinal"),
+            text(SHARED_PAGE_SQL if pooled else INLINE_PAGE_SQL),
             {"id": build_id},
         )
 
-    def insert_source_input_pages(self, tx, build_id, pages):
-        if pages:
-            tx.connection.execute(
-                text(
-                    "INSERT INTO tag_source_input_pages(build_id,ordinal,data_json) VALUES(:id,:ordinal,:data)"
-                ),
-                [{"id": build_id, "ordinal": ordinal, "data": page} for ordinal, page in enumerate(pages)],
-            )
+    def insert_source_input_pages(self, tx, build_id, header, pages):
+        store_input_pages(tx, build_id, header, pages)
 
     def read_integrity(self, tx):
         value = tx.connection.execute(

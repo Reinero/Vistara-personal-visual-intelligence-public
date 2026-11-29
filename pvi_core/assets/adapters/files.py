@@ -3,12 +3,15 @@ import hashlib
 import io
 import os
 import stat
+import tempfile
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from pvi_core.assets.public import ImageInfo
+from pvi_core.assets.raster import INLINE_SOURCE_BYTES, DiskRaster, raster_source, source_digest, source_size
 from pvi_core.kernel.types import PVIError, uid
 from pvi_core.platform.file_safety import check_case_sensitive, has_link
 
@@ -23,8 +26,11 @@ class LocalImageFiles:
 
         return verify_mapping(self, snapshot, target_root)
 
-    def __init__(self, data_dir: Path, limits, display_cache_bytes=8 * 1024**3):
+    def __init__(self, data_dir: Path, limits, display_cache_bytes=1024**3, stages=None):
+        from pvi_core.platform.config import ImageStageBudgets
+
         self.data_dir, self.limits = data_dir, limits
+        self.stages = stages or ImageStageBudgets()
         from pvi_core.assets.adapters.renditions import RenditionFiles
 
         self.renditions = RenditionFiles(data_dir, limits, display_cache_bytes)
@@ -86,6 +92,74 @@ class LocalImageFiles:
                 error_count=len(errors),
             )
 
+    def source_limit(self, stage, limits=None):
+        inline = (limits or self.limits).max_bytes
+        stage_limit = getattr(self.stages, stage + "_source_bytes")
+        return stage_limit if inline == INLINE_SOURCE_BYTES else min(inline, stage_limit)
+
+    def stream_source(self, path, root, maximum, *, expected=None, output=None, guard=lambda: None):
+        from pvi_core.assets.adapters.scope_files import directory_guard, final_path
+
+        if has_link(path) or not path.resolve().is_relative_to(root.resolve()):
+            raise PVIError("PATH_OUTSIDE_LIBRARY", "文件不再属于登记目录。", 409)
+
+        def stamp(info):
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        try:
+            with directory_guard(path.parent), path.open("rb") as stream:
+                opened = final_path(stream)
+                if path_key(opened) != path_key(path) or not opened.is_relative_to(root.resolve()):
+                    raise PVIError("PATH_OUTSIDE_LIBRARY", "文件不再属于登记目录。", 409)
+                before = os.fstat(stream.fileno())
+                if not stat.S_ISREG(before.st_mode):
+                    raise PVIError("UNSUPPORTED_FILE", "Only regular files are supported", 422)
+                if before.st_size > maximum:
+                    raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422)
+                digest, count = hashlib.sha256(), 0
+                for part in iter(lambda: stream.read(1024 * 1024), b""):
+                    guard()
+                    count += len(part)
+                    if count > maximum:
+                        raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422)
+                    digest.update(part)
+                    if output is not None:
+                        output.write(part)
+                after = os.fstat(stream.fileno())
+                if count != before.st_size or not stamp(before) == stamp(after) == stamp(path.stat()):
+                    raise PVIError("CHANGED_DURING_READ", "文件读取时发生变化，请重新入库。", 409)
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise PVIError("DISK_FULL", "没有足够的空间暂存源文件。", 507) from exc
+            raise PVIError("ASSET_FILE_MISSING", "Original file is not readable", 404) from exc
+        sha = digest.hexdigest()
+        if expected is not None and sha != expected:
+            raise PVIError("ASSET_CONTENT_CHANGED", "原图内容变化，请重新入库。", 409)
+        return after, sha
+
+    @contextmanager
+    def processing_input(self, path, root, stage, *, expected=None):
+        maximum = self.source_limit(stage)
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise PVIError("ASSET_FILE_MISSING", "Original file is not readable", 404) from exc
+        if size > maximum:
+            raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422)
+        if size <= INLINE_SOURCE_BYTES:
+            raw, info = self.snapshot(path, root)
+            if len(raw) > maximum:
+                raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422)
+            if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
+                raise PVIError("ASSET_CONTENT_CHANGED", "原图内容变化，请重新入库。", 409)
+            yield raw, info
+            return
+        with tempfile.TemporaryDirectory(prefix="pvi-source-", dir=self.data_dir) as folder:
+            target = Path(folder) / "snapshot"
+            with target.open("xb") as output:
+                info, sha = self.stream_source(path, root, maximum, expected=expected, output=output)
+            yield DiskRaster(target, info.st_size, sha), info
+
     def snapshot(self, path: Path, root: Path) -> tuple[bytes, os.stat_result]:
         if has_link(path) or not path.resolve().is_relative_to(root.resolve()):
             raise PVIError("PATH_OUTSIDE_LIBRARY", "File no longer belongs to the registered directory", 409)
@@ -94,14 +168,14 @@ class LocalImageFiles:
                 before = os.fstat(stream.fileno())
                 if not stat.S_ISREG(before.st_mode):
                     raise PVIError("UNSUPPORTED_FILE", "Only regular files are supported", 422)
-                if before.st_size > self.limits.max_bytes:
+                if before.st_size > min(INLINE_SOURCE_BYTES, self.limits.max_bytes):
                     raise PVIError("FILE_TOO_LARGE", "File exceeds the configured byte limit", 422)
-                data = stream.read(self.limits.max_bytes + 1)
+                data = stream.read(before.st_size + 1)
                 after = os.fstat(stream.fileno())
             current = path.stat()
         except OSError as exc:
             raise PVIError("ASSET_FILE_MISSING", "Original file is not readable", 404) from exc
-        if len(data) > self.limits.max_bytes:
+        if len(data) > min(INLINE_SOURCE_BYTES, self.limits.max_bytes):
             raise PVIError("FILE_TOO_LARGE", "File exceeds the configured byte limit", 422)
         if (before.st_size, before.st_mtime_ns, before.st_ino) != (
             after.st_size,
@@ -115,38 +189,43 @@ class LocalImageFiles:
             raise PVIError("CHANGED_DURING_READ", "File changed during snapshot; scan again", 409)
         return data, after
 
-    def inspect(self, path: Path, root: Path) -> ImageInfo:
-        data, info = self.snapshot(path, root)
-        return self.inspect_bytes(data, info)
+    def inspect(self, path: Path, root: Path, *, warm_display=True, defer_thumbnail=False,
+                existing_thumbnail=None) -> ImageInfo:
+        limits = self.limits.model_copy(update={"max_bytes": self.source_limit("ingest")})
+        with self.processing_input(path, root, "ingest") as (data, info):
+            digest = None
+            if existing_thumbnail is not None:
+                digest = source_digest(data)
+                row = existing_thumbnail(digest)
+                ref = f"thumb-v1-{limits.thumbnail_size}/{digest}.webp"
+                if row and row["thumbnail_ref"] == ref and row["phash"]:
+                    try:
+                        with Image.open(io.BytesIO(self.thumbnail(ref))) as thumb:
+                            if thumb.format == "WEBP" and max(thumb.size) <= limits.thumbnail_size:
+                                thumb.load()
+                                return ImageInfo(digest, row["format"], row["width"], row["height"],
+                                                 row["phash"], info.st_size, info.st_mtime_ns, ref)
+                    except (PVIError, OSError, ValueError, Image.DecompressionBombError):
+                        pass
+            return self.inspect_bytes(data, info, limits, warm_display=warm_display,
+                                      defer_thumbnail=defer_thumbnail, verified_digest=digest)
 
-    def inspect_bytes(self, data, info, limits=None):
+    def inspect_bytes(self, data, info, limits=None, *, warm_display=True, defer_thumbnail=False, verified_digest=None):
         """Decode and derive metadata from the exact already-verified byte snapshot."""
         from pvi_core.platform.config import ImagesConfig
 
         limits = self.limits if limits is None else ImagesConfig.model_validate(limits)
-        digest = hashlib.sha256(data).hexdigest()
+        if source_size(data) > limits.max_bytes:
+            raise PVIError("FILE_TOO_LARGE", "File exceeds the configured byte limit", 422)
+        digest = verified_digest or source_digest(data)
+        edge = max(limits.thumbnail_size, 1600) if warm_display else limits.thumbnail_size
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", Image.DecompressionBombWarning)
-                with Image.open(io.BytesIO(data)) as image:
-                    if image.format not in {"JPEG", "PNG", "WEBP"}:
-                        raise PVIError(
-                            "UNSUPPORTED_FORMAT", "Only static JPEG, PNG and WebP are supported", 422
-                        )
-                    if getattr(image, "n_frames", 1) != 1:
-                        raise PVIError(
-                            "ANIMATED_IMAGE_UNSUPPORTED",
-                            "Animated or multi-page images are not supported",
-                            422,
-                        )
-                    if image.width * image.height > limits.max_pixels:
-                        raise PVIError(
-                            "PIXEL_LIMIT_EXCEEDED", "Image exceeds the configured pixel limit", 422
-                        )
-                    fmt = image.format
+                with raster_source(data, limits.max_pixels, edge) as (image, fmt, original_size):
                     display = ImageOps.exif_transpose(image)
                     display.load()
-                    w, h = display.size
+                    w, h = original_size or display.size
                     # 64-bit dHash is a near-duplicate candidate only, never asset identity.
                     gray = display.convert("L").resize((9, 8))
                     pixels = gray.tobytes()
@@ -162,6 +241,18 @@ class LocalImageFiles:
                     )
                     thumb.thumbnail((limits.thumbnail_size,) * 2, Image.Resampling.LANCZOS)
                     ref = f"thumb-v1-{limits.thumbnail_size}/{digest}.png"
+                    encoded = None
+                    compact_ref = ref[:-4] + ".webp"
+                    if not defer_thumbnail and (not warm_display or (self.data_dir / "thumbnails" / compact_ref).is_file()):
+                        png = io.BytesIO()
+                        thumb.save(png, format="PNG", compress_level=1)
+                        encoded = png.getvalue()
+                        webp = io.BytesIO()
+                        thumb.save(webp, format="WEBP", lossless=True, exact=True, method=3,
+                                   icc_profile=thumb.info.get("icc_profile", b""))
+                        if webp.tell() < len(encoded):
+                            encoded = webp.getvalue()
+                            ref = compact_ref
                     destination = self.data_dir / "thumbnails" / ref
                     from pvi_core.assets.adapters.scope_files import directory_guard
 
@@ -177,7 +268,10 @@ class LocalImageFiles:
                                 try:
                                     with temporary.open("xb") as stream:
                                         created = True
-                                        thumb.save(stream, format="PNG")
+                                        if encoded is None:
+                                            thumb.save(stream, format="PNG", compress_level=1)
+                                        else:
+                                            stream.write(encoded)
                                     os.replace(temporary, destination)
                                 finally:
                                     if created:
@@ -187,12 +281,12 @@ class LocalImageFiles:
                         raise PVIError(
                             code, "Thumbnail cache could not be written", 507 if code == "DISK_FULL" else 409
                         ) from exc
-                    try:
-                        self.renditions.generate_image(display, digest, "fit1600")
-                    except (PVIError, OSError, ValueError):
-                        # Optional screen cache must not roll back a valid catalog import.
-                        # Missing/corrupt readiness is exposed and recoverable via prepare.
-                        pass
+                    if warm_display:
+                        try:
+                            self.renditions.generate_image(display, digest, "fit1600")
+                        except (PVIError, OSError, ValueError):
+                            # The optional screen cache is recoverable via prepare.
+                            pass
                     return ImageInfo(digest, fmt, w, h, f"{bits:016x}", info.st_size, info.st_mtime_ns, ref)
         except PVIError:
             raise
@@ -216,6 +310,13 @@ class LocalImageFiles:
     def thumbnail(self, ref):
         root = (self.data_dir / "thumbnails").resolve()
         path = (root / ref).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
+        if not path.is_relative_to(root):
             raise PVIError("THUMBNAIL_NOT_READY", "Thumbnail unavailable", 404)
-        return path.read_bytes()
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            # A live compaction may have switched a PNG reference after this read began.
+            alternative = path.with_suffix(".webp")
+            if path.suffix == ".png" and alternative.resolve() == alternative and alternative.is_file():
+                return alternative.read_bytes()
+            raise PVIError("THUMBNAIL_NOT_READY", "Thumbnail unavailable", 404) from None

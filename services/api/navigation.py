@@ -108,7 +108,7 @@ class RenditionBackfill(StrictModel):
 
 
 def register_navigation(app, c, mutate):
-    navigation = BrowseNavigation(c.store, c.assets, c.manual_albums, c.albums)
+    navigation = BrowseNavigation(c.store, c.assets, c.manual_albums, c.albums, c.settings.images.max_pixels)
     app.state.browse_navigation = navigation
 
     @app.post("/api/browse/renditions/backfill")
@@ -132,6 +132,18 @@ def register_navigation(app, c, mutate):
 
         return mutate(request, action)
 
+    @app.post("/api/browse/navigation/adjacent")
+    def adjacent(body: NavigationRequest):
+        if body.action != "OPEN" or body.origin.kind not in {"CATALOG", "QUERY"}:
+            raise PVIError("NAVIGATION_CONTEXT_INVALID", "无效的相邻图片查询", 422)
+        return navigation.adjacent(body.model_dump(mode="json"))
+
+    @app.post("/api/browse/navigation/detail")
+    def detail(body: NavigationRequest):
+        if body.action != "OPEN" or body.origin.kind != "CATALOG":
+            raise PVIError("NAVIGATION_CONTEXT_INVALID", "无效的详情预览查询", 422)
+        return navigation.navigate(body.model_dump(mode="json"), detail=True)
+
     @app.post("/api/browse/navigation")
     def browse(request: Request):
         try:
@@ -144,7 +156,7 @@ def register_navigation(app, c, mutate):
     @app.head("/api/browse/media", include_in_schema=False)
     def media(
         ticket: str = Query(max_length=16384),
-        variant: Literal["preview", "fit1600", "fit2560", "original"] = "preview",
+        variant: Literal["preview", "fit1600", "fit2560", "original", "detail"] = "preview",
     ):
         raw, mime, metadata = navigation.media(ticket, variant)
         return Response(

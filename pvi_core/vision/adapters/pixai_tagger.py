@@ -1,7 +1,6 @@
 """Audited offline PixAI adapter. Local constructor + safetensors only, full logits out."""
 
 import hashlib
-import io
 import logging
 import traceback
 from importlib.metadata import version
@@ -9,13 +8,13 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
+from pvi_core.assets.raster import model_source
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
 from pvi_core.vision.pixai_contract import architecture_bytes, read_architecture
 
 
 def preprocess_image(raw, size):
-    require(len(raw) <= 100 * 1024 * 1024, "PREDICTION_INPUT_UNSUPPORTED")
     try:
         return _preprocess_image(raw, size)
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
@@ -26,11 +25,7 @@ def _preprocess_image(raw, size):
     import torch
     from torchvision.transforms import functional as tf
 
-    with Image.open(io.BytesIO(raw)) as image:
-        require(
-            image.width * image.height <= 40_000_000 and getattr(image, "n_frames", 1) == 1,
-            "PREDICTION_INPUT_UNSUPPORTED",
-        )
+    with model_source(raw) as (image, _):
         image = ImageOps.exif_transpose(image).convert("RGBA")
         canvas = Image.new("RGBA", image.size, "white")
         canvas.alpha_composite(image)

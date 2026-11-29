@@ -18,7 +18,7 @@ from pvi_core.kernel.model_inputs import validate_evidence
 from pvi_core.kernel.tag_types import canonical, checked, checksum, require
 from pvi_core.kernel.types import PVIError, now, uid
 from pvi_core.platform.config import StrictModel
-from pvi_core.vision.adapters.prediction_pack import PACK_ROOT, PredictionPackReaders
+from pvi_core.vision.adapters.prediction_pack import PACK_ROOT, PredictionPackReaders, encode_output, read_frame
 
 
 class FileSpec(StrictModel):
@@ -341,7 +341,7 @@ class TaggerRegistry:
             else:
                 path = (self.root / ref).resolve()
                 require(path.is_relative_to((self.root / "tag-predictions").resolve()), "TAG_ARTIFACT_INVALID")
-                raw = path.read_text(encoding="utf-8")
+                raw = read_frame(path, row["checksum"]).decode("utf-8") if path.suffix == ".zst" else path.read_text(encoding="utf-8")
             output = checked(raw, row["checksum"])
             require(
                 output.get("asset_sha256") == row["asset_sha256"]
@@ -435,13 +435,14 @@ class TaggerRegistry:
             require(input_evidence is not None, "MODEL_INPUT_EVIDENCE_INVALID")
             output.update(format_version=3, execution_recipe_id=execution_recipe_id)
         digest = checksum(output)
-        relative = f"tag-predictions/{digest}.json"
+        encoded, suffix = encode_output(canonical(output).encode("utf-8"))
+        relative = f"tag-predictions/{digest}{suffix}"
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix("." + uid() + ".tmp")
         try:
-            with tmp.open("x", encoding="utf-8") as f:
-                f.write(canonical(output))
+            with tmp.open("xb") as f:
+                f.write(encoded)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)

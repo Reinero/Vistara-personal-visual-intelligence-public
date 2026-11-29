@@ -9,6 +9,7 @@ import pytest
 from filelock import FileLock
 
 from pvi_core.bootstrap.container import maintenance as operations
+from pvi_core.platform.adapters.database import SCHEMA_HEAD
 from pvi_core.kernel.types import PVIError
 from services.desktop import maintenance
 from legacy_ui.maintenance_panel import MaintenancePanel
@@ -32,7 +33,7 @@ def test_desktop_backup_verify_restore_keeps_original_and_current_store(containe
     assert restored["activated"] is False and restored["current_data_unchanged"]
     assert (tmp_path / "restored/db/pvi.sqlite3").is_file()
     assert (source / "blue.png").read_bytes() == original
-    assert container.store.schema_version() == "0034_source_input_artifact"
+    assert container.store.schema_version() == SCHEMA_HEAD
 
 
 @pytest.mark.parametrize("lock_name", ["app.lock", "runtime/worker.lock"])
@@ -164,7 +165,7 @@ def test_inspect_backup_is_read_only_and_restore_uses_same_validator(container, 
     maintenance.backup(container.settings, backup)
     api = operations()
     manifest, schema = api.inspect_backup(backup)
-    assert schema == "0034_source_input_artifact" and "pvi.sqlite3" in manifest["files"]
+    assert schema == SCHEMA_HEAD and "pvi.sqlite3" in manifest["files"]
     monkeypatch.setattr(
         api, "inspect_backup", lambda _: (_ for _ in ()).throw(PVIError("INJECTED_CHECK", "拒绝", 409))
     )
@@ -238,7 +239,7 @@ def test_desktop_old_database_migration_backs_up_before_upgrade(tmp_path, monkey
         assert error.value.code == "DATABASE_MIGRATION_FAILED"
     else:
         result = maintenance.migrate(settings, tmp_path / "before-upgrade")
-        assert result["migrated"] and result["schema"] == "0034_source_input_artifact"
+        assert result["migrated"] and result["schema"] == SCHEMA_HEAD
     _, revision = operations().inspect_backup(tmp_path / "before-upgrade")
     assert revision == "0001_foundation"
     with closing_sqlite(settings.data_dir / "db/pvi.sqlite3") as db:

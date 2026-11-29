@@ -212,3 +212,33 @@ raise RuntimeError("fault boundary not reached")
     assert error.value.code == "RENDITION_CACHE_FULL"
     assert orphans[0].exists()
     assert renderer.metadata(sha, "fit2560")["state"] == "MISSING"
+
+def test_quota_evicts_the_oldest_owned_preview(container):
+    import os
+
+    renderer = container.assets.files.renditions
+
+    def source(color):
+        encoded = io.BytesIO()
+        Image.new("RGB", (40, 28), color).save(encoded, format="PNG")
+        raw = encoded.getvalue()
+        return raw, hashlib.sha256(raw).hexdigest()
+
+    first, second, third = (source(color) for color in ("blue", "red", "green"))
+    old = renderer.generate(*first, "fit1600")
+    hot = renderer.generate(*second, "fit1600")
+    for index, meta in enumerate((old, hot), 1):
+        os.utime(renderer.root / (meta["recipe_key"] + ".json"), (index, index))
+    renderer.read(second[1], "fit1600")
+    note = renderer.root / "keep-user-note.txt"
+    note.write_text("keep", encoding="utf-8")
+    used = sum(renderer.cache_charge(path.stat().st_size) for path in renderer.root.iterdir() if path.suffix in {".bin", ".json"})
+    renderer.cache_bytes = used + 16384
+
+    new = renderer.generate(*third, "fit1600")
+
+    assert new["state"] == "READY"
+    assert renderer.metadata(first[1], "fit1600")["state"] == "MISSING"
+    assert renderer.read(second[1], "fit1600")[1] == hot
+    assert note.read_text(encoding="utf-8") == "keep"
+    assert sum(renderer.cache_charge(path.stat().st_size) for path in renderer.root.iterdir() if path.suffix in {".bin", ".json"}) <= renderer.cache_bytes

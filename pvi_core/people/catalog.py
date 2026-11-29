@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from sqlalchemy import text
 
+from pvi_core.kernel.navigation import film_neighbors, film_window
 from pvi_core.kernel.types import PVIError
 
 VISIBLE_FILE_ROWS = """FROM asset_files f JOIN libraries l USING(library_id)
@@ -23,6 +24,12 @@ def current(tx):
     return (row.rev, json.loads(row.state), row.previous) if row else (0, {"groups": {}, "skipped": []}, -1)
 
 
+def gallery_revision(tx):
+    index = tx.connection.execute(text("SELECT revision FROM people_index")).scalar_one()
+    edits = tx.connection.execute(text("SELECT COALESCE(MAX(rev),0) FROM people_edits")).scalar_one()
+    return [index, edits]
+
+
 def restrict_state(state, existing):
     groups = {}
     for key, group in state["groups"].items():
@@ -32,26 +39,128 @@ def restrict_state(state, existing):
     return {"groups": groups, "skipped": [i for i in state["skipped"] if i in existing]}
 
 
+def edit_face_assignment(state, req):
+    """Apply a visible face's manual assignment, returning (group, changed)."""
+    groups = state["groups"]
+    face = req.face
+    group = None
+    if req.action == "assign":
+        name = req.name.strip()
+        if not name:
+            raise PVIError("GROUP_INVALID", "请填写人物名称", 422)
+        group = next((key for key, item in groups.items() if item["name"] == name), None)
+        if group and face in groups[group]["items"] and face not in state["skipped"]:
+            return group, False
+    for key, item in list(groups.items()):
+        if face in item["items"]:
+            item["items"] = [member for member in item["items"] if member != face]
+            if not item["items"]:
+                del groups[key]
+    state["skipped"] = [member for member in state["skipped"] if member != face]
+    if req.action == "skip":
+        state["skipped"].append(face)
+    elif req.action == "assign":
+        if group and group in groups:
+            groups[group]["items"].append(face)
+        else:
+            group = uuid4().hex
+            groups[group] = {"name": name, "items": [face]}
+    return group, True
+
+
+def version_stamp(tx, index_rev, edit_rev):
+    catalog_rev = tx.connection.execute(text("SELECT value FROM revisions WHERE name='catalog'")).scalar_one()
+    return f"{index_rev}:{edit_rev}:{catalog_rev}"
+
+
+def face_state(tx):
+    rev, state, previous = current(tx)
+    index_rev = tx.connection.execute(text("SELECT revision FROM people_index")).scalar_one()
+    return rev, state, previous, version_stamp(tx, index_rev, rev)
+
+
+def save_edit(tx, revision, state, previous, group):
+    tx.connection.execute(
+        text("INSERT INTO people_edits VALUES(:rev,:state,:previous)"),
+        dict(rev=revision, state=json.dumps(state, ensure_ascii=False), previous=previous),
+    )
+    return {"revision": revision, "group": group}
+
+
+def asset_faces(tx, asset_id, version=None):
+    if not tx.connection.execute(text(f"SELECT 1 WHERE :id IN ({VISIBLE})"), {"id": asset_id}).scalar():
+        raise PVIError("NOT_FOUND", "图片不可用", 404)
+    if version is None:
+        _, state, _, version = face_state(tx)
+    else:
+        _, state, _ = current(tx)
+    rows = tx.connection.execute(text(
+        "SELECT id FROM people_faces WHERE asset_id=:id ORDER BY position"
+    ), {"id": asset_id}).scalars()
+    memberships = {face: (key, group["name"]) for key, group in state["groups"].items()
+                   for face in group["items"] if group["name"]}
+    faces = []
+    for face in rows:
+        key, name = memberships.get(face, (None, None))
+        faces.append({"id": face, "group": key, "name": name})
+    scanned = tx.connection.execute(text(
+        "SELECT 1 FROM people_scans WHERE asset_id=:id"
+    ), {"id": asset_id}).scalar()
+    return {"faces": faces, "version": version, "scanned": bool(scanned)}
+
+
+def visible_face_edit(tx, req):
+    rev, state, _, version = face_state(tx)
+    if req.version != version:
+        raise PVIError("REVISION_CONFLICT", "图库或整理组已变化，请刷新重试", 409)
+    if not tx.connection.execute(text(
+        f"SELECT 1 FROM people_faces WHERE id=:id AND asset_id IN ({VISIBLE})"
+    ), {"id": req.face}).scalar():
+        raise PVIError("MEMBER_CHANGED", "此人物已不可用", 409)
+    group, changed = edit_face_assignment(state, req)
+    return save_edit(tx, rev + 1, state, rev, group) if changed else {"revision": rev, "group": group}
+
+
+def people_filmstrip(assets, anchor):
+    ids = list(dict.fromkeys(assets))
+    if anchor not in ids:
+        return film_neighbors([anchor], 0, 1, 0)
+    position = ids.index(anchor)
+    first, count = film_window(len(ids), position)
+    return film_neighbors(ids[first:first + count], position, len(ids), first)
+
+
+def people_filmstrip(assets, anchor):
+    ids = list(dict.fromkeys(assets))
+    if anchor not in ids:
+        return film_neighbors([anchor], 0, 1, 0)
+    position = ids.index(anchor)
+    first, count = film_window(len(ids), position)
+    return film_neighbors(ids[first:first + count], position, len(ids), first)
+
+
 class Catalog:
-    def __init__(self, tx):
-        row = tx.connection.execute(text("SELECT * FROM people_index")).mappings().one()
+    def __init__(self, tx, *, membership_only=False):
+        columns = "revision,tree,density" if membership_only else "revision,tree,density,distances"
+        row = tx.connection.execute(text(f"SELECT {columns} FROM people_index")).mappings().one()
         self.index_rev = row["revision"]
         self.tree = json.loads(row["tree"])
         self.heights = sorted({r[2] for r in self.tree})
         self.density = json.loads(row["density"])
         self.dist = array("f")
-        self.dist.frombytes(row["distances"])
+        if not membership_only:
+            self.dist.frombytes(row["distances"])
         records = tx.connection.execute(
-            text(f"SELECT p.id,p.asset_id,p.position,"
+            text(f"SELECT p.id,p.asset_id,p.position,a.format,"
                  f"EXISTS(SELECT 1 {VISIBLE_FILE_ROWS} AND f.asset_id=p.asset_id) AS eligible "
-                 "FROM people_faces p ORDER BY p.position")
+                 "FROM people_faces p JOIN assets a ON a.asset_id=p.asset_id ORDER BY p.position")
         ).all()
         self.ids = [r.id for r in records]
         self.pos = {r.id: r.position for r in records}
         self.assets = {r.id: r.asset_id for r in records if r.eligible}
+        self.formats = {r.id: r.format for r in records if r.eligible}
         self.rev, self.state, self.previous = current(tx)
-        catalog_rev = tx.connection.execute(text("SELECT value FROM revisions WHERE name='catalog'")).scalar_one()
-        self.version = f"{self.index_rev}:{self.rev}:{catalog_rev}"
+        self.version = version_stamp(tx, self.index_rev, self.rev)
 
     def distance(self, a, b):
         return self.dist[self.pos[a] * len(self.ids) + self.pos[b]]
@@ -59,7 +168,7 @@ class Catalog:
     def rep(self, items):
         return min(items, key=lambda a: (sum(self.distance(a, b) for b in items), a))
 
-    def groups(self, mode):
+    def groups(self, mode, *, portraits=True):
         threshold = 0.06254200637340546
         step = bisect_right(self.heights, threshold)
         if mode.startswith("step-"):
@@ -79,17 +188,11 @@ class Catalog:
         def add(key, name, items, saved):
             visible = [i for i in items if i in self.assets and i not in taken]
             if visible:
-                representative = self.rep(visible)
-                rows.append(
-                    dict(
-                        key=key,
-                        name=name,
-                        items=visible,
-                        rep=representative,
-                        saved=saved,
-                        distances=[self.distance(representative, i) for i in visible],
-                    )
-                )
+                group = dict(key=key, name=name, items=visible, saved=saved)
+                if portraits:
+                    representative = self.rep(visible)
+                    group.update(rep=representative, distances=[self.distance(representative, i) for i in visible])
+                rows.append(group)
                 taken.update(visible)
 
         for key, g in self.state["groups"].items():
@@ -111,6 +214,27 @@ class Catalog:
                 add("t" + str(key), "", items, False)
         rows.sort(key=lambda g: (not g["saved"], -len(g["items"]), g["key"]))
         return rows, step
+
+    def gallery_groups(self):
+        # Keep every original in one section. Prefer named groups, then saved
+        # anonymous groups, then the default clustering's largest candidate.
+        groups, _ = self.groups("standard", portraits=False)
+        groups.sort(key=lambda group: (not bool(group["name"]), not group["saved"]))
+        assigned = {}
+        for group in groups:
+            key = group["key"]
+            label = group["name"] or ("匿名组 " if group["saved"] else "候选组 ") + key[:8]
+            priority = 0 if group["name"] else 1 if group["saved"] else 2
+            for face in group["items"]:
+                assigned.setdefault(self.assets[face], (key, label, priority))
+        return json.dumps(assigned, ensure_ascii=False)
+
+    def around(self, mode, group, anchor):
+        if group:
+            selected = next((item for item in self.groups(mode)[0] if item["key"] == group), None)
+            if selected:
+                return people_filmstrip((self.assets[face] for face in selected["items"]), anchor)
+        return people_filmstrip(self.assets.values(), anchor)
 
     def recommendations(self, ident):
         if ident not in self.assets:
@@ -138,7 +262,7 @@ class Catalog:
         assigned = {i for g in groups if g["saved"] for i in g["items"]}
         return dict(
             version=self.version,
-            faces=[dict(id=i, asset=a) for i, a in self.assets.items()],
+            faces=[dict(id=i, asset=a, format=self.formats.get(i, "")) for i, a in self.assets.items()],
             groups=groups,
             step=step,
             steps=len(self.heights),
@@ -168,19 +292,31 @@ class Catalog:
             group = next((g for g in self.groups(req.mode)[0] if g["key"] == req.group), None)
             if not group or not req.name.strip():
                 raise PVIError("GROUP_INVALID", "请选择有效组并填写组名", 422)
-            selected_group = group["key"] if group["saved"] else uuid4().hex
+            name = req.name.strip()
             if group["saved"]:
-                groups[selected_group]["name"] = req.name.strip()
+                selected_group = group["key"]
+                groups[selected_group]["name"] = name
             else:
-                groups[selected_group] = dict(name=req.name.strip(), items=group["items"])
+                selected_group = next((key for key, item in groups.items() if item["name"] == name), None)
+                if selected_group:
+                    groups[selected_group]["items"].extend(group["items"])
+                else:
+                    selected_group = uuid4().hex
+                    groups[selected_group] = dict(name=name, items=group["items"])
+            marked = set(group["items"])
+            state["skipped"] = [face for face in state["skipped"] if face not in marked]
+        elif req.action in {"assign", "unassign", "skip"}:
+            if req.face not in self.assets:
+                raise PVIError("MEMBER_CHANGED", "此人物已不可用", 409)
+            selected_group, changed = edit_face_assignment(state, req)
+            if not changed:
+                return {"revision": self.rev, "group": selected_group}
         else:
             i = req.face
             if i not in self.assets or any(i in g["items"] for g in groups.values()):
                 raise PVIError("MEMBER_CHANGED", "此人物已整理或不可用", 409)
             state["skipped"] = [k for k in state["skipped"] if k != i]
-            if req.action == "skip":
-                state["skipped"].append(i)
-            elif req.action == "stash":
+            if req.action == "stash":
                 groups[uuid4().hex] = dict(name="", items=[i])
             elif req.action == "merge":
                 if req.group not in {r["key"] for r in self.recommendations(i)}:

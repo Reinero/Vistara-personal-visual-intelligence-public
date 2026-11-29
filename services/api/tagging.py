@@ -154,12 +154,20 @@ def register_tagging(app, c, mutate):
             state = c.tags.sources.state(tx)
             projection = {"current": False, "reason_code": "TAG_PROJECTION_PENDING"}
             validated = None
+            read_members = []
             # Management state remains readable when evidence is revoked or invalid.
             try:
                 projection = c.tag_governance.projection_status(tx)
                 validated = c.tag_governance.projection(tx, required=False, paged=True)
                 if validated is None:
                     projection = {**projection, "current": False, "reason_code": "TAG_PROJECTION_PENDING"}
+                if projection["current"]:
+                    for member in state["members"]:
+                        source = c.tags.sources.get(tx, member["source_id"])
+                        require(source["state"] == "AVAILABLE", "SOURCE_SCOPE_UNAVAILABLE")
+                        profile = c.tags.profile(tx, member["profile_id"])
+                        read_members.append({**member, "fingerprint": profile["fingerprint"],
+                                             "tagger_id": source["model_family_key"]})
             except PVIError as exc:
                 projection = {**projection, "current": False, "reason_code": exc.code}
             coverage = (
@@ -168,6 +176,7 @@ def register_tagging(app, c, mutate):
             return state | {
                 "valid": projection["current"],
                 "reason_code": projection["reason_code"],
+                "read_members": read_members if projection["current"] else [],
                 "coverage": coverage,
                 "coverage_basis": "FROZEN_PUBLICATION_SELECTION",
                 "projection_format": "SOURCE_SET_V3"

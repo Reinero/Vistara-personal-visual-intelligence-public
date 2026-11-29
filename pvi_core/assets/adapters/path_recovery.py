@@ -178,7 +178,7 @@ def verify_mapping(images, data, target_root):
                 before = os.fstat(stream.fileno())
                 require(stat.S_ISREG(before.st_mode), "UNSUPPORTED_FILE")
                 require(path_key(final_path(stream)) == path_key(path), "ROOT_POLICY_VIOLATION")
-                require(before.st_size <= images.limits.max_bytes, "FILE_TOO_LARGE")
+                require(before.st_size <= images.source_limit("ingest"), "FILE_TOO_LARGE")
                 total += before.st_size
                 require(total <= MAX_BYTES, "PATH_RECOVERY_LIMIT", "累计核验字节超过30GiB；未进行部分更新")
                 digest = hashlib.sha256()

@@ -9,6 +9,7 @@ from sqlalchemy import text
 from test_annotations_api import post
 
 from pvi_core.bootstrap.container import build, maintenance
+from pvi_core.platform.adapters.database import SCHEMA_HEAD
 from pvi_core.kernel.tag_types import canonical, checksum
 from pvi_core.kernel.types import PVIError
 from services.worker.main import run_worker
@@ -26,6 +27,51 @@ def browse(api, **body):
     r = api.post("/api/browse/assets", json=body)
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def test_gallery_three_sort_keys_grouping_and_navigation(container, client, source):
+    import os
+    from datetime import datetime
+
+    fixtures = [
+        ("alpha/a-old.png", "PNG", 1, "2025-02-01"),
+        ("alpha/z-new.png", "PNG", 2, "2026-03-02"),
+        ("alpha/b.jpg", "JPEG", 3, "2025-02-02"),
+        ("zeta/a.png", "PNG", 4, "2026-03-04"),
+    ]
+    for relative, format_, color, date in fixtures:
+        target = source / relative
+        target.parent.mkdir(exist_ok=True)
+        Image.new("RGB", (20, 20), (color * 31, 51, 81)).save(target, format_)
+        stamp = datetime.fromisoformat(date + "T12:00:00").timestamp()
+        os.utime(target, (stamp, stamp))
+    lib = setup(container, client, source)
+    filters = {"library_ids": [lib["library_id"]], "directory": "alpha",
+               "sort_keys": ["path_asc", "format_desc", "modified_desc"], "group_by": "path"}
+    reply = browse(client, **filters, limit=2)
+    rows = reply["items"] + browse(client, **filters, cursor=reply["next_cursor"], limit=2)["items"]
+    assert [row["display_name"] for row in rows] == ["z-new.png", "a-old.png", "b.jpg"]
+    assert len({row["group_key"] for row in rows}) == 1
+    assert rows[0]["group_label"].endswith("/alpha")
+    reverse = browse(client, **(filters | {"sort_keys": ["path_asc", "format_desc", "modified_asc"]}))
+    assert [row["display_name"] for row in reverse["items"]] == ["a-old.png", "z-new.png", "b.jpg"]
+    for grouping, expected in [
+        ("format", ["PNG", "PNG", "JPEG"]),
+        ("week", ["2026-03-02", "2025-01-27", "2025-01-27"]),
+        ("month", ["2026-03", "2025-02", "2025-02"]),
+        ("year", ["2026", "2025", "2025"]),
+        ("people", [None, None, None]),
+    ]:
+        overrides = filters | {"group_by": grouping}
+        assert [row["group_key"] for row in browse(client, **overrides)["items"]] == expected
+    around = client.post("/api/browse/navigation/adjacent", json={
+        "version": 1, "action": "OPEN", "origin": {"kind": "CATALOG", "filters": filters},
+        "current_asset_id": rows[1]["asset_id"],
+    })
+    assert around.status_code == 200, around.text
+    assert around.json()["filmstrip"] == [item["asset_id"] for item in rows]
+    invalid = client.post("/api/browse/assets", json={"sort_keys": ["name_asc", "name_desc"]})
+    assert invalid.status_code == 422
 
 
 def test_catalog_directory_query_never_walks_and_same_file_binding(container, client, source, monkeypatch):
@@ -117,6 +163,32 @@ def test_sort_cursor_invalidated_by_user_facts_and_file_metadata(container, clie
         ).status_code
         == 409
     )
+
+
+def test_browser_thumbnail_uses_native_bytes_and_checks_visibility(container, client, source, monkeypatch):
+    from io import BytesIO
+
+    lib = setup(container, client, source)
+    aid = browse(client)["items"][0]["asset_id"]
+    route = f"/api/browse/assets/{aid}/thumbnail"
+    raw = BytesIO()
+    Image.new("RGB", (16, 12), "blue").save(raw, "WEBP", lossless=True)
+    monkeypatch.setattr(container.assets.files, "thumbnail", lambda ref: raw.getvalue())
+
+    result = client.get(route)
+    assert result.status_code == 200
+    assert result.headers["content-type"] == "image/webp"
+    assert result.headers["cache-control"] == "no-store"
+    assert result.content == raw.getvalue()
+
+    with container.store.write() as tx:
+        tx.connection.execute(text("UPDATE asset_visibility SET hidden=1 WHERE asset_id=:id"), {"id": aid})
+    assert client.get(route).status_code == 404
+    with container.store.write() as tx:
+        tx.connection.execute(text("UPDATE asset_visibility SET hidden=0 WHERE asset_id=:id"), {"id": aid})
+    assert client.get(route).status_code == 200
+    post(client, f"/api/libraries/{lib['library_id']}/disable", {"expected_revision": lib["revision"]})
+    assert client.get(route).status_code == 404
 
 
 def test_hidden_and_disabled_roots_excluded_without_taxonomy(container, client, source):
@@ -226,7 +298,7 @@ def test_schema20_upgrade_adds_empty_organization_without_reinterpreting_assets(
     store.initialize()
     try:
         with store.read() as tx:
-            assert store.schema_version() == "0034_source_input_artifact"
+            assert store.schema_version() == SCHEMA_HEAD
             assert (
                 tx.connection.execute(text("SELECT sha256 FROM assets WHERE asset_id='kept'")).scalar()
                 == "a" * 64

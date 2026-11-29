@@ -13,9 +13,9 @@ internal static class WindowsSetup
         bool quiet = args.Length == 1 && args[0] == "--quiet";
         if (args.Length != 0 && !quiet) return 2;
         if (!quiet && MessageBox.Show(
-            "Install Personal Visual Intelligence for this user?\n\n" +
+            "Install Vistara-pvi for this user?\n\n" +
             "Setup needs Internet access to install Python and download about 710 MB of model files.",
-            "Install Personal Visual Intelligence", MessageBoxButtons.OKCancel, MessageBoxIcon.Question
+            "Install Vistara-pvi", MessageBoxButtons.OKCancel, MessageBoxIcon.Question
         ) != DialogResult.OK) return 0;
 
         try
@@ -39,7 +39,7 @@ internal static class WindowsSetup
         catch (Exception error)
         {
             if (quiet) Console.Error.WriteLine(error.Message);
-            else MessageBox.Show(error.Message, "PVI installation failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            else MessageBox.Show(error.Message, "Vistara-pvi installation failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
     }
@@ -114,7 +114,7 @@ internal static class WindowsSetup
         link.TargetPath = python;
         link.Arguments = ".";
         link.WorkingDirectory = app;
-        link.Description = "Open Personal Visual Intelligence";
+        link.Description = "Open Vistara-pvi";
         link.Save();
     }
 }

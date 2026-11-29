@@ -47,13 +47,22 @@ class JobsConfig(StrictModel):
 
 
 class ImagesConfig(StrictModel):
-    max_bytes: int = Field(default=100 * 1024 * 1024, ge=1)
+    max_bytes: int = Field(default=192 * 1024 * 1024, ge=1)
     max_pixels: int = Field(default=40_000_000, ge=1)
     thumbnail_size: int = Field(default=512, ge=64, le=2048)
 
 
+class ImageStageBudgets(StrictModel):
+    """Disk-streamed source ceilings, independent from inline and decoded-pixel limits."""
+
+    ingest_source_bytes: int = Field(default=2 * 1024**3, ge=1)
+    preview_source_bytes: int = Field(default=2 * 1024**3, ge=1)
+    tag_source_bytes: int = Field(default=2 * 1024**3, ge=1)
+    people_source_bytes: int = Field(default=2 * 1024**3, ge=1)
+
+
 class DisplayCacheConfig(StrictModel):
-    max_bytes: int = Field(default=8 * 1024**3, ge=1)
+    max_bytes: int = Field(default=1024**3, ge=1)
 
 
 class ModelInputsConfig(StrictModel):
@@ -107,6 +116,7 @@ class Settings(StrictModel):
     encoder: EncoderConfig = Field(default_factory=EncoderConfig)
     jobs: JobsConfig = Field(default_factory=JobsConfig)
     images: ImagesConfig = Field(default_factory=ImagesConfig)
+    image_stages: ImageStageBudgets = Field(default_factory=ImageStageBudgets)
 
     @model_validator(mode="after")
     def validate_settings(self):

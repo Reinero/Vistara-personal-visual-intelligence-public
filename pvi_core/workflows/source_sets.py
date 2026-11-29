@@ -35,6 +35,7 @@ from pvi_core.workflows.tagging import PREDICT
 
 KIND = "workflows.tags.source_set_build"
 BUILD = "source-publication-v1"
+STABLE_CHUNK_MIN_ASSETS = 100
 CHUNK_OBSERVATION_BUDGET = 1_000_000
 PUBLICATION_DISK_RESERVE = 8 * 1024**3
 PUBLICATION_COMMIT_RESERVE = 256 * 1024**2
@@ -535,10 +536,36 @@ class SourceSetWorkflows:
                     OrderedAssetRows(source["assignments"]),
                 )
             )
+        from pvi_core.taxonomy.source_publication import stable_chunk
+
         chunks = json.loads(row["chunks_json"])
+        stable = f["build_version"] == BUILD and len(f["assets"]) >= STABLE_CHUNK_MIN_ASSETS
+        reusable = {}
+        with self.store.read() as tx:
+            if chunks:
+                stable = stable_chunk(self.pub.chunk(tx, chunks[0]))
+            if stable and f.get("expected_projection_id"):
+                previous = self.pub.projection_record(tx, f["expected_projection_id"])
+                data = checked(previous["data_json"], previous["checksum"])
+                if data.get("chunk_storage") == "stable-v1":
+                    for cid in data["chunks"]:
+                        old = self.pub.chunk(tx, cid)
+                        reusable[old["input_hash"]] = cid
+        layout = []
+        start = 0
+        for offset, asset in enumerate(f["assets"], 1):
+            boundary = (int(checksum(asset["asset_id"])[-2:], 16) < 32 if stable else False)
+            if offset - start == 100 or boundary:
+                layout.append((start, offset))
+                start = offset
+        if start < len(f["assets"]):
+            layout.append((start, len(f["assets"])))
+        recipe = checksum([f["build_version"], f["definition"], f["concepts"],
+                           [[source[key] for key in ("profile", "model", "vocabulary")] for source in f["sources"]]])
+
         require(
             isinstance(chunks, list)
-            and len(chunks) <= (len(f["assets"]) + 99) // 100
+            and len(chunks) <= len(layout)
             and all(isinstance(cid, str) for cid in chunks),
             "TAG_ARTIFACT_INVALID",
         )
@@ -549,9 +576,9 @@ class SourceSetWorkflows:
         counts = {sid: dict(source_id=sid, **dict.fromkeys(COVERAGE_STATES, 0)) for sid in templates}
         rules = f["definition"]["conflict_groups"] if f["definition"] else []
         seen = all_ready = any_ready = conflict_count = 0
-        for index, offset in enumerate(range(0, len(f["assets"]), 100)):
+        for index, (offset, end) in enumerate(layout):
             guard()
-            assets = f["assets"][offset : offset + 100]
+            assets = f["assets"][offset:end]
             ids = [asset["asset_id"] for asset in assets]
             source_batches = [
                 (source, sf, {aid: entry for aid in ids if (entry := refs.take(aid)) is not None},
@@ -561,12 +588,18 @@ class SourceSetWorkflows:
             assignments_by_source = {
                 source["member"]["source_id"]: assignments for source, _, _, assignments in source_batches
             }
-            if index < len(chunks):
+            corrections = [event for aid in ids for event in facts.get(aid, ())]
+            input_hash = checksum([recipe, assets, corrections, [[refs, assignments]
+                                  for _, _, refs, assignments in source_batches]]) if stable else row["checksum"]
+            existing = chunks[index] if index < len(chunks) else reusable.get(input_hash)
+            resumed = index < len(chunks)
+            if existing:
                 with self.store.read() as tx:
-                    chunk = self.pub.chunk(tx, chunks[index])
+                    chunk = self.pub.chunk(tx, existing)
                 require(
-                    chunk["input_hash"] == row["checksum"]
-                    and chunk["index"] == index
+                    chunk["input_hash"] == input_hash
+                    and stable_chunk(chunk) == stable
+                    and chunk["index"] == (0 if stable else index)
                     and ([r["asset_id"] for r in chunk["rows"]] == [a["asset_id"] for a in assets]),
                     "TAG_ARTIFACT_INVALID",
                 )
@@ -594,7 +627,6 @@ class SourceSetWorkflows:
                                 "TAG_ARTIFACT_INVALID",
                             )
             else:
-                corrections = [event for aid in ids for event in facts.get(aid, ())]
                 confirmed = self.g.compile({**confirmed_f, "assets": assets, "corrections": corrections}, {})[
                     "assets"
                 ]
@@ -622,7 +654,9 @@ class SourceSetWorkflows:
                     )
                     for aid in ids
                 ]
-                chunk = {"input_hash": row["checksum"], "index": index, "rows": rows}
+                chunk = {"input_hash": input_hash, "index": 0 if stable else index, "rows": rows}
+                if stable:
+                    chunk["storage"] = "stable-v1"
                 batches = self.pub.observation_batches(chunk, templates)
                 while group := list(islice(batches, 8)):
                     guard()
@@ -637,14 +671,13 @@ class SourceSetWorkflows:
                         self.validate_context(tx, f)
                         for batch in group:
                             self.pub.materialize(tx, batch)
+            if not resumed:
                 with self.store.write() as tx:
                     self.jobs.guard(tx, job["job_id"], job["lease_token"])
                     self.validate_context(tx, f)
-                    cid = self.pub.save_chunk(tx, chunk)
+                    cid = existing or self.pub.save_chunk(tx, chunk)
                     chunks.append(cid)
-                    self.pub.update_build(
-                        tx, {"build_id": row["build_id"]}["build_id"], {"chunks_json": canonical(chunks)}
-                    )
+                    self.pub.append_checkpoint(tx, row["build_id"], chunks)
                     self.jobs.checkpoint(
                         tx,
                         job["job_id"],
@@ -702,6 +735,7 @@ class SourceSetWorkflows:
             source_headers=templates,
             confirmed_header=confirmed_header,
             chunks=chunks,
+            **({"chunk_storage": "stable-v1"} if stable else {}),
             asset_count=len(f["assets"]),
             input_hash=row["checksum"],
             coverage=coverage,

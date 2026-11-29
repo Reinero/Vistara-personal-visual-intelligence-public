@@ -25,7 +25,7 @@ const {chromium, expect} = require(require.resolve("@playwright/test", {paths:[p
     await expect(group()).toHaveText(/移动验收组/);
     if(await group().getAttribute("aria-pressed")!=="true")await group().click();
     await expect(photos).toHaveCount(2);
-    await photos.first().click();
+    await photos.first().click({modifiers:["Control"]});
     await photos.last().click({modifiers:["Shift"]});
     await expect(picked()).toHaveCount(2);
     await photos.last().click({modifiers:["Control"]});
@@ -39,10 +39,9 @@ const {chromium, expect} = require(require.resolve("@playwright/test", {paths:[p
                           Math.max(first.y+first.height,last.y+last.height)-2,{steps:12});
     await page.mouse.up();
     await expect(picked()).toHaveCount(2);
-    const face=page.locator(".people-wall button:not([hidden])").first();
-    await face.click();
+    await photos.last().click({modifiers:["Control"]});
     await expect(picked()).toHaveCount(1);
-    await face.click({button:"right"});
+    await picked().first().click({button:"right"});
     await action.click();
     const dialog=page.getByRole("dialog",{name:"按聚类组移动文件"});
     const destination=dialog.getByLabel("目标合集");

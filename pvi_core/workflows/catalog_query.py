@@ -25,7 +25,7 @@ class CatalogQuery:
         text = (body.get("filter_query") or "").strip()
         has_tags = bool(text) or (expression is not None and expression["root"] is not None)
         tag_status = body.get("tag_status") or body.get("label_presence")
-        order_by_tags = body.get("order_by_tags", False)
+        order_by_tags = body.get("order_by_tags", False) or any(key.startswith("tags_") for key in filters.sort_keys)
         if tag_status or order_by_tags:
             require(
                 body.get("query_schema_version", 3) == 3 and body.get("label_scope") != "CONFIRMED",

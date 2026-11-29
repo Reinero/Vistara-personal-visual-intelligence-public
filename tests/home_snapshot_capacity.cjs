@@ -146,7 +146,7 @@ async function main() {
             assert.equal(filtered.total_count, 1000);
             sampleVersion(filtered);
             const following = await record("page", "/api/pvi/library-items",
-                () => page.getByRole("button", {name: "下一页", exact: true}).click());
+                () => page.locator(".pvi-library-tile").last().scrollIntoViewIfNeeded());
             assert.equal(following.offset, 42);
             assert.equal(following.total_count, 1000);
             sampleVersion(following);

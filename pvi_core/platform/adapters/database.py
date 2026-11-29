@@ -16,7 +16,7 @@ from sqlalchemy.exc import OperationalError
 from pvi_core.kernel.time_bounds import iso_utc_nanoseconds
 from pvi_core.kernel.types import PVIError, now, uid
 
-SCHEMA_HEAD = "0034_source_input_artifact"
+SCHEMA_HEAD = "0037_source_build_checkpoints"
 
 
 def file_birth_ns(path):
@@ -54,10 +54,13 @@ class Database:
             dbapi.create_function("pvi_file_birth_ns", 1, file_birth_ns)
 
     def initialize(self):
+        new_database = not self.path.exists() or self.path.stat().st_size == 0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         cfg = Config()
         cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[3] / "migrations"))
         with self.engine.connect() as conn:
+            if new_database:
+                conn.exec_driver_sql("PRAGMA auto_vacuum=INCREMENTAL")
             conn.exec_driver_sql("PRAGMA journal_mode=WAL")
             conn.commit()
             conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
@@ -127,6 +130,9 @@ class Database:
                 "0031_source_input_pages",
                 "0032_people_ann_changes",
                 "0033_source_input_revision",
+                "0034_source_input_artifact",
+                "0035_source_input_page_codec",
+                "0036_source_input_page_pool",
             }
         ):
             raise PVIError("SCHEMA_MISMATCH", "Unsupported database revision", 503)

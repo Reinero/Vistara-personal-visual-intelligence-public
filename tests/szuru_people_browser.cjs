@@ -38,6 +38,7 @@ const fs=require("node:fs"),path=require("node:path"),assert=require("node:asser
  const wall=p.locator(".people-wall");
  await expect(wall.locator("button")).toHaveCount(state.faces.length);
  assert.ok(state.faces.length>10);
+ await p.getByRole("button",{name:"人脸视图",exact:true}).click();
  const audit=async()=>wall.evaluate(e=>({order:Array.from(e.children,n=>n.dataset.face),top:e.scrollTop}));
  await wall.evaluate(e=>{e.style.height="140px";e.style.flex="none";e.scrollTop=100;e.firstChild.dataset.probe="same";});
  const initial=await audit();
@@ -45,9 +46,10 @@ const fs=require("node:fs"),path=require("node:path"),assert=require("node:asser
  const multi=state.groups.find(g=>g.items.length>1)||state.groups[0];
  await p.locator('[data-group="'+multi.key+'"]').click();
  assert.equal(await wall.locator("button").first().getAttribute("data-probe"),"same");
+ assert.deepEqual((await audit()).order,initial.order);
  assert.deepEqual((await wall.locator("button:visible").evaluateAll(n=>n.map(x=>x.dataset.face))).sort(),multi.items.slice().sort());
  await p.locator('[data-group="'+multi.key+'"]').click();
- assert.deepEqual(await audit(),initial);
+ assert.deepEqual((await wall.locator("button:visible").evaluateAll(n=>n.map(x=>x.dataset.face))),initial.order);
  await p.locator('[data-group="'+multi.key+'"]').click();
  const byId=new Map(state.faces.map(f=>[f.id,f.asset]));
  assert.deepEqual((await p.locator(".people-originals a").evaluateAll(n=>n.map(x=>x.dataset.asset))).sort(),[...new Set(multi.items.map(i=>byId.get(i)))].sort());

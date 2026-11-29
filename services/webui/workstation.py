@@ -20,6 +20,7 @@ class Command(BaseModel, extra="forbid"):
 
 
 ROUTES = {
+    "system_logs": ("GET", "/api/system/logs"),
     "collection": ("WRITE", "/api/collections/local"),
     "collection_preview": ("POST", "/api/collections/lifecycle/preview"),
     "collection_confirm": ("WRITE", "/api/collections/lifecycle/confirm"),
@@ -41,10 +42,19 @@ ROUTES = {
     "alias_add": ("WRITE", "/api/tags/user-aliases"),
     "alias_retract": ("WRITE", "/api/tags/user-aliases/{id}/retract"),
     "libraries": ("GET", "/api/libraries"),
+    "personal_albums": ("GET", "/api/manual-albums"),
+    "personal_album_create": ("WRITE", "/api/manual-albums"),
+    "personal_album_members": ("GET", "/api/manual-albums/{id}/members"),
+    "personal_album_selection_basis": ("POST", "/api/browse/assets"),
+    "personal_album_selection": ("WRITE", "/api/asset-selections"),
+    "personal_album_selection_state": ("GET", "/api/asset-selections/{id}"),
+    "personal_album_batch": ("WRITE", "/api/manual-member-batches"),
+    "personal_album_batch_state": ("GET", "/api/manual-member-batches/{id}"),
     "options": ("GET", "/api/ingest/options"),
     "installed_models": ("WRITE", "/api/ingest/installed-models"),
     "register": ("WRITE", "/api/libraries"),
     "browse": ("POST", "/api/libraries/{id}/browse"),
+    "scan_request": ("WRITE", "/api/ingest/scan-requests"),
     "prepare": ("WRITE", "/api/ingest/preparations"),
     "preparation": ("GET", "/api/ingest/preparations/{id}"),
     "estimate": ("POST", "/api/ingest/preparations/{id}/estimate"),
@@ -77,6 +87,26 @@ def register_workstation(app, pvi, host, error):
             except (OSError, subprocess.SubprocessError):
                 raise error(503, "无法打开系统目录选择器，请输入绝对路径。") from None
             return {"folder": result.stdout.rstrip("\r\n")}
+        if command.action == "open_folder":
+            directory = command.body.get("directory", "")
+            if not command.identity or not isinstance(directory, str) or len(directory) > 1024:
+                raise error(422, "目录范围无效。")
+            library = next((row for row in pvi.read("/api/libraries")["items"]
+                            if row["enabled"] and row["library_id"] == str(command.identity)), None)
+            if library is None:
+                raise error(404, "图库未启用。")
+            try:
+                root = Path(library["root"]).resolve(strict=True)
+                relative = Path(directory)
+                if relative.anchor or ".." in relative.parts:
+                    raise error(422, "目录必须位于登记图库内。")
+                target = (root / relative).resolve(strict=True)
+                if not target.is_relative_to(root) or not target.is_dir():
+                    raise error(422, "目录必须位于登记图库内。")
+                os.startfile(str(target), "explore")
+            except (AttributeError, OSError, ValueError, RuntimeError) as exc:
+                raise error(503, "系统文件管理器未能打开此目录。") from exc
+            return {"opened": True}
         if command.action not in ROUTES:
             if command.action in {"candidates", "save_candidates", "confirm_raw_name"}:
                 fp, label = command.query.get("fp", ""), command.query.get("label", "")

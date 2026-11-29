@@ -12,6 +12,7 @@ from test_browse_navigation import nav
 from test_layered_renditions import prepare
 
 from pvi_core.bootstrap.container import build
+from pvi_core.platform.adapters.database import SCHEMA_HEAD
 from pvi_core.kernel.model_inputs import validate_evidence
 from pvi_core.kernel.tag_types import canonical, checksum
 from pvi_core.kernel.types import PVIError
@@ -61,7 +62,7 @@ def test_output_v2_preserves_prediction_identity_and_optional_old_output(tagged)
     assert output["format_version"] == 2 and output["input_provenance"] == proof
     assert output["asset_sha256"] == asset["sha256"] and output["fingerprint"] == fp
     assert row["asset_id"] == asset["asset_id"] and output["scores"] == [0.2, 0.9]
-    assert c.store.schema_version() == "0034_source_input_artifact"
+    assert c.store.schema_version() == SCHEMA_HEAD
     # Pure old outputs remain readable; no synthetic provenance is fabricated.
     old = c.taggers.prepare_output(asset, fp, m, [0.2, 0.9])
     with c.store.read() as tx:
@@ -169,7 +170,7 @@ def test_v2_output_cannot_be_disguised_as_older_backup(tagged, tmp_path, version
     manifest = json.loads(manifest_path.read_text())
     manifest["format_version"] = version
     if version == 1:
-        manifest["schema"] = "0034_source_input_artifact"
+        manifest["schema"] = SCHEMA_HEAD
     else:
         del manifest["schema"]["required_formats"]["prediction_output"]
         if version == 2:

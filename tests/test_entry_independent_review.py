@@ -12,7 +12,7 @@ from sqlalchemy import text
 
 from pvi_core.bootstrap.container import maintenance
 from pvi_core.kernel.types import PVIError
-from pvi_core.platform.adapters.database import Database
+from pvi_core.platform.adapters.database import SCHEMA_HEAD, Database
 from pvi_core.platform.config import Settings, load_settings
 from services.desktop.onboarding import Onboarding
 from services.desktop.runtime_controller import write_profile
@@ -85,7 +85,7 @@ def test_old_0017_is_read_only_until_confirmation_then_backup_precedes_upgrade(t
     _, revision = maintenance().inspect_backup(Path(backup))
     assert revision == "0017_read_integrity"
     with sqlite3.connect(database) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0034_source_input_artifact"
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone()[0] == SCHEMA_HEAD
         assert (
             db.execute("SELECT value FROM app_state WHERE name='local_user_id'").fetchone()[0]
             == "original-owner"

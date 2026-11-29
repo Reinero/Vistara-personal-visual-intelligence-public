@@ -127,3 +127,27 @@ def test_supported_original_limit_uses_preview_above_32_mib(container, client, s
     result = media(client, limited["current"], "original")
     assert result.status_code == 409 and result.json()["error"]["code"] == "MEDIA_RESOURCE_LIMIT"
     assert media(client, limited["current"], "preview").status_code == 200
+
+
+def test_detail_ticket_distinguishes_appends_from_visibility_changes(container, client, source):
+    aid, existing, _ = prepared(container, client, source)
+    request = {
+        "version": 1, "action": "OPEN", "current_asset_id": aid,
+        "origin": {"kind": "CATALOG", "filters": {}},
+    }
+    response = client.post("/api/browse/navigation/detail", json=request)
+    assert response.status_code == 200
+    detail = response.json()["current"]
+
+    with container.store.write() as tx:
+        container.store.bump(tx, catalog_append=True)
+
+    assert media(client, detail, "detail").status_code == 200
+    assert media(client, detail, "original").status_code == 403
+    assert media(client, existing["current"], "original").status_code == 409
+    assert client.post("/api/browse/navigation/adjacent", json=request).status_code == 200
+
+    with container.store.write() as tx:
+        container.store.bump(tx)
+
+    assert media(client, detail, "detail").status_code == 409

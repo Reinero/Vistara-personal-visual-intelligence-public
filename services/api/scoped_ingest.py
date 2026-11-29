@@ -26,6 +26,11 @@ class Prepare(StrictModel):
     selection: Selection
 
 
+class ScanRequest(StrictModel):
+    scopes: list[Prepare] = Field(min_length=1)
+    expected_source_context: dict
+
+
 class Revision(StrictModel):
     expected_revision: int = Field(ge=1)
 
@@ -93,7 +98,7 @@ def register_scoped_ingest(app, c, mutate):
                 reason = exc.code
             return {
                 "auto_process_new": c.tag_governance.settings(tx)["auto_process_new"],
-                "max_bytes": c.settings.images.max_bytes,
+                "max_bytes": c.scopes.decode_limits()["max_bytes"],
                 "source_context": context,
                 "source_names": names,
                 "tagging_reason": reason,
@@ -117,6 +122,23 @@ def register_scoped_ingest(app, c, mutate):
     @app.post("/api/libraries/{library_id}/browse")
     def browse(library_id: str, body: Browse):
         return s.browse(library_id, body.relative_path, body.cursor, body.limit)
+
+    @app.post("/api/ingest/scan-requests")
+    def scan_request(body: ScanRequest, request: Request):
+        def action(tx):
+            context = body.expected_source_context
+            validate_source_context(context)
+            require(bool(context.get("review_sources")), "MODEL_SELECTION_REQUIRED", status=422)
+            require(c.ingest_tagging.matches(tx, context, True), "SOURCE_CONTEXT_STALE")
+            c.scoped_ingest.guard_auto_off(tx)
+            receipts = []
+            for scope in body.scopes:
+                ready = s.prepare(tx, scope.library_id, scope.expected_library_revision, scope.selection,
+                                  tag_context=context)
+                receipts.append({k: ready[k] for k in ("preparation_id", "job_id", "library_id", "state")})
+            return 202, {"requests": receipts}
+
+        return mutate(request, action)
 
     @app.post("/api/ingest/preparations")
     def prepare(body: Prepare, request: Request):
@@ -289,7 +311,11 @@ def register_scoped_ingest(app, c, mutate):
                 intent = s.intent(tx, batch_id=b["batch_id"])
                 if intent and "review_sources" in intent["context"]:
                     rows.append(c.scoped_ingest.summary(tx, b["batch_id"]))
-        return {"items": rows}
+            requests = []
+            for job in c.jobs.scan_requests(tx):
+                requests.append({"job_id": job["job_id"], "library_id": job["library_id"],
+                                 "state": job["state"], "error": job["error"]})
+        return {"items": rows, "requests": requests}
 
     @app.get("/api/ingest/batches/{identity}")
     def batch(identity: str):

@@ -3,24 +3,84 @@
 const uri = require("./util/uri.js");
 const router = require("./router.js");
 const topNavigation = require("./models/top_navigation.js");
-const settings = require("./models/settings.js");
-const {element, button, select, get, sidebar, homeUrl} = require("./pvi_browse.js");
+const {monitorNodeRemoval} = require("./util/views.js");
+const {element, button, select, get, homeUrl} = require("./pvi_browse.js");
 const {installHomeSearch} = require("./pvi_home_search.js");
 
-const sections = {
-    folders: ["文件夹", "folder-open-o"], tags: ["标签", "tag"],
-    mine: ["我的", "star-o"], people: ["人物", "users"],
-};
-const views = {favorites: "我的收藏", rated: "已评分图片", history: "评分历史"};
+const {activate, sections, icon} = require("./vistara_shell.js");
+const {call} = require("./pvi_workstation.js");
+
+const {tagIndex, attributes} = require("./vistara_tag_workspace.js");
+const mine = require("./vistara_mine.js");
+const {galleryControls} = require("./vistara_gallery_controls.js");
+
+const returnKey = "pvi-gallery-return-v2";
+const legacyReturnPrefix = "pvi-library-return:";
+const returnLimit = 24;
+const returnOffsetLimit = 2000000;
+
+function parseRecord(raw) {
+    try {
+        const value = JSON.parse(raw);
+        return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+    } catch (_) {
+        return null;
+    }
+}
+
+function loadReturns() {
+    try {
+        const data = JSON.parse(sessionStorage.getItem(returnKey));
+        return Array.isArray(data) ? data.slice(-returnLimit).filter(row => row && typeof row.home === "string") : [];
+    } catch (_) {
+        return [];
+    }
+}
+
+function saveReturn(home, anchor, entry) {
+    try {
+        const records = loadReturns().filter(row => row.home !== home);
+        records.push({home, anchor, entry});
+        sessionStorage.setItem(returnKey, JSON.stringify(records.slice(-returnLimit)));
+        for (let i = sessionStorage.length - 1; i >= 0; --i) {
+            const key = sessionStorage.key(i);
+            if (key && key.startsWith(legacyReturnPrefix)) sessionStorage.removeItem(key);
+        }
+    } catch (_) {
+        // The history entry still contains the position when storage is unavailable.
+    }
+}
 
 function returnFromDetail(parameters, assetId) {
+    if (parameters.people) {
+        try {
+            const people = parseRecord(parameters.people);
+            if (!people) return false;
+            router.show(homeUrl({tab:"people", sort_keys:people.sort_keys, group_by:people.group_by}), {peopleBrowse: people, selectedAsset: assetId});
+            return true;
+        } catch (_) {
+            return false;
+        }
+    }
     if (!parameters.home) return false;
-    const state = JSON.parse(parameters.home);
-    const saved = JSON.parse(sessionStorage.getItem("pvi-library-return:" + parameters.home) || "{}");
+    const state = parseRecord(parameters.home);
+    if (!state) return false;
+    if (state.offset !== undefined && !validOffset(state.offset)) return false;
+    let saved = loadReturns().find(row => row.home === parameters.home);
+    if (!saved) {
+        try { saved = parseRecord(sessionStorage.getItem(legacyReturnPrefix + parameters.home)); } catch (_) {}
+    }
+    const anchor = saved && saved.anchor;
+    const valid = anchor && validOffset(anchor.offset) && Number.isFinite(anchor.top);
     router.show(homeUrl(state), {
-        scrollX: 0, scrollY: saved.y || 0, selectedAsset: assetId, selectedEntry: saved.entry,
+        galleryAnchor: valid ? anchor : undefined, selectedAsset: assetId,
+        selectedEntry: saved && typeof saved.entry === "string" ? saved.entry : undefined,
     });
     return true;
+}
+
+function validOffset(offset) {
+    return Number.isSafeInteger(offset) && offset >= 0 && offset <= returnOffsetLimit && offset % 42 === 0;
 }
 
 function dateAt(value) {
@@ -96,7 +156,10 @@ function folderPanel(host, state, go) {
     const recurseLabel = element("label", "包含子目录", {class: "pvi-lib-check"});
     recurseLabel.prepend(recursive);
     recursive.addEventListener("change", () => go({recursive: recursive.checked}));
-    search.append(query, element("button", "查找", {type: "submit"}));
+    const find = element("button", "", {type: "submit", "aria-label": "查找目录", title: "查找目录"});
+    find.append(icon("search"));
+    search.classList.add("vistara-folder-search");
+    search.append(query, find);
     const roots = [];
     let serial = 0;
 
@@ -129,6 +192,7 @@ function folderPanel(host, state, go) {
         const row = element("div", "", {class: "pvi-folder-row"});
         const children = element("div", "", {class: "pvi-folder-children", hidden: ""});
         const label = button(name, () => openFolder(lib.id, directory));
+        label.prepend(icon("folder-o"));
         label.setAttribute("aria-pressed", String(state.library === lib.id && state.directory === directory));
         const toggle = button("›", expand, "展开目录 " + name);
         toggle.setAttribute("aria-expanded", "false");
@@ -167,42 +231,262 @@ function folderPanel(host, state, go) {
             populate(list, lib, "", version, needle).catch(show);
         }
     });
-    host.append(search, tree, recurseLabel, form, error);
+    const options = element("footer", "", {class: "vistara-folder-options"});
+    const pathDetails = element("details");
+    pathDetails.append(element("summary", "按相对路径浏览"), form);
+    options.append(recurseLabel, pathDetails, error);
+    host.append(search, tree, options);
     get("pvi/libraries", {}).then(reply => {
         if (!host.isConnected) return;
         roots.push(...reply.items);
         if (!roots.length) return;
         const library = select("路径所属图库", Object.fromEntries(roots.map(item => [item.id, item.name])), state.library);
-        form.append(library.wrapper, path, element("button", "打开路径", {type: "submit"}));
+        form.append(library.wrapper, path, element("button", "浏览", {type: "submit"}));
+        const selected = roots.find(item => item.id === state.library);
+        if (selected) {
+            const open = button("打开目录", async () => {
+                open.disabled = true;
+                try { await call("open_folder", selected.id, {directory: state.directory || ""}); }
+                catch (error) { show(error); }
+                finally { open.disabled = false; }
+            });
+            open.prepend(icon("external-link"));
+            options.insertBefore(open, pathDetails);
+        }
         form.addEventListener("submit", event => {event.preventDefault(); openFolder(library.input.value, path.value.trim());});
         drawTree();
     }).catch(show);
 }
 
-function minePanel(host, state, go) {
-    const viewsList = element("div", "", {class: "pvi-mine-views"});
-    for (const [view, title] of Object.entries(views)) {
-        const control = button(title, () => go({view, sort: "recent", rating: null, history_start: null, history_before: null}));
-        control.setAttribute("aria-pressed", String(view === (state.view || "favorites")));
-        viewsList.append(control);
+const pictureOrders = {
+    name:"名称", path:"路径", created:"文件创建日期", modified:"修改日期",
+    bytes:"文件体积", format:"格式", rating:"评分", area:"图像尺寸",
+    orientation:"画面方向", imported:"导入日期", tags:"标签",
+};
+
+const galleryPreferenceKey = "pvi-gallery-order-v1";
+
+function restoreGalleryOrder(state) {
+    try {
+        const saved = JSON.parse(localStorage.getItem(galleryPreferenceKey) || "{}");
+        if (!state.sort_keys && !state.order && Array.isArray(saved.sort_keys)) state.sort_keys = saved.sort_keys;
+        if (!state.group_by && typeof saved.group_by === "string") state.group_by = saved.group_by;
+    } catch (_) {}
+}
+
+function galleryOrdering(host, state, go, resume) {
+    const keys = state.sort_keys || (state.order === "tags" ? ["tags_asc"]
+        : state.order && state.order !== "imported_desc" ? [state.order] : []);
+    const details = element("details", "", {class:"vistara-gallery-order"});
+    const summary = element("summary", "图片排序", {"aria-label":"图片排序"});
+    if (keys.length) summary.append(element("span", String(keys.length), {class:"vistara-order-count"}));
+    const menu = element("div", "", {class:"vistara-order-menu", role:"group", "aria-label":"选择最多三个排序条件"});
+    function apply(change, focus) {
+        const next = Object.assign({sort_keys:keys, group_by:state.group_by || "none"}, change);
+        try { localStorage.setItem(galleryPreferenceKey, JSON.stringify(next)); } catch (_) {}
+        go(Object.assign({order:"imported_desc"}, next), focus);
     }
-    host.append(viewsList);
-    if (state.view === "rated" || state.view === "history") {
-        const rating = select("星级筛选", {all: "全部星级", one: "1 星", two: "2 星", three: "3 星", four: "4 星", five: "5 星"},
-            ["all", "one", "two", "three", "four", "five"][state.rating || 0]);
-        rating.input.addEventListener("change", () => go({rating: rating.input.selectedIndex || null}));
-        host.append(rating.wrapper);
+    const update = (field, type, next) => apply({sort_keys:next}, {galleryOrderFocus:{field, type}});
+    const fieldOf = key => key.slice(0, key.lastIndexOf("_"));
+    const chosen = keys.map(fieldOf).filter(field => Object.keys(pictureOrders).includes(field));
+    const fields = [...chosen, ...Object.keys(pictureOrders).filter(field => !chosen.includes(field))];
+    let drag = null;
+    let suppressClick = false;
+
+    function move(from, to) {
+        if (from === to || to < 0 || to >= keys.length) return;
+        const next = keys.slice();
+        const [key] = next.splice(from, 1);
+        next.splice(to, 0, key);
+        update(fieldOf(key), "checkbox", next);
     }
-    if (state.view === "rated") {
-        const sort = select("评分排序", {recent: "最近评分", highest: "最高分", lowest: "最低分"}, state.sort);
-        sort.input.addEventListener("change", () => go({sort: sort.input.value}));
-        host.append(sort.wrapper);
+
+    function dropRow(event) {
+        const hit = document.elementFromPoint(event.clientX, event.clientY);
+        const row = hit && hit.closest(".vistara-order-option[data-priority]");
+        return row && menu.contains(row) ? row : null;
     }
-    if (state.view === "history") {
-        host.append(element("p", "按操作时间倒序，星级可匹配变更前或变更后。"));
-        dateControls(host, state.history_start, state.history_before, (start, before) => go({history_start: start, history_before: before}));
-        if (state.history_start) host.append(button("清除历史日期", () => go({history_start: null, history_before: null})));
+
+    function stopDrag(event, commit) {
+        if (!drag || drag.id !== event.pointerId) return;
+        const {row, index, handle, active, target, id} = drag;
+        const destination = active && commit ? dropRow(event) : null;
+        drag = null;
+        row.classList.remove("is-dragging");
+        if (target) delete target.dataset.drop;
+        if (handle.hasPointerCapture(id)) handle.releasePointerCapture(id);
+        if (!active) return;
+        suppressClick = true;
+        setTimeout(() => { suppressClick = false; }, 0);
+        if (destination) move(index, Number(destination.dataset.priority));
     }
+
+    menu.addEventListener("click", event => {
+        if (!suppressClick) return;
+        event.preventDefault();
+        event.stopPropagation();
+    }, true);
+    menu.addEventListener("pointermove", event => {
+        if (!drag || drag.id !== event.pointerId) return;
+        if (!drag.active) {
+            if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
+            drag.active = true;
+            drag.row.classList.add("is-dragging");
+        }
+        const target = dropRow(event);
+        if (target === drag.target) return;
+        if (drag.target) delete drag.target.dataset.drop;
+        drag.target = target;
+        if (target && target !== drag.row) {
+            target.dataset.drop = Number(target.dataset.priority) < drag.index ? "before" : "after";
+        }
+    });
+    menu.addEventListener("pointerup", event => stopDrag(event, true));
+    menu.addEventListener("pointercancel", event => stopDrag(event, false));
+    menu.addEventListener("lostpointercapture", event => stopDrag(event, false));
+
+    for (const field of fields) {
+        const label = pictureOrders[field];
+        const index = keys.findIndex(key => key.startsWith(field + "_"));
+        const checked = index >= 0;
+        const row = element("div", "", {class:"vistara-order-option"});
+        const checkbox = element("input", "", {type:"checkbox", "aria-label":"使用" + label + "排序"});
+        checkbox.checked = checked;
+        checkbox.disabled = !checked && keys.length === 3;
+        checkbox.onchange = () => update(field, "checkbox", checked ? keys.filter((_, i) => i !== index) : [...keys, field+"_desc"]);
+        const arrow = checked && keys[index].endsWith("_asc") ? "↑" : "↓";
+        const option = button("", () => {
+            if (!checked) update(field, "button", [...keys, field+"_desc"]);
+            else update(field, "button", keys.map((key, i) => i === index
+                ? field + (arrow === "↑" ? "_desc" : "_asc") : key));
+        }, checked ? label + " " + arrow + "，点击反转方向" : label);
+        option.disabled = checkbox.disabled;
+        const rank = element("span", checked ? String(index + 1) : "",
+            {class:"vistara-order-priority", "aria-hidden":"true"});
+        const square = element("label", "", {class:"vistara-order-check"});
+        if (checked) {
+            row.dataset.priority = index;
+            square.title = "优先级 " + (index + 1) + " · 拖动调整";
+            checkbox.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown");
+            checkbox.setAttribute("aria-description", "优先级 " + (index + 1) + "，可拖动或按 Alt 加上下方向键调整");
+            checkbox.addEventListener("pointerdown", event => {
+                if (!event.isPrimary || event.button !== 0) return;
+                drag = {row, index, handle:checkbox, id:event.pointerId, x:event.clientX, y:event.clientY};
+                checkbox.setPointerCapture(event.pointerId);
+            });
+            checkbox.addEventListener("keydown", event => {
+                if (!event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+                event.preventDefault();
+                move(index, index + (event.key === "ArrowUp" ? -1 : 1));
+            });
+        }
+        square.append(checkbox, rank);
+        option.append(element("span", label));
+        if (checked) option.append(element("span", arrow, {class:"vistara-order-arrow",
+            "data-direction":arrow === "↑" ? "asc" : "desc", "aria-hidden":"true"}));
+        row.append(square, option);
+        menu.append(row);
+        if (resume && resume.field === field) requestAnimationFrame(() => {
+            const control = resume.type === "checkbox" ? checkbox : option;
+            control.focus({preventScroll:true});
+        });
+    }
+    details.open = Boolean(resume);
+    details.addEventListener("keydown", event => {
+        if (event.key === "Escape" && details.open) {
+            if (drag) stopDrag({pointerId:drag.id}, false);
+            details.open = false;
+            summary.focus();
+        }
+    });
+    const dismiss = event => { if (!details.contains(event.target)) details.open = false; };
+    document.addEventListener("pointerdown", dismiss);
+    monitorNodeRemoval(details, () => document.removeEventListener("pointerdown", dismiss));
+    details.append(summary, menu);
+
+    const groups = select("分组", {
+        none:"无", path:"路径", format:"格式", people:"人脸",
+        week:"文件日期 · 周", month:"文件日期 · 月", year:"文件日期 · 年",
+    }, state.group_by || "none");
+    groups.wrapper.classList.add("vistara-gallery-group-control");
+    groups.input.onchange = () => apply({group_by:groups.input.value});
+    host.append(details, groups.wrapper);
+}
+
+function groupHeading(item, grouping) {
+    if (!item.groupLabel) {
+        return {path:"路径未知", format:"格式未知", people:"无人物分组"}[grouping] || "文件日期未知";
+    }
+    if (grouping === "week") {
+        const start = dateAt(item.groupLabel);
+        const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 6);
+        return item.groupLabel + " 至 " + [end.getFullYear(), String(end.getMonth() + 1).padStart(2, "0"),
+            String(end.getDate()).padStart(2, "0")].join("-");
+    }
+    return item.groupLabel;
+}
+
+function gallerySections(host, scope, grouping, onToggle = () => {}) {
+    const foldKey = "pvi-gallery-folds:" + scope + ":" + grouping;
+    let collapsed;
+    try { collapsed = new Set(JSON.parse(sessionStorage.getItem(foldKey) || "[]")); }
+    catch (_) { collapsed = new Set(); }
+    const sections = new Map();
+
+    function makeSection(item) {
+        const key = item.groupKey;
+        const label = groupHeading(item, grouping);
+        const section = element("section", "", {class:"vistara-gallery-group"});
+        const heading = element("h2");
+        const content = element("div", "", {class:"vistara-gallery-group-images"});
+        const toggle = button("", () => {
+            if (collapsed.has(key)) collapsed.delete(key);
+            else collapsed.add(key);
+            try { sessionStorage.setItem(foldKey, JSON.stringify([...collapsed].slice(-500))); } catch (_) {}
+            const closing = collapsed.has(key);
+            onToggle(content, closing);
+            sync();
+        }, label);
+        toggle.append(icon("angle-down"), element("span", label, {title:label}));
+        function sync() {
+            const open = !collapsed.has(key);
+            toggle.setAttribute("aria-expanded", String(open));
+            content.hidden = !open;
+        }
+        heading.append(toggle);
+        section.append(heading, content);
+        sync();
+        return {section, content, sync};
+    }
+
+    function add(items, prepend, focus, renderBatch) {
+        if (!grouping) return renderBatch(host, items);
+        const runs = [];
+        for (const item of items) {
+            const prior = runs[runs.length - 1];
+            if (prior && prior[0].groupKey === item.groupKey) prior.push(item);
+            else runs.push([item]);
+        }
+        if (prepend) runs.reverse();
+        let chosen;
+        for (const rows of runs) {
+            const key = rows[0].groupKey;
+            let group = sections.get(key);
+            if (!group) {
+                group = makeSection(rows[0]);
+                sections.set(key, group);
+                if (prepend) host.prepend(group.section);
+                else host.append(group.section);
+            }
+            if (focus && rows.some(row => row.id === focus)) {
+                collapsed.delete(key);
+                group.sync();
+            }
+            chosen = renderBatch(group.content, rows) || chosen;
+        }
+        return chosen;
+    }
+    return {add, clear: () => sections.clear()};
 }
 
 function render(ctx) {
@@ -215,108 +499,431 @@ function render(ctx) {
     }
     if (state.tab === "dates") Object.assign(state, {tab: "folders", start: null, before: null, unknown: false});
     if (!(state.tab in sections)) state.tab = "folders";
-    let browseView = null;
-    const go = change => router.show(homeUrl(Object.assign({}, state, {
-        offset: 0, browse_version: browseView && browseView.updating ? browseView.version : null,
-    }, change)));
-    topNavigation.activate("home");
-    topNavigation.setTitle("本地图库");
-    const layout = element("main", "", {class: "pvi-library"});
-    const rail = element("nav", "", {class: "pvi-library-rail", "aria-label": "图库入口"});
-    const panel = element("aside", "", {class: "pvi-library-panel", "aria-label": sections[state.tab][0] + "面板"});
-    const content = element("section", "", {class: "pvi-library-content", "aria-label": "图库结果"});
-    const heading = element("h1", state.tab === "mine" ? views[state.view || "favorites"] : "图库");
-    const header = element("header", "", {class: "pvi-library-header"});
-    const headingRow = element("div", "", {class: "pvi-library-heading-row"});
-    const theme = button("", () => {
-        try {
-            settings.save({darkTheme: !settings.get().darkTheme});
-        } finally {
-            paintTheme();
-        }
-    });
-    theme.className = "pvi-theme";
-    function paintTheme() {
-        const dark = settings.get().darkTheme === true;
-        document.body.classList.toggle("darktheme", dark);
-        theme.replaceChildren(element("i", "", {class: dark ? "fa fa-moon-o" : "fa fa-sun-o", "aria-hidden": "true"}));
-        theme.append(dark ? " 深色" : " 浅色");
-        theme.setAttribute("aria-label", dark ? "切换到浅色主题" : "切换到深色主题");
-        theme.title = theme.getAttribute("aria-label");
+    restoreGalleryOrder(state);
+    if ((state.tab === "people" || state.tab === "mine") && !state.sort_keys
+            && state.order && state.order !== "imported_desc") {
+        state.sort_keys = [state.order === "tags" ? "tags_asc" : state.order];
     }
-    paintTheme();
-    headingRow.append(heading, theme);
+    const anchor = ctx.state.galleryAnchor;
+    if (anchor) state.offset = anchor.offset;
+    let browseView = null;
+    const go = (change, routeState) => router.show(homeUrl(Object.assign({}, state, {
+        offset: 0, browse_version: browseView && browseView.updating ? browseView.version : null,
+    }, change)), routeState);
+    topNavigation.activate("home");
+    topNavigation.setTitle(state.tab === "tags" ? "标签" : state.tab === "mine" ? "我的" : "本地图库");
+    const layout = element("main", "", {class: "pvi-library"});
+    const isTags = state.tab === "tags";
+    const isMine = state.tab === "mine";
+    const isHistory = isMine && state.view === "history";
+    if (isTags) layout.classList.add("tag-workspace");
+    if (isMine) layout.classList.add("mine-workspace");
+    let updateMine;
+    activate(state.tab, state);
+    const panel = element("aside", "", {id: "vistara-sidebar", class: "pvi-library-panel",
+        "aria-label": sections[state.tab][0] + "面板"});
+    const content = element("section", "", {class: "pvi-library-content", "aria-label": "图库结果"});
+    const header = element("header", "", {class: "vistara-gallery-toolbar"});
+    const sidebarHeader = element("div", "", {class: "vistara-sidebar-header"});
+    const collapse = button("", () => setCollapsed(true), "收起侧栏");
+    const expand = button("", () => setCollapsed(false), "展开侧栏");
+    collapse.append(icon("angle-left"));
+    expand.append(icon("angle-right"));
+    expand.className = "vistara-panel-toggle";
+    for (const control of [expand, collapse]) control.setAttribute("aria-controls", panel.id);
+    sidebarHeader.append(element("h2", isMine ? "我的空间" : sections[state.tab][0]), collapse);
+    panel.append(sidebarHeader);
+    const compact = matchMedia("(max-width: 800px)");
+    function setCollapsed(collapsed, focus = true) {
+        layout.classList.toggle("vistara-panel-collapsed", collapsed);
+        panel.hidden = collapsed;
+        expand.hidden = !collapsed;
+        expand.setAttribute("aria-expanded", String(!collapsed));
+        if (focus) (collapsed ? expand : collapse).focus();
+    }
+    setCollapsed(compact.matches, false);
+    const collapseOnNarrow = event => { if (event.matches) setCollapsed(true, false); };
+    compact.addEventListener("change", collapseOnNarrow);
+    monitorNodeRemoval(layout, () => compact.removeEventListener("change", collapseOnNarrow));
     const resultBar = element("div", "", {class: "pvi-library-result-bar"});
     const status = element("p", "正在读取…", {role: "status", class: "pvi-library-status"});
     const current = element("div", "", {class: "pvi-library-scope"});
-    const location = element("span", "位置：全部启用图库");
+    const location = element("span", "全部图库");
     const results = element("div", "", {class: "pvi-library-grid"});
-    if (state.tab === "mine" && state.view === "history") results.classList.add("pvi-history-grid");
-    const pager = element("nav", "", {class: "pvi-library-pager", "aria-label": "图库分页"});
+    if (isHistory) results.classList.add("pvi-history-grid");
+
+    const conditions = isTags ? element("div", "", {class: "vistara-tag-conditions", "aria-label": "当前生效条件"}) : null;
     const form = element("form", "", {class: "pvi-lib-search"});
     const draft = element("input", "", {type: "text"});
     form.append(draft, element("button", "搜索", {type: "submit"}));
-    for (const [tab, value] of Object.entries(sections)) {
-        const item = button(value[0], () => go({tab}));
-        item.setAttribute("aria-current", tab === state.tab ? "page" : "false");
-        item.prepend(element("i", "", {class: "fa fa-" + value[1], "aria-hidden": "true"}));
-        rail.append(item);
-    }
     if (state.tab === "people") {
         topNavigation.setTitle("人物");
-        require("./pvi_people.js").render(layout, rail, panel, theme);
+        if (typeof state.person === "string") {
+            ctx.state.peopleBrowse = {view:"originals", group:state.person};
+        }
+        require("./pvi_people.js").render(layout, panel, expand, ctx, state);
         return;
     }
-    if(state.tab!=="tags")panel.append(element("h2", sections[state.tab][0]));
-    header.append(headingRow, current);
-    resultBar.append(status, pager);
-    if (state.tab !== "mine") {
-        const order = select("图片排序", {
-            name:"名称", path:"路径", created:"文件创建日期", modified:"修改日期",
-            bytes:"文件体积", format:"格式", rating:"评分", area:"图像尺寸（像素面积）",
-            orientation:"画面方向（横／方／竖）", imported:"导入日期", tags:"标签",
-        }, (state.order || "imported_desc").split("_")[0]);
-        const direction = select("方向", {asc:"升序",desc:"降序"}, (state.order || "imported_desc").split("_")[1]);
-        direction.input.disabled = order.input.value === "tags";
-        const sort = () => go({order:order.input.value === "tags" ? "tags" : order.input.value+"_"+direction.input.value});
-        order.input.onchange = direction.input.onchange = sort;
-        resultBar.insertBefore(order.wrapper, pager);
-        resultBar.insertBefore(direction.wrapper, pager);
-    }
-    content.append(header, resultBar, results);
-    layout.append(rail, panel, content);
+    header.append(resultBar);
+    resultBar.append(status);
+    galleryOrdering(resultBar, state, go, ctx.state.galleryOrderFocus);
+    const {modes, sizeLabel} = galleryControls(results, {detail: isTags, onLayout: changeGalleryGeometry});
+    if (!isHistory) resultBar.append(modes, sizeLabel);
+    const more = button("继续加载图片", () => loadMore());
+    more.hidden = true;
+    const earlier = button("加载前面的图片", () => loadEarlier());
+    earlier.hidden = true;
+    content.append(header, earlier, results, more);
+    layout.append(panel, content);
     document.getElementById("content-holder").replaceChildren(layout);
     if (state.tab !== "mine") {
-        current.append(location);
-        if (state.library) current.append(button("移除目录范围", () => go({library: null, directory: null})));
+        current.append(icon("folder-o"), location);
+        if (state.library) current.append(button("×", () => go({library: null, directory: null}), "移除目录范围"));
         if (state.start || state.unknown) {
             current.append(element("span", state.unknown ? "导入日期未知" : "导入日期 " + day(state.start) + " 至 " + dayBefore(state.before)));
             current.append(button("移除日期范围", () => go({start: null, before: null, unknown: false})));
         }
         const search = element("div", "", {class: "pvi-library-search"});
         search.append(form);
-        header.after(search);
-        installHomeSearch(search, form, draft, state, go, () => browseView && browseView.version);
+        header.prepend(search);
+        installHomeSearch(search, form, draft, state, go, () => browseView && browseView.version, resultBar, conditions);
+        if (conditions) header.insertBefore(conditions, resultBar);
+        form.prepend(expand, current);
+    } else {
+        resultBar.prepend(expand);
     }
     if (state.tab === "folders") folderPanel(panel, state, go);
-    if (state.tab === "tags") {
-        sidebar(panel, Object.assign({}, state, {home: JSON.stringify(state)}));
-        require("./pvi_tag_home.js").attach(layout,panel,state,go);
+    if (isTags) {
+        tagIndex(layout, panel, state, go);
+        attributes(layout, state, go, form, conditions);
+        require("./pvi_tag_home.js").attach(layout, panel, state, go);
     }
-    if (state.tab === "mine") minePanel(panel, state, go);
+    if (isMine) updateMine = mine.mount(panel, header, state, go, dateControls);
+
+    const grouping = state.group_by && state.group_by !== "none" ? state.group_by : null;
+    const orderedHistory = isHistory && Boolean(grouping || (state.sort_keys || []).length);
+    const grouped = gallerySections(results, state.tab, grouping, (content, closing) => {
+        if (closing) for (const batch of content.children) retireBatch(batch);
+        foldedPages = 0;
+        queueMicrotask(armMore);
+    });
+
+    const batches = new Map();
+    let mounted = new Set();
+    let nearby = new WeakSet();
+    let restoring = false;
+    let foldedPages = 0;
+    const viewportThumbnails = new IntersectionObserver(entries => {
+        if (!layout.isConnected) {
+            viewportThumbnails.disconnect();
+            return;
+        }
+        for (const entry of entries) {
+            const img = entry.target;
+            if (!img.isConnected) continue;
+            if (entry.isIntersecting) {
+                if (!img.hasAttribute("src")) img.src = img.dataset.thumbnail;
+            } else if (!img.complete) {
+                img.removeAttribute("src");
+            }
+        }
+    }, {rootMargin: "480px 0px"});
+
+    function releaseThumbnails(host) {
+        for (const img of host.querySelectorAll("img[data-thumbnail]")) {
+            viewportThumbnails.unobserve(img);
+            img.removeAttribute("src");
+        }
+    }
+    monitorNodeRemoval(layout, () => {
+        viewportThumbnails.disconnect();
+        releaseThumbnails(results);
+    });
+    function visibleTile() {
+        for (const batch of mounted) {
+            const edge = batch.getBoundingClientRect();
+            if (edge.bottom <= 0 || edge.top >= window.innerHeight) continue;
+            for (const tile of batch.querySelectorAll(".pvi-library-tile")) {
+                const rect = tile.getBoundingClientRect();
+                if (rect.bottom > 0 && rect.top < window.innerHeight) return tile;
+            }
+        }
+        return null;
+    }
+    function retireBatch(batch) {
+        if (!mounted.has(batch) || batch.contains(document.activeElement)) return;
+        const height = batch.getBoundingClientRect().height;
+        if (!height) return;
+        batch.style.minHeight = height + "px";
+        releaseThumbnails(batch);
+        batch.replaceChildren();
+        mounted.delete(batch);
+    }
+    function changeGalleryGeometry(apply, anchor = visibleTile()) {
+        const sample = anchor ? anchor.closest(".pvi-tile-batch") : mounted.values().next().value;
+        const height = sample && sample.getBoundingClientRect().height;
+        const top = anchor && anchor.getBoundingClientRect().top;
+        apply();
+        if (sample && height) scalePlaceholders(sample.getBoundingClientRect().height / height);
+        if (anchor) window.scrollBy(0, anchor.getBoundingClientRect().top - top);
+    }
+    function scalePlaceholders(scale) {
+        if (!Number.isFinite(scale) || scale <= 0 || Math.abs(scale - 1) < 0.001) return;
+        for (const batch of batches.keys()) {
+            if (!mounted.has(batch) && batch.style.minHeight) {
+                batch.style.minHeight = parseFloat(batch.style.minHeight) * scale + "px";
+            }
+        }
+    }
+    results.addEventListener("focusout", event => {
+        const batch = event.target.closest(".pvi-tile-batch");
+        if (!batch || nearby.has(batch)) return;
+        queueMicrotask(() => {
+            if (layout.isConnected && !restoring && !nearby.has(batch)) retireBatch(batch);
+        });
+    });
+    const viewportBatches = new IntersectionObserver(entries => {
+        if (!layout.isConnected) {
+            viewportBatches.disconnect();
+            return;
+        }
+        const growsAbove = entries.some(entry => entry.isIntersecting && !mounted.has(entry.target)
+            && entry.boundingClientRect.bottom <= 0);
+        const anchor = growsAbove ? visibleTile() : null;
+        const top = anchor && anchor.getBoundingClientRect().top;
+        for (const entry of entries) {
+            const batch = entry.target;
+            const reply = batches.get(batch);
+            if (!reply || restoring) continue;
+            if (entry.isIntersecting) {
+                nearby.add(batch);
+                if (!mounted.has(batch)) {
+                    batch.style.minHeight = "";
+                    paintTiles(batch, reply);
+                }
+            } else {
+                nearby.delete(batch);
+                retireBatch(batch);
+            }
+        }
+        if (anchor && anchor.isConnected) window.scrollBy(0, anchor.getBoundingClientRect().top - top);
+    }, {rootMargin: "650px"});
+    function resetBatches() {
+        viewportBatches.disconnect();
+        releaseThumbnails(results);
+        batches.clear();
+        grouped.clear();
+        foldedPages = 0;
+        mounted.clear();
+        nearby = new WeakSet();
+        restoring = false;
+        results.style.paddingTop = "";
+        results.style.paddingBottom = "";
+        results.replaceChildren();
+    }
+    function restoreAnchor(tile, position) {
+        if (!Number.isFinite(position)) return;
+        const scrollRoot = document.scrollingElement;
+        const target = window.scrollY + tile.getBoundingClientRect().top - position;
+        const maximum = scrollRoot.scrollHeight - window.innerHeight;
+        if (target > maximum) {
+            results.style.paddingBottom = (parseFloat(results.style.paddingBottom || "0")
+                + Math.ceil(target - maximum)) + "px";
+        } else if (target < 0) {
+            results.style.paddingTop = (parseFloat(results.style.paddingTop || "0") + Math.ceil(-target)) + "px";
+        }
+        window.scrollBy(0, tile.getBoundingClientRect().top - position);
+    }
+    function watchBatches() {
+        for (const batch of batches.keys()) viewportBatches.observe(batch);
+    }
 
     let resultsRevision = 0;
     let viewTimer;
     function refreshStaleView() {
-        results.replaceChildren();
-        pager.replaceChildren();
+        resetBatches();
+
         status.textContent = "图库已更新，正在读取第一页…";
         browseView = null;
         if (state.offset || state.browse_version) go({browse_version: null});
         else refreshResults();
     }
 
+    function appendTiles(reply, prepend = false) {
+        return grouped.add(reply.items, prepend, restoring ? ctx.state.selectedAsset : null, (target, items) => {
+            const batch = element("div", "", {class:"pvi-tile-batch", "data-offset":reply.offset});
+            const part = Object.assign({}, reply, {items});
+            batches.set(batch, part);
+            if (prepend) target.prepend(batch);
+            else target.append(batch);
+            const selected = paintTiles(batch, part);
+            if (!restoring) viewportBatches.observe(batch);
+            return selected;
+        });
+    }
+
+    function paintTiles(batch, reply) {
+        mounted.add(batch);
+        const home = JSON.stringify(Object.assign({}, state, {offset: reply.offset}));
+        let selected;
+        let historyDay = reply.previous_history_at ? day(reply.previous_history_at) : null;
+        for (const item of reply.items) {
+            if (isHistory && !orderedHistory) {
+                const nextDay = day(item.at) || "日期未知";
+                if (nextDay !== historyDay) {
+                    batch.append(element("h2", nextDay, {class: "vistara-history-date"}));
+                    historyDay = nextDay;
+                }
+            }
+            const link = element("a", "", {class: "pvi-library-tile", "data-asset-id": item.id,
+                "data-home": home, "aria-label": item.displayName,
+                href: uri.formatClientLink("post", item.id, {home, source: state.source})});
+            const img = element("img", "", {"data-thumbnail": item.thumbnailUrl, alt: "", decoding: "async"});
+            function ratio(w, h) {
+                if (w > 0 && h > 0) link.style.setProperty("--tile-ratio", Math.min(8, Math.max(0.1, w / h)));
+            }
+            ratio(item.width, item.height);
+            if (!item.width || !item.height) img.addEventListener("load", () => ratio(img.naturalWidth, img.naturalHeight), {once: true});
+            link.append(img);
+            if (isTags) {
+                const caption = element("div", "", {class: "vistara-tile-caption"});
+                if (item.width && item.height) caption.append(element("small", item.width + " × " + item.height));
+                caption.append(element("span", item.displayName, {title: item.displayName}));
+                link.append(caption);
+            }
+            if (isHistory) {
+                const entry = element("div", "", {class: "vistara-history-entry"});
+                entry.append(element("strong", item.displayName),
+                    element("span", stars(item.previous_rating) + " → " + stars(item.rating), {class: "vistara-rating-value"}),
+                    element("time", time(item.at)));
+                link.append(entry);
+            } else if (isMine) {
+                const rating = element("span", item.rating ? stars(item.rating) : "", {class: "vistara-rating-value"});
+                const meta = element("small", item.rated_at && state.view === "rated" ? "评于 " + time(item.rated_at)
+                    : item.favorite_at ? "收藏于 " + time(item.favorite_at) : "");
+                const footer = element("div", "", {class: "vistara-mine-tile-footer"});
+                footer.append(element("strong", item.displayName), rating, meta);
+                link.append(footer);
+            }
+            if (item.event_id) link.dataset.eventId = item.event_id;
+            link.addEventListener("click", () => {
+                const mark = {offset: reply.offset, top: link.getBoundingClientRect().top};
+                Object.assign(ctx.state, {selectedAsset: item.id, selectedEntry: item.event_id, galleryAnchor: mark});
+                saveReturn(home, mark, item.event_id);
+            });
+            if (ctx.state.selectedAsset === item.id && (!ctx.state.selectedEntry || item.event_id === ctx.state.selectedEntry)) {
+                selected = link;
+                link.dataset.current = "true";
+                link.setAttribute("aria-current", "true");
+            }
+            batch.append(link);
+            viewportThumbnails.observe(img);
+        }
+        return selected;
+    }
+
+    let firstOffset = 0;
+    let batchSize = 42;
+    async function readContinuation(state, current) {
+        for (const delay of [250, 750, null]) {
+            if (!current()) return null;
+            try {
+                return await get("pvi/library-items", {state: JSON.stringify(state)});
+            } catch (error) {
+                if (!current()) return null;
+                if (delay === null || ![429, 502, 503, 504].includes(error.status)) throw error;
+                await new Promise(resolve => setTimeout(resolve, delay));
+            }
+        }
+        return null;
+    }
+
+    const above = new IntersectionObserver(entries => {
+        if (entries.some(e => e.isIntersecting)) loadEarlier();
+    }, {rootMargin: "120px"});
+    function armEarlier() {
+        earlier.hidden = firstOffset <= 0;
+        if (!earlier.hidden && !restoring) above.observe(earlier);
+    }
+    async function loadEarlier() {
+        if (earlier.hidden || earlier.disabled || !layout.isConnected) return;
+        above.unobserve(earlier);
+        earlier.disabled = true;
+        const revision = resultsRevision;
+        try {
+            const offset = Math.max(0, firstOffset - batchSize);
+            const current = () => layout.isConnected && revision === resultsRevision;
+            const reply = await readContinuation(Object.assign({}, state,
+                {offset, browse_version: browseView && browseView.version}), current);
+            if (!reply || !current()) return;
+            if (reply.offset !== offset) { refreshStaleView(); return; }
+            const edge = results.firstElementChild;
+            const y = edge.getBoundingClientRect().top;
+            appendTiles(reply, true);
+            firstOffset = offset;
+            armEarlier();
+            window.scrollBy(0, edge.getBoundingClientRect().top - y);
+        } catch (error) {
+            if (revision !== resultsRevision || !layout.isConnected) return;
+            if (error.response && error.response.code === "HOME_VIEW_STALE") refreshStaleView();
+            else earlier.textContent = "加载失败，点击重试";
+        } finally { if (revision === resultsRevision) earlier.disabled = false; }
+    }
+
+    let nextOffset = 0;
+    let total = 0;
+    let busy = false;
+    const observer = new IntersectionObserver(entries => {
+        if (entries.some(entry => entry.isIntersecting)) loadMore();
+    }, {rootMargin: "240px"});
+    function armMore() {
+        more.hidden = nextOffset >= total;
+        observer.unobserve(more);
+        const lastSection = grouping && results.lastElementChild;
+        const collapsedTail = lastSection && lastSection.querySelector(".vistara-gallery-group-images[hidden]");
+        if (!more.hidden && (!collapsedTail || foldedPages < 8) && layout.isConnected && !restoring) observer.observe(more);
+    }
+    async function loadMore() {
+        if (more.hidden || busy || !layout.isConnected) return;
+        const revision = resultsRevision;
+        const current = () => layout.isConnected && revision === resultsRevision;
+        observer.unobserve(more);
+        busy = true;
+        more.disabled = true;
+        more.textContent = "正在加载…";
+        try {
+            const continuation = Object.assign({}, state, {offset: nextOffset,
+                browse_version: browseView && browseView.version});
+            const reply = await readContinuation(continuation, current);
+            if (!reply || !current()) return;
+            if (reply.offset !== nextOffset) { refreshStaleView(); return; }
+            const prior = results.lastElementChild;
+            appendTiles(reply);
+            const last = results.lastElementChild;
+            foldedPages = grouping && last && prior === last && last.querySelector(".vistara-gallery-group-images[hidden]")
+                ? foldedPages + 1 : 0;
+            total = reply.total_count;
+            nextOffset = reply.items.length ? reply.offset + reply.limit : total;
+            more.textContent = "继续加载图片";
+            armMore();
+        } catch (error) {
+            if (!current()) return;
+            if (error.response && error.response.code === "HOME_VIEW_STALE") refreshStaleView();
+            else more.textContent = "加载失败，点击重试";
+        } finally {
+            if (current()) { busy = false; more.disabled = false; }
+        }
+    }
     function refreshResults() {
+        if (!layout.isConnected) return;
+        above.unobserve(earlier);
+        earlier.hidden = true;
+        earlier.disabled = false;
+        observer.unobserve(more);
+        busy = false;
+        more.disabled = false;
+        more.hidden = true;
+        more.textContent = "继续加载图片";
         clearTimeout(viewTimer);
         const revision = ++resultsRevision;
         const current = () => layout.isConnected && revision === resultsRevision;
@@ -341,55 +948,74 @@ function render(ctx) {
         }
         load().then(reply => {
         if (!reply || !current()) return;
-        results.replaceChildren();
-        pager.replaceChildren();
+        resetBatches();
+        restoring = Boolean(anchor);
         state.offset = reply.offset;
         browseView = reply.home_view;
         if (reply.library_name) {
-            location.textContent = "位置：" + reply.library_name + (state.directory ? " / " + state.directory : "")
-                + (state.recursive ? " · 包含子目录" : " · 仅当前目录");
+            location.textContent = reply.library_name + (state.directory ? " / " + state.directory : "");
+            location.title = location.textContent + (state.recursive ? " · 包含子目录" : " · 仅当前目录");
         }
-        status.textContent = (state.tab === "mine" ? views[state.view || "favorites"] + " · " : "")
-            + reply.total_count + (state.tab === "mine" && state.view === "history" ? " 条记录" : " 张匹配")
+        if (updateMine) updateMine(reply);
+        status.textContent = reply.total_count + (isHistory ? " 条记录" : isMine ? " 张" : " 张匹配")
             + (browseView && browseView.updating ? " · 图库正在更新" : "");
-        const page = offset => go({offset, browse_version: browseView && browseView.version});
-        const previous = button("上一页", () => page(reply.offset - reply.limit));
-        const next = button("下一页", () => page(reply.offset + reply.limit));
-        previous.disabled = reply.offset === 0;
-        next.disabled = reply.offset + reply.limit >= reply.total_count;
-        pager.append(previous, element("span", "第 " + (reply.offset / reply.limit + 1) + " 页"), next);
-        const home = JSON.stringify(state);
-        let selected;
-        for (const item of reply.items) {
-            const link = element("a", "", {class: "pvi-library-tile", "data-asset-id": item.id,
-                "data-home": home,
-                href: uri.formatClientLink("post", item.id, {home, source: state.source})});
-            const img = element("img", "", {src: item.thumbnailUrl, alt: "", loading: "lazy"});
-            const title = element("span", item.displayName, {title: item.displayName});
-            link.append(img, title);
-            if (state.tab === "mine") {
-                const text = state.view === "history" ? stars(item.previous_rating) + " → " + stars(item.rating) + " · " + time(item.at)
-                    : state.view === "rated" ? stars(item.rating) + " · " + time(item.rated_at)
-                    : "收藏于 " + time(item.favorite_at);
-                link.append(element("small", text));
-            }
-            if (item.event_id) link.dataset.eventId = item.event_id;
-            link.addEventListener("click", () => {
-                sessionStorage.setItem("pvi-library-return:" + home, JSON.stringify({y: window.scrollY, entry: item.event_id}));
-            });
-            if (ctx.state.selectedAsset === item.id && (!ctx.state.selectedEntry || item.event_id === ctx.state.selectedEntry)) {
-                selected = link;
-                link.dataset.current = "true";
-                link.setAttribute("aria-current", "true");
-            }
-            results.append(link);
+        firstOffset = reply.offset;
+        batchSize = reply.limit;
+        const selected = appendTiles(reply);
+        if (!reply.total_count && isMine) results.replaceChildren(mine.empty(state));
+        else if (!reply.total_count) {
+            const empty = element("div", "", {class: "vistara-empty"});
+            empty.append(icon("picture-o"), element("h2", "没有匹配的图片"),
+                element("p", "试试调整搜索条件或切换浏览范围。"));
+            results.replaceChildren(empty);
         }
-        requestAnimationFrame(() => {
-            if (!layout.isConnected) return;
-            window.scrollTo(0, ctx.state.scrollY || 0);
-            if (selected) selected.focus({preventScroll: true});
-        });
-        if (browseView) {
+        nextOffset = reply.offset + reply.limit;
+        total = reply.total_count;
+        armMore();
+        async function restorePosition() {
+            if (selected && anchor) {
+                if (firstOffset > 0) {
+                    earlier.hidden = false;
+                    await loadEarlier();
+                }
+                if (current() && nextOffset < total) await loadMore();
+            }
+            requestAnimationFrame(() => {
+                if (!current()) return;
+                if (selected && anchor) {
+                    // Resolve the intrinsic heights before using a viewport-relative anchor.
+                    for (const batch of results.children) batch.style.contentVisibility = "visible";
+                    restoreAnchor(selected, anchor.top);
+                    selected.focus({preventScroll: true});
+                    requestAnimationFrame(() => {
+                        if (!current()) return;
+                        for (const batch of results.children) batch.style.contentVisibility = "";
+                        restoreAnchor(selected, anchor.top);
+                        restoring = false;
+                        watchBatches();
+                        armMore();
+                        // Ignore the scroll events generated by restoration itself.
+                        setTimeout(() => {
+                            if (current()) armEarlier();
+                        }, 450);
+                    });
+                } else {
+                    window.scrollTo(0, ctx.state.scrollY || 0);
+                    if (selected) {
+                        selected.scrollIntoView({block: "nearest"});
+                        selected.focus({preventScroll: true});
+                    }
+                    restoring = false;
+                    watchBatches();
+                    armMore();
+                    armEarlier();
+                }
+            });
+        }
+        restorePosition();
+        if (browseView && browseView.warming && !state.offset && !anchor) {
+            viewTimer = setTimeout(refreshResults, 250);
+        } else if (browseView) {
             const version = browseView.version;
             const check = async () => {
                 if (!current()) return;
@@ -411,10 +1037,18 @@ function render(ctx) {
             refreshStaleView();
             return;
         }
-        results.replaceChildren();pager.replaceChildren();status.textContent=error.message;
+        resetBatches();status.textContent=error.message;
     });
     }
     layout.addEventListener("pvi-words-changed",refreshResults);
+    require("./util/views.js").monitorNodeRemoval(layout, () => {
+        viewportBatches.disconnect();
+        above.disconnect();
+        observer.disconnect();
+        clearTimeout(viewTimer);
+        batches.clear();
+        mounted.clear();
+    });
     refreshResults();
 }
 
@@ -422,4 +1056,4 @@ function register(appRouter) {
     appRouter.enter([], render);
 }
 
-module.exports = {register, returnFromDetail};
+module.exports = {galleryOrdering, gallerySections, register, returnFromDetail};

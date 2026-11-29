@@ -4,11 +4,13 @@
 
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from PIL import Image
 from sqlalchemy import text
 from test_auto_tags import queue as queue_tags
@@ -401,3 +403,173 @@ def test_remove_previously_disabled_collection(container, client, source):
     assert not client.get("/api/libraries").json()["items"]
     assert (source / "blue.png").is_file()
     assert add(client, source)["library_id"] != library
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 reader denies delete sharing")
+def test_catalog_compaction_preserves_published_thumbnail_when_png_is_open(container, client, tmp_path):
+    from pvi_core.platform.adapters.prediction_maintenance import compact_thumbnails
+
+    root = tmp_path / "shared-reader"
+    root.mkdir()
+    original = root / "solid.png"
+    Image.new("RGB", (512, 512), "blue").save(original)
+    info = container.assets.inspect(original, root, warm_display=False, defer_thumbnail=True)
+    thumbnails = container.settings.data_dir / "thumbnails"
+    old_png = thumbnails / info.thumbnail_ref
+    receipt = add(client, root)
+
+    with old_png.open("rb") as reader:
+        result = scan(container, client, receipt)
+        checkpoint = result["scan"]["checkpoint"]
+        assert checkpoint["thumbnails_compacted"] == 1
+        assert checkpoint["thumbnail_cleanup_pending"] == 1
+        assert reader.read(8) == bytes.fromhex("89504e470d0a1a0a")
+        asset_id, ref = catalog(container, "SELECT asset_id,thumbnail_ref FROM assets")[0]
+        assert ref.endswith(".webp")
+        with Image.open(thumbnails / ref) as converted, Image.open(old_png) as original_thumb:
+            assert converted.convert("RGBA").tobytes() == original_thumb.convert("RGBA").tobytes()
+        assert client.get("/api/assets/" + asset_id + "/thumbnail").status_code == 200
+
+    cleanup = compact_thumbnails(container.store, container.settings.data_dir, job_id=receipt["job_id"])
+    assert cleanup["converted"] == cleanup["cleanup_pending"] == 0
+    assert not old_png.exists()
+    assert (thumbnails / ref).is_file()
+
+
+def test_rescan_reuses_compacted_thumbnail_only_when_source_hash_matches(container, client, tmp_path, monkeypatch):
+    root = tmp_path / "rescan-compact"
+    root.mkdir()
+    original = root / "image.png"
+    def write_same_length(color):
+        Image.new("RGB", (512, 512), color).save(original)
+        original.write_bytes(original.read_bytes().ljust(2048, b"\0"))
+
+    write_same_length("blue")
+    receipt = add(client, root)
+    scan(container, client, receipt)
+    original_stat = original.stat()
+    asset, ref = catalog(container, "SELECT asset_id,thumbnail_ref FROM assets")[0]
+    assert ref.endswith(".webp")
+
+    inspected = []
+    inspect_bytes = container.assets.files.inspect_bytes
+
+    def track_decode(*args, **kwargs):
+        inspected.append(True)
+        return inspect_bytes(*args, **kwargs)
+
+    monkeypatch.setattr(container.assets.files, "inspect_bytes", track_decode)
+    selection = {"action": "rescan", "library_id": receipt["library_id"]}
+    unchanged = scan(container, client, confirm(client, selection).json())
+    assert unchanged["scan"]["checkpoint"]["thumbnails_compacted"] == 0
+    assert not inspected
+    assert by_file(container)["image.png"] == asset
+
+    write_same_length("red")
+    os.utime(original, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    assert original.stat().st_size == original_stat.st_size
+    replacement = scan(container, client, confirm(client, selection).json())
+    assert replacement["scan"]["checkpoint"]["thumbnails_compacted"] == 1
+    assert inspected == [True]
+    assert by_file(container)["image.png"] != asset
+
+
+def test_browser_thumbnail_checks_session_and_current_visibility(container, client, source):
+    from fastapi.testclient import TestClient
+    from services.api.app import create_app
+
+    receipt = add(client, source)
+    scan(container, client, receipt)
+    aid = by_file(container)["blue.png"]
+    origin = f"http://127.0.0.1:{container.settings.api.port}"
+    with TestClient(create_app(container, "test-local-token"), base_url=origin) as browser:
+        media = f"/media/{aid}/thumbnail"
+        assert browser.get(media).status_code == 401
+        assert browser.post(
+            "/ui-session", headers={"Authorization": "Bearer test-local-token", "Origin": origin}
+        ).status_code == 204
+        thumbnail = browser.get(media)
+        assert thumbnail.status_code == 200
+        assert thumbnail.headers["Cache-Control"] == "no-store"
+        assert thumbnail.headers["Content-Type"] in {"image/png", "image/webp"}
+        with container.store.write() as tx:
+            tx.connection.execute(text("UPDATE asset_visibility SET hidden=1 WHERE asset_id=:a"), {"a": aid})
+        assert browser.get(media).status_code == 404
+
+
+@pytest.mark.parametrize("legacy_keys", [False, True])
+def test_retry_only_opens_failed_originals(container, client, tmp_path, monkeypatch, legacy_keys):
+    root = tmp_path / "retry"
+    root.mkdir()
+    for filename, color in (("ok.png", "blue"), ("retry.png", "red")):
+        Image.new("RGB", (64, 64), color).save(root / filename)
+    (root / "skip.txt").write_text("skip", encoding="utf-8")
+    receipt = add(client, root)
+    if legacy_keys:
+        with container.store.write() as tx:
+            payload = container.jobs.get(tx, receipt["job_id"])["payload"]
+            payload.pop("scan_path_keys")
+            tx.connection.execute(text("UPDATE jobs SET payload_json=:p WHERE job_id=:j"),
+                                  {"p": json.dumps(payload), "j": receipt["job_id"]})
+
+    real_inspect = container.assets.inspect
+    calls = []
+    fail = True
+
+    def inspect(path, *args, **kwargs):
+        calls.append(path.name)
+        if fail and path.name == "retry.png":
+            raise PVIError("PIXEL_LIMIT_EXCEEDED", "test limit", 422)
+        return real_inspect(path, *args, **kwargs)
+
+    monkeypatch.setattr(container.assets, "inspect", inspect)
+    run_worker(container, once=True)
+    before = catalog(container, "SELECT normalized_path,asset_id,revision,last_seen_scan FROM asset_files "
+                                    "WHERE status='AVAILABLE'")
+    assert len(before) == 1
+    fail = False
+    calls.clear()
+    if not legacy_keys:
+        def forbidden(*args):
+            pytest.fail("completed retry with stored paths walked the directory")
+        monkeypatch.setattr(container.assets, "walk", forbidden)
+    result = post(client, BASE + "/" + receipt["operation_id"] + "/retry", {"job_id": receipt["job_id"]})
+    assert result.status_code == 200, result.text
+    verified = scan(container, client, receipt)["scan"]["checkpoint"]
+    assert calls == ["retry.png"]
+    assert (verified["processed"], verified["succeeded"], verified["failed"], verified["skipped"]) == (3, 2, 0, 1)
+    assert (verified["retry_reused"], verified["retry_attempted"]) == (2, 1)
+    assert before[0] in catalog(container, "SELECT normalized_path,asset_id,revision,last_seen_scan "
+                                           "FROM asset_files WHERE status='AVAILABLE'")
+
+
+def test_interrupted_retry_skips_completed_and_finishes_unprocessed_files(container, client, tmp_path, monkeypatch):
+    root = tmp_path / "interrupted"
+    root.mkdir()
+    for filename, color in (("done.png", "red"), ("failed.png", "green"), ("pending.png", "blue")):
+        Image.new("RGB", (48, 32), color).save(root / filename)
+    receipt = add(client, root)
+    parent = container.jobs.claim("interrupted")
+    identity, token = parent["job_id"], parent["lease_token"]
+    info = container.assets.inspect(root / "done.png", root, warm_display=False, defer_thumbnail=True)
+    with container.store.write() as tx:
+        asset = container.assets.record(tx, parent["library_id"], root / "done.png", info, token)
+        container.jobs.item(tx, identity, token, "SCANPATH:done.png", "SUCCEEDED", asset_id=asset)
+        container.jobs.item(tx, identity, token, "SCANPATH:failed.png", "FAILED", "IMAGE_DECODE_FAILED")
+        container.jobs.checkpoint(tx, identity, token,
+                                  {"total": 3, "processed": 2, "succeeded": 1, "failed": 1, "skipped": 0})
+        container.jobs.finish(tx, identity, token, "CANCELLED")
+
+    inspect = container.assets.inspect
+    visited = []
+    def watch(path, *args, **kwargs):
+        visited.append(path.name)
+        return inspect(path, *args, **kwargs)
+
+    monkeypatch.setattr(container.assets, "inspect", watch)
+    retry = post(client, BASE + "/" + receipt["operation_id"] + "/retry", {"job_id": identity})
+    assert retry.status_code == 200
+    checkpoint = scan(container, client, receipt)["scan"]["checkpoint"]
+    assert sorted(visited) == ["failed.png", "pending.png"]
+    assert (checkpoint["retry_reused"], checkpoint["retry_attempted"], checkpoint["succeeded"]) == (1, 2, 3)
+    assert catalog(container, "SELECT status FROM asset_files WHERE asset_id=:id", id=asset) == [("AVAILABLE",)]

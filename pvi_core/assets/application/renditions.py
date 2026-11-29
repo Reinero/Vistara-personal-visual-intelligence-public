@@ -109,15 +109,15 @@ class RenditionPreparation:
                 binding = self.validate(tx, payload)
             # Physical copy identity is checked outside the DB transaction, including
             # the publication boundaries. Never silently substitute another copy.
-            self.assets.navigation_content(binding)
+            self.assets.verify_navigation_source(binding)
 
         try:
             guard()
             with self.store.read() as tx:
                 binding = self.validate(tx, payload)
-            raw = self.assets.navigation_content(binding)
-            guard()
-            result = self.assets.generate_rendition(raw, payload["asset_sha256"], payload["recipe_id"], guard)
+            with self.assets.navigation_source(binding) as raw:
+                guard()
+                result = self.assets.generate_rendition(raw, payload["asset_sha256"], payload["recipe_id"], guard)
             guard()
             with self.store.write() as tx:
                 live = self.jobs.get(tx, job["job_id"])

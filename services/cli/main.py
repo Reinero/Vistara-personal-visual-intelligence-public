@@ -302,7 +302,7 @@ def start(config: Path | None = typer.Option(None)):
         )
         server = uvicorn.Server(
             uvicorn.Config(
-                create_app(c, token),
+                create_app(c, token, request_shutdown=stop_file.touch),
                 host=settings.api.host,
                 port=settings.api.port,
                 access_log=False,
@@ -416,24 +416,80 @@ def prediction_storage(
 ):
     """Switch complete prediction payloads between pack and loose storage while offline."""
     from pvi_core.kernel.types import now
-    from pvi_core.platform.adapters.prediction_maintenance import pack_predictions, unpack_predictions
+    from pvi_core.platform.adapters.prediction_maintenance import pack_predictions, reclaim_packed_sources, unpack_predictions
     from services.desktop.runtime_controller import offline
 
-    if action not in {"pack", "unpack"}:
-        raise typer.BadParameter("Use pack or unpack")
+    if action not in {"pack", "compact", "unpack"}:
+        raise typer.BadParameter("Use pack, compact or unpack")
     settings = load_settings(config)
     target = settings.data_dir.parent / "PVI-backups" / (now().replace(":", "-") + "-" + uid()[:8])
     with offline(settings):
         store = maintenance_store(settings)
         try:
             maintenance().backup(store, settings.data_dir, target, locked=True)
-            if action == "pack":
+            if action in {"pack", "compact"}:
                 result = pack_predictions(store, settings.data_dir, shard_mib)
+                if action == "compact":
+                    result.update(reclaim_packed_sources(store, settings.data_dir))
             else:
                 result = unpack_predictions(store, settings.data_dir)
             output(result | {"backup": str(target)})
         finally:
             store.engine.dispose()
+
+
+@artifacts_app.command("compact-thumbnails")
+def compact_thumbnail_storage(config: Path | None = typer.Option(None)):
+    """Back up the offline catalog and losslessly compact existing generated thumbnails."""
+    from pvi_core.kernel.types import now
+    from pvi_core.platform.adapters.prediction_maintenance import compact_thumbnails
+    from services.desktop.runtime_controller import offline
+
+    settings = load_settings(config)
+    target = settings.data_dir.parent / "PVI-backups" / (now().replace(":", "-") + "-" + uid()[:8])
+    with offline(settings):
+        store = maintenance_store(settings)
+        try:
+            maintenance().backup(store, settings.data_dir, target, locked=True)
+            output(compact_thumbnails(store, settings.data_dir) | {"backup": str(target)})
+        finally:
+            store.engine.dispose()
+
+
+@artifacts_app.command("source-storage")
+def source_storage(action: str = typer.Argument("preview"), config: Path | None = typer.Option(None)):
+    """Inspect or reclaim superseded standalone source generations while offline."""
+    import shutil
+
+    from pvi_core.kernel.types import now
+    from pvi_core.platform.adapters.source_storage import enable_incremental_reclaim, reclaim_reusable_pages
+    from services.desktop.runtime_controller import offline
+
+    if action not in {"preview", "reclaim"}:
+        raise typer.BadParameter("Use preview or reclaim")
+    settings = load_settings(config)
+    with offline(settings):
+        container = build(settings)
+        try:
+            with container.store.read() as tx:
+                if action == "preview":
+                    output(container.source_sets.pub.retired_publications(tx))
+                    return
+                if tx.connection.exec_driver_sql("PRAGMA auto_vacuum").scalar_one() != 2:
+                    container.source_sets.pub.retired_publications(tx)
+            target = settings.data_dir.parent / "PVI-backups" / (now().replace(":", "-") + "-" + uid()[:8])
+            transaction_reserve = 512 * 1024**2
+            minimum_before_backup = container.store.path.stat().st_size + transaction_reserve
+            if shutil.disk_usage(settings.data_dir).free < minimum_before_backup:
+                raise PVIError("DISK_FULL", "来源回收需要备份和事务余量。", 409)
+            maintenance().backup(container.store, settings.data_dir, target, locked=True)
+            if shutil.disk_usage(settings.data_dir).free < transaction_reserve:
+                raise PVIError("DISK_FULL", "已完成备份，但剩余空间不足以回收。", 409)
+            converted = enable_incremental_reclaim(container.store)
+            result = reclaim_reusable_pages(container)
+            output(result | {"backup": str(target), "database_rewritten": converted})
+        finally:
+            container.store.engine.dispose()
 
 
 @artifacts_app.command("gc")

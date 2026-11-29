@@ -4,7 +4,6 @@ const api = require("./api.js");
 const router = require("./router.js");
 const uri = require("./util/uri.js");
 const topNavigation = require("./models/top_navigation.js");
-const settings = require("./models/settings.js");
 
 const scopes = { any: "任一活动来源", wd: "仅 WD", pixai: "仅 PixAI", all: "共同支持" };
 const modelNames = { wd: "WD", pixai: "PixAI" };
@@ -247,18 +246,176 @@ function sidebar(host, parameters, {assetId, projection, alias} = {}) {
     load();
 }
 
+// Detail-only presentation groups from the visual prototype. Published taxonomy stays intact.
+const detailFacets = {
+    char: new Set("1girl solo looking_at_viewer long_hair holding holding_weapon standing closed_mouth black_hair pointy_ears dark_elf purple_eyes elf upper_body expressionless".split(" ")),
+    gear: new Set("weapon armor shoulder_armor pauldrons breastplate gauntlets sword dress shield gloves crown cape gold_trim black_armor tiara gem plate_armor warhammer_knight".split(" ")),
+    env: new Set("outdoors sky cloud cloudy_sky fantasy dark_background dramatic_lighting night_sky castle mist epic_composition".split(" ")),
+};
+
+function renderDetailTags(host, rows, parameters) {
+    const groups = {char:[], gear:[], env:[], artist:[], copyright:[], general:[], meta:[], rating:[], unknown:[]};
+    const labels = {char:"角色与姿态", gear:"装备与服饰", env:"环境与氛围"};
+    for (const row of rows) {
+        const facet = Object.keys(detailFacets).find(key => detailFacets[key].has(row.raw_tag));
+        const category = facet || (row.category === "character" ? "char" : row.category);
+        (groups[category] || groups.unknown).push(row);
+    }
+    for (const [key, members] of Object.entries(groups)) {
+        if (!members.length) continue;
+        const title = labels[key] || categories[key] || "未分类";
+        const group = element("section", "", {class:"vistara-tag-group", "data-facet":key});
+        const heading = element("h3", title);
+        heading.append(element("span", members.length));
+        const list = element("ul", "", {"aria-label":title});
+        for (const row of members) {
+            const item = element("li", "", {"data-raw-tag":row.raw_tag});
+            const tag = button("", () => applyTerm(parameters, {field:row.field, value:row.value}, "new"), "搜索 "+row.raw_tag);
+            tag.title = [row.name, ...row.aliases, row.support].filter(Boolean).join(" · ");
+            tag.append(element("span", row.raw_tag), element("small", String(row.count)));
+            item.append(tag);
+            list.append(item);
+        }
+        group.append(heading, list);
+        host.append(group);
+    }
+}
+
+function detailTags(host, parameters, assetId, projection) {
+    const panel = element("section", "", {class: "vistara-inspector-card vistara-detail-tags", "aria-label": "当前图片标签"});
+    const heading = element("header");
+    const title = element("h2", "标签");
+    const count = element("span", "", {class:"vistara-detail-badge"});
+    const copy = button("复制", copyTags, "复制标签");
+    const {icon} = require("./vistara_shell.js");
+    copy.prepend(icon("copy"));
+    const label = element("div", "", {class:"vistara-detail-tag-title"});
+    label.append(title, count);
+    const model = select("标签来源", scopes, parameters.source || "any");
+    const search = element("input", "", {type: "search", placeholder: "实时过滤当前图片标签…", "aria-label": "查找当前图标签", maxlength: "128"});
+    const controls = element("div", "", {class: "vistara-detail-tag-controls"});
+    const list = element("div", "", {class: "vistara-tag-results vistara-tag-pills"});
+    const pills = button("胶囊", () => renderMode(true));
+    const table = button("列表", () => renderMode(false));
+    const status = element("small", "", {role: "status"});
+    const more = button("继续加载标签", () => load(cursor));
+    const sourceTools = element("div", "", {class:"vistara-detail-tag-source"});
+    const sourceText = element("small");
+    const other = button("其他来源", () => {
+        model.wrapper.hidden = !model.wrapper.hidden;
+        other.setAttribute("aria-expanded", String(!model.wrapper.hidden));
+        if (!model.wrapper.hidden) model.input.focus();
+    });
+    other.setAttribute("aria-expanded", "false");
+    other.prepend(icon("angle-right"));
+    sourceTools.append(sourceText, other);
+    model.wrapper.hidden = true;
+    const switcher = element("div", "", {class:"vistara-tag-toggle", role:"group", "aria-label":"标签显示方式"});
+    switcher.append(pills, table);
+    controls.append(switcher, copy);
+    heading.append(label, controls);
+    const inputRow = element("label", "", {class:"vistara-detail-tag-search"});
+    inputRow.append(icon("search"), search);
+    let cursor, revision = 0, pending, composing = false, rows = [], busy = false;
+    panel.append(heading, sourceTools, model.wrapper, inputRow, status, list, more);
+    host.append(panel);
+    function renderMode(value) {
+        list.classList.toggle("vistara-tag-pills", value);
+        pills.setAttribute("aria-pressed", String(value));
+        table.setAttribute("aria-pressed", String(!value));
+        sessionStorage.setItem("pvi-detail-tag-view", value ? "pills" : "list");
+    }
+    renderMode(sessionStorage.getItem("pvi-detail-tag-view") !== "list");
+    function read(query, at, source) {
+        return get("pvi/tag-index", {source, q:query, cursor:at, asset_id:assetId, projection});
+    }
+    async function load(at) {
+        if (at && busy) return;
+        const attempt = ++revision;
+        const source = model.input.value;
+        sourceText.textContent = "数字为全库命中 · " + scopes[source];
+        if (!at) { rows = []; list.replaceChildren(); cursor = null; }
+        busy = true;
+        more.hidden = true;
+        status.textContent = at ? "" : "正在读取标签…";
+        try {
+            const result = await read(search.value.trim(), at, source);
+            if (!panel.isConnected || attempt !== revision) return;
+            count.textContent = result.asset_tag_count;
+            rows.push(...result.items.map(row=>Object.assign({}, row, {
+                support:row.source_ids.map(id=>modelNames[result.models[id]] || result.models[id] || id).join(" · "),
+            })));
+            list.replaceChildren();
+            const target = Object.assign({}, parameters, {source});
+            if (parameters.home) {
+                target.home = JSON.stringify(Object.assign(JSON.parse(parameters.home), {source}));
+            }
+            renderDetailTags(list, rows, target);
+            status.textContent = rows.length ? "" : "没有匹配的发布标签";
+            cursor = result.next_cursor;
+            more.hidden = !cursor;
+        } catch (error) {
+            if (attempt === revision) {
+                status.textContent = error.message;
+                more.hidden = !cursor;
+            }
+        } finally {
+            if (attempt === revision) busy = false;
+        }
+    }
+    const observer = new IntersectionObserver(entries => {
+        if (cursor && entries.some(entry => entry.isIntersecting)) load(cursor);
+    }, {root:host, rootMargin:"160px"});
+    observer.observe(more);
+    require("./util/views.js").monitorNodeRemoval(panel, () => observer.disconnect());
+    async function copyTags() {
+        copy.disabled = true;
+        const source = model.input.value, names = new Set(), cursors = new Set();
+        try {
+            let at;
+            do {
+                const result = await read("", at, source);
+                if (!panel.isConnected) return;
+                for (const row of result.items) names.add(row.raw_tag);
+                at = result.next_cursor;
+                if (at && cursors.has(at)) throw new Error("标签分页已变化，请重试。");
+                if (at) cursors.add(at);
+            } while (at);
+            if (!names.size) { status.textContent = "当前来源没有可复制的标签"; return; }
+            await navigator.clipboard.writeText([...names].join(", "));
+            status.textContent = "已复制 " + names.size + " 个标签";
+        } catch (error) { status.textContent = error.message; }
+        finally { copy.disabled = false; }
+    }
+    function schedule() {
+        clearTimeout(pending);
+        if (!composing) pending = setTimeout(() => { if (panel.isConnected) load(); }, 180);
+    }
+    search.addEventListener("input", schedule);
+    search.addEventListener("compositionstart", () => { composing = true; clearTimeout(pending); });
+    search.addEventListener("compositionend", () => { composing = false; schedule(); });
+    model.input.addEventListener("change", () => { clearTimeout(pending); load(); });
+    load();
+    return panel;
+}
+
 function feedback(host, assetId) {
-    const panel = element("section", "", {class: "pvi-feedback", "aria-label": "图片个人状态"});
-    const actions = element("div", "", {class: "pvi-feedback-actions"});
+    const panel = element("section", "", {class: "vistara-detail-feedback vistara-inspector-card", "aria-label": "图片个人状态"});
+    const actions = element("div", "", {class: "vistara-feedback-actions"});
     const status = element("small", "正在读取个人状态…", {role: "status"});
     let state = null;
     const stars = [1, 2, 3, 4, 5].map(value => button("☆", () => save({rating: value}), value + " 星"));
     const clear = button("清除", () => save({rating: null}), "清除评分");
     const favorite = button("♡", () => save({favorite: !state.favorite}), "收藏图片");
-    for (const star of stars) star.className = "pvi-star";
-    favorite.className = "pvi-heart";
-    actions.append(...stars, favorite, clear);
-    panel.append(actions, status);
+    for (const star of stars) star.className = "vistara-rating-star";
+    favorite.className = "vistara-rating-favorite";
+    const rating = element("div", "", {class:"vistara-rating-stars", role:"group", "aria-label":"评分"});
+    rating.append(...stars);
+    actions.append(rating, clear, favorite);
+    const heading = element("header");
+    const score = element("span", "未评分", {class: "vistara-tag-count"});
+    heading.append(element("h2", "评分与收藏"), score);
+    panel.append(heading, actions, status, require("./vistara_mine.js").assignControl(assetId));
     host.append(panel);
     const controls = [...stars, favorite, clear];
     const path = "pvi/feedback/" + assetId;
@@ -266,12 +423,15 @@ function feedback(host, assetId) {
         for (const control of controls) control.disabled = !state;
         if (!state) return;
         for (const [index, star] of stars.entries()) {
-            star.textContent = state.rating >= index + 1 ? "★" : "☆";
+            star.textContent = "★";
+            star.classList.toggle("is-rated", state.rating >= index + 1);
             star.setAttribute("aria-pressed", String(state.rating === index + 1));
         }
+        clear.hidden = state.rating === null;
         clear.disabled = state.rating === null;
+        score.textContent = state.rating ? state.rating + " / 5" : "未评分";
         const label = state.favorite ? "取消收藏" : "收藏图片";
-        favorite.textContent = state.favorite ? "♥ 1" : "♡ 0";
+        favorite.textContent = state.favorite ? "♥ 1 喜欢" : "♡ 0 喜欢";
         favorite.setAttribute("aria-pressed", String(state.favorite));
         favorite.setAttribute("aria-label", label);
         favorite.title = label;
@@ -309,12 +469,13 @@ function feedback(host, assetId) {
     load();
 }
 
-function postTags(host, parameters, assetId, projection) {
+function postTags(host, parameters, assetId, projection, metadata) {
     feedback(host, assetId);
-    sidebar(host, parameters, {assetId, projection});
+    host.append(metadata);
+    const tagsPanel = detailTags(host, parameters, assetId, projection);
     const panel = element("details", "", {class: "pvi-provenance", "aria-label": "逐模型发布标签"});
     panel.append(element("summary", "模型来源与分数"));
-    host.append(panel);
+    tagsPanel.append(panel);
     panel.addEventListener("toggle", () => {
         if (!panel.open || panel.dataset.loaded) return;
         panel.dataset.loaded = "true";
@@ -341,9 +502,10 @@ function postTags(host, parameters, assetId, projection) {
 function register(appRouter) {
     require("./pvi_fullscreen.js").register();
 
-    document.body.classList.toggle("darktheme", settings.get().darkTheme === true);
+    require("./vistara_shell.js").initialize();
     require("./pvi_tag_home.js").watchIngest();
     appRouter.enter(["setting"], () => require("./pvi_tag_home.js").setting());
+    appRouter.enter(["system"], ctx => require("./vistara_logs.js").render(ctx));
 
 }
 

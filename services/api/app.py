@@ -67,7 +67,7 @@ def public_job(job):
     return {k: v for k, v in job.items() if k not in {"lease_token", "lease_owner", "lease_until", "payload"}}
 
 
-def create_app(container, token: str):
+def create_app(container, token: str, *, request_shutdown=None):
     c = container
 
     def job_view(job):
@@ -122,7 +122,7 @@ def create_app(container, token: str):
             home_reads.close()
 
     app = FastAPI(
-        title="PVI", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+        title="Vistara-pvi", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
     )
     app.state.container = c
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
@@ -257,7 +257,7 @@ def create_app(container, token: str):
     from services.api.scoped_ingest import register_scoped_ingest
 
     register_scoped_ingest(app, c, mutate)
-    from services.api.local_browse import register_local_browse
+    from services.api.local_browse import gallery_thumbnail_bytes, register_local_browse
 
     home_reads = register_local_browse(app, c, mutate)
     from services.api.backend_readiness import register_backend_readiness
@@ -289,6 +289,9 @@ def create_app(container, token: str):
     def health():
         return {"status": "ok", "version": "0.1.0"}
 
+    from services.api.system_logs import register_system_logs
+    register_system_logs(app, c)
+
     @app.get("/api/runtime/status")
     def runtime_status():
         schema = c.store.schema_version()
@@ -301,7 +304,7 @@ def create_app(container, token: str):
                 "schema": schema,
                 "worker_online": online,
                 "web_client": "szurubooru",
-                "project_entry": "people-file-move-v1",
+                "project_entry": "vistara-source-checkpoints-v1",
                 "modules": c.settings.modules.model_dump(),
                 "config_digest": hashlib.sha256(c.settings.model_dump_json().encode()).hexdigest(),
                 "maintenance_mode": "OFFLINE_DESKTOP",
@@ -570,7 +573,17 @@ def create_app(container, token: str):
 
     @app.get("/api/assets/{asset_id}/thumbnail")
     def thumbnail(asset_id: str):
-        return Response(c.assets.thumbnail(asset_id), media_type="image/png")
+        raw = c.assets.thumbnail(asset_id)
+        if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+            # The public thumbnail API promises PNG to existing CLI/MCP consumers.
+            import io
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw)) as image:
+                output = io.BytesIO()
+                image.save(output, format="PNG", compress_level=1)
+                raw = output.getvalue()
+        return Response(raw, media_type="image/png")
 
     @app.get("/api/assets/{asset_id}/content")
     async def content(asset_id: str):
@@ -732,7 +745,10 @@ def create_app(container, token: str):
             }:
                 new = c.evaluation_workflows.retry(tx, previous)
             else:
-                new = c.workflows.queue(tx, previous["library_id"], True, job_id)
+                new = c.workflows.queue(
+                    tx, previous["library_id"], True, job_id,
+                    catalog_only=previous["payload"].get("catalog_only", False),
+                )
             return 202, {"job_id": new["job_id"], "state": new["state"], "retry_of": job_id}
 
         return mutate(request, action)
@@ -747,5 +763,8 @@ def create_app(container, token: str):
 
     from services.webui.delivery import DesktopFrontend
 
-    app.add_middleware(DesktopFrontend, port=c.settings.api.port, token=token)
+    app.add_middleware(
+        DesktopFrontend, port=c.settings.api.port, token=token, request_shutdown=request_shutdown,
+        read_thumbnail=lambda asset_id: gallery_thumbnail_bytes(c.assets, asset_id),
+    )
     return app

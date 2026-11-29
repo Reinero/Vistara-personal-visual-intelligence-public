@@ -4,10 +4,12 @@ import ctypes
 import hashlib
 import os
 import stat
+import tempfile
 import time
 from pathlib import Path
 
 from pvi_core.assets.adapters.files import has_link, path_key
+from pvi_core.assets.raster import INLINE_SOURCE_BYTES, DiskRaster
 from pvi_core.assets.scope_types import item_id
 from pvi_core.kernel.tag_types import canonical, require
 from pvi_core.kernel.types import PVIError
@@ -102,7 +104,7 @@ class ScopeFiles:
                 require(stat.S_ISREG(before.st_mode), "UNSUPPORTED_FILE")
                 require(before.st_size <= maximum, "FILE_TOO_LARGE")
                 digest, size = hashlib.sha256(), 0
-                chunks = [] if capture else None
+                chunks = [] if capture is True else None
                 while True:
                     check(0)
                     chunk = stream.read(min(1024 * 1024, maximum + 1 - size))
@@ -112,8 +114,10 @@ class ScopeFiles:
                     check(len(chunk))
                     require(size <= maximum, "FILE_TOO_LARGE")
                     digest.update(chunk)
-                    if capture:
+                    if chunks is not None:
                         chunks.append(chunk)
+                    elif capture:
+                        capture.write(chunk)
                 after = os.fstat(stream.fileno())
             current = path.stat()
 
@@ -135,14 +139,24 @@ class ScopeFiles:
                 "sha256": digest.hexdigest(),
                 "state": "HASHED_PENDING_DECODE",
             }
-            return (item, b"".join(chunks), after) if capture else item
+            return (item, b"".join(chunks) if chunks is not None else None, after) if capture else item
 
     def inspect_item(self, library, row, entry, check):
         root, root_id = self.root(library)
         require(root_id == row["root_identity"], "ROOT_POLICY_VIOLATION")
+        if entry["size"] > INLINE_SOURCE_BYTES:
+            with tempfile.TemporaryDirectory(prefix="pvi-scope-source-", dir=self.images.data_dir) as folder:
+                with (Path(folder) / "snapshot").open("xb") as output:
+                    return self.inspect_snapshot(row, entry, check, root, root_id, output)
+        return self.inspect_snapshot(row, entry, check, root, root_id, True)
+
+    def inspect_snapshot(self, row, entry, check, root, root_id, capture):
         item, raw, stat_info = self.hash_file(
-            root / entry["relative_path"], root, root_id, row["limits"]["max_bytes"], check, capture=True
+            root / entry["relative_path"], root, root_id, row["limits"]["max_bytes"], check, capture=capture
         )
+        if capture is not True:
+            capture.close()
+            raw = DiskRaster(Path(capture.name), stat_info.st_size, item["sha256"])
         require(
             all(item[key] == entry[key] for key in ("sha256", "size", "mtime_ns", "file_identity")),
             "FILE_CHANGED_SINCE_PREVIEW",

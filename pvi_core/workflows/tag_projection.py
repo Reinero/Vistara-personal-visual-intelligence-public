@@ -495,6 +495,9 @@ class TagProjectionWorkflows:
                 else {}
             ),
         }
+        if browse_filters and browse_filters.group_by == "people":
+            from pvi_core.people.catalog import gallery_revision
+            basis["people"] = gallery_revision(tx)
         signature = checksum(basis)
         match_context = self.g.match_context(data) if explanations or version != 3 else None
         from pvi_core.taxonomy.multi_source_query import expression_atoms
@@ -569,18 +572,21 @@ class TagProjectionWorkflows:
             if context.get("order_by_tags"):
                 views = [view["assets"] for view in data["source_views"].values()]
 
-                def tag_order(asset):
-                    aid = asset["asset_id"]
-                    labels = sorted(
-                        {
-                            tag["raw_tag"].casefold()
-                            for rows in views
-                            for tag in rows.get(aid, {}).get("predicted", [])
-                        }
-                    )
-                    return not labels, labels, aid
+                def tags_for(asset):
+                    return tuple(sorted({
+                        tag["raw_tag"].casefold()
+                        for rows in views
+                        for tag in rows.get(asset["asset_id"], {}).get("predicted", [])
+                    }))
 
-                allowed = sorted(allowed, key=tag_order)
+                explicit = next((key for key in browse_filters.sort_keys if key.startswith("tags_")), None) if browse_filters else None
+                decorated = [(asset, tags_for(asset)) for asset in allowed]
+                if explicit:
+                    decorated.sort(key=lambda pair: pair[1], reverse=explicit == "tags_desc")
+                    decorated.sort(key=lambda pair: (pair[0].get("tag_sort_rank", 0), not pair[1]))
+                else:
+                    decorated.sort(key=lambda pair: (not pair[1], pair[1], pair[0]["asset_id"]))
+                allowed = [asset for asset, _ in decorated]
             hits = []
             unknown = 0
             if version == 3:
@@ -618,15 +624,18 @@ class TagProjectionWorkflows:
                 except (ValueError, TypeError) as e:
                     raise PVIError("INVALID_CURSOR", "分页无效", 400) from e
             if navigation is not None:
-                from pvi_core.kernel.navigation import target_position
+                from pvi_core.kernel.navigation import film_window, target_position
 
                 position = next(
                     (i for i, a in enumerate(hits) if a["asset_id"] == navigation["current_asset_id"]), None
                 )
                 require(position is not None, "NAVIGATION_CURRENT_UNAVAILABLE")
                 target = target_position(position, len(hits), navigation["action"])
-                offset = max(0, target - 1)
-                limit = min(len(hits), target + 2) - offset
+                if navigation.get("filmstrip"):
+                    offset, limit = film_window(len(hits), target)
+                else:
+                    offset = max(0, target - 1)
+                    limit = min(len(hits), target + 2) - offset
             page = (
                 hits[offset : offset + limit]
                 if candidate_ids is None

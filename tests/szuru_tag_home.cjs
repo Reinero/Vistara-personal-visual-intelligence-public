@@ -10,7 +10,7 @@ const fs=require("node:fs"),path=require("node:path"),assert=require("node:asser
  p.on("pageerror",e=>console.log("client:",e.message));
  p.on("response",async r=>{if(r.url().endsWith("/workstation")&&r.status()>=400)console.log(r.request().postDataJSON().action,r.status(),(await r.json()).description);});
  await p.goto(url+"/#token="+token);
- await p.getByRole("link",{name:"Setting",exact:true}).click();
+ await p.getByRole("link",{name:"合集",exact:true}).click();
  assert.equal(await p.getByRole("link",{name:"Tags",exact:true}).count(),0);
  const libs=await (await p.request.get(url+"/api/pvi/libraries")).json();
  if(!libs.items.some(l=>l.name===collection)){
@@ -19,7 +19,7 @@ const fs=require("node:fs"),path=require("node:path"),assert=require("node:asser
    await p.getByRole("dialog",{name:"添加合集"}).getByRole("button",{name:"确认添加合集"}).click();
    await expect(p.getByRole("region",{name:"最近合集操作"})).toContainText("入库已完成",{timeout:90000});
  }
- await p.getByRole("link",{name:"Home",exact:true}).click();
+ await p.getByRole("link",{name:"Vistara-pvi",exact:true}).click();
  await p.getByRole("button",{name:"标签",exact:true}).click();
  await p.locator(".tag-scan-scope").getByRole("button",{name:"选择相册",exact:true}).click();
  await p.getByRole("button",{name:"展开 "+collection,exact:true}).click();
@@ -30,10 +30,16 @@ const fs=require("node:fs"),path=require("node:path"),assert=require("node:asser
  const picks=p.locator(".tag-scan-scope input[type=checkbox]:visible");
  await expect(picks).toHaveCount(2);
  if(!both)for(const box of await picks.all()) if((await box.locator("..").innerText()).toLowerCase().includes("pixai"))await box.uncheck();
- const accepted=p.waitForResponse(r=>r.url().endsWith("/workstation")&&r.request().postDataJSON().action==="queue",{timeout:180000});
+ const accepted=p.waitForResponse(r=>r.url().endsWith("/workstation")&&r.request().postDataJSON().action==="scan_request",{timeout:180000});
  await p.getByRole("button",{name:"扫描标签",exact:true}).click();
  const queued=await accepted,body=await queued.json();assert.equal(queued.status(),200,JSON.stringify(body));
- const id=body.batch_id;fs.writeFileSync(path.join(root,"tested-batch.txt"),id);
+ const receipt=body.requests[0]; assert.ok(receipt.job_id && receipt.preparation_id);
+ let id;
+ await expect.poll(async()=>{
+   const prep=await (await p.request.post(url+"/api/pvi/workstation",{headers:{Origin:url},data:{action:"preparation",identity:receipt.preparation_id}})).json();
+   id=prep.batch_id;return !!id;
+ },{timeout:180000}).toBe(true);
+ fs.writeFileSync(path.join(root,"tested-batch.txt"),id);
  await p.getByRole("button",{name:"暂停",exact:true}).first().click();
  await p.getByRole("button",{name:"继续",exact:true}).first().waitFor();
  const batch=async()=>(await p.request.post(url+"/api/pvi/workstation",{headers:{Origin:url},data:{action:"batch",identity:id}})).json();

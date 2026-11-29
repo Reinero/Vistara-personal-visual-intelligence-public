@@ -78,10 +78,12 @@ def register_manual_albums(app, c, mutate):
         visibility: Literal["VISIBLE", "ALL_IDENTITIES"] = "VISIBLE",
         cursor: str | None = None,
         limit: int = Query(50, ge=1, le=200),
+        page_offset: int | None = Query(None, ge=0, le=2_000_000),
     ):
+        require(page_offset is None or cursor is None and page_offset % limit == 0, "INVALID_PAGE_OFFSET", status=422)
         reconcile()
         with c.store.read() as tx:
-            return c.manual_albums.members(tx, identity, visibility, cursor, limit)
+            return c.manual_albums.members(tx, identity, visibility, cursor, limit, page_offset=page_offset)
 
     @app.post("/api/manual-albums/{identity}/member-selection")
     def selection(identity: str, body: ManualMemberSelection, request: Request):

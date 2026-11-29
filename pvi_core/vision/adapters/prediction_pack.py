@@ -52,6 +52,37 @@ def _decompress(frame, raw_size):
     return raw
 
 
+FRAME_REF = re.compile(r"tag-predictions/([a-f0-9]{64})\.json\.zst\Z")
+
+
+def encode_output(raw):
+    # Small fixtures and model environments without the optional codec retain the legacy reader.
+    if len(raw) < 8192 or len(raw) > MAX_RECORD_BYTES:
+        return raw, ".json"
+    try:
+        compress = _compressor()
+    except ImportError:
+        return raw, ".json"
+    frame = len(raw).to_bytes(4, "big") + compress(raw)
+    return (frame, ".json.zst") if len(frame) < len(raw) else (raw, ".json")
+
+
+def read_frame(path, digest):
+    if path.name != digest + ".json.zst" or not DIGEST.fullmatch(digest):
+        raise ValueError("Unexpected prediction frame name")
+    with path.open("rb") as handle:
+        size = int.from_bytes(handle.read(4), "big")
+        if not 0 < size <= MAX_RECORD_BYTES:
+            raise ValueError("Invalid prediction size")
+        data = handle.read(MAX_RECORD_BYTES + 1)
+        if len(data) > MAX_RECORD_BYTES:
+            raise ValueError("Oversized prediction frame")
+    raw = _decompress(data, size)
+    if len(raw) != size or _sha(raw) != digest:
+        raise ValueError("Prediction digest mismatch")
+    return raw
+
+
 def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
@@ -122,10 +153,14 @@ class PredictionPack:
 
 def _file_records(paths):
     for path in paths:
-        if not DIGEST.fullmatch(path.stem) or path.resolve() != path.absolute():
+        digest = path.name.split(".", 1)[0]
+        if not DIGEST.fullmatch(digest) or path.resolve() != path.absolute():
             raise ValueError("Invalid source prediction path")
-        with path.open("rb") as handle:
-            yield path.stem, handle.read(MAX_RECORD_BYTES + 1)
+        if path.suffix == ".zst":
+            yield digest, read_frame(path, digest)
+        else:
+            with path.open("rb") as handle:
+                yield digest, handle.read(MAX_RECORD_BYTES + 1)
 
 
 def _stage(folder, records, shard_bytes):

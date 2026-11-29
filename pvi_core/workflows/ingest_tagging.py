@@ -2,6 +2,7 @@
 
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from pvi_core.kernel.ingest_handoff import requested_members, validate_source_context
 from pvi_core.kernel.tag_types import checked, checksum, require
@@ -49,30 +50,61 @@ class IngestTagging:
             members=sorted(members, key=lambda m: m["source_id"]),
         )
 
+    def run_scan_request(self, job, stopping):
+        context = job["payload"]["tag_context"]
+        if stopping.is_set():
+            return
+        with self.store.write() as tx:
+            active = self.jobs.guard(tx, job["job_id"], job["lease_token"])
+            if active["cancel_requested"]:
+                self.jobs.finish(tx, job["job_id"], job["lease_token"], "CANCELLED")
+                return
+        try:
+            self.preflight(context)
+        except PVIError as exc:
+            with self.store.write() as tx:
+                active = self.jobs.guard(tx, job["job_id"], job["lease_token"])
+                if active["cancel_requested"]:
+                    self.jobs.finish(tx, job["job_id"], job["lease_token"], "CANCELLED")
+                elif not stopping.is_set():
+                    self.jobs.finish(tx, job["job_id"], job["lease_token"], "FAILED",
+                                     {"code": exc.code, "message": exc.message})
+            return
+
+        def handoff(tx, batch):
+            self.jobs.publish_when_scanned(tx, batch["batch_id"])
+            self.plan(tx, batch["batch_id"], context, "ON_ACCEPT")
+
+        self.scopes.run(job, stopping, on_ready=handoff)
+
     def preflight(self, expected):
         with self.store.read() as tx:
             require(self.matches(tx, expected, True), "SOURCE_CONTEXT_STALE")
             members = requested_members(expected)
             manifests = [self.vision.manifest(tx, m["fingerprint"]) for m in members]
         devices = []
-        for member, model in zip(members, manifests, strict=True):
-            try:
-                self.vision.verify(model)
-                decision = self.tagging.check_admission(model)
-                if decision is not None:
-                    devices.append(
-                        {
-                            "fingerprint": member["fingerprint"],
-                            **{k: v for k, v in decision.items() if k != "recipes"},
-                        }
-                    )
-            except PVIError as exc:
-                raise PVIError(
-                    exc.code,
-                    exc.message,
-                    exc.status,
-                    **(exc.details | {"model_fingerprint": member["fingerprint"]}),
-                ) from exc
+        # Disk verification of the two independent models can overlap.
+        # Native device checks still run in order under their own admission lock.
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            verified = [executor.submit(self.vision.verify, model) for model in manifests]
+            for member, model, ready in zip(members, manifests, verified, strict=True):
+                try:
+                    ready.result()
+                    decision = self.tagging.check_admission(model)
+                    if decision is not None:
+                        devices.append(
+                            {
+                                "fingerprint": member["fingerprint"],
+                                **{k: v for k, v in decision.items() if k != "recipes"},
+                            }
+                        )
+                except PVIError as exc:
+                    raise PVIError(
+                        exc.code,
+                        exc.message,
+                        exc.status,
+                        **(exc.details | {"model_fingerprint": member["fingerprint"]}),
+                    ) from exc
         return devices
 
     def matches(self, tx, expected, compute=False):

@@ -31,6 +31,7 @@ if ($LASTEXITCODE -ne 0) {
     Invoke-Checked git @('-C',$Checkout,'apply',$navPatch)
 }
 $client = Join-Path $Checkout 'client'
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_detail_preview.js') -Destination (Join-Path $client 'js/pvi_detail_preview.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_album_scope.js') -Destination (Join-Path $client 'js/pvi_album_scope.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_tag_home.js') -Destination (Join-Path $client 'js/pvi_tag_home.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_people.js') -Destination (Join-Path $client 'js/pvi_people.js')
@@ -43,6 +44,12 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_home_search.js') -Destinati
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_fullscreen.js') -Destination (Join-Path $client 'js/pvi_fullscreen.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi-m1.styl') -Destination (Join-Path $client 'css/pvi-m1.styl')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi-library.styl') -Destination (Join-Path $client 'css/pvi-library.styl')
+foreach ($source in @('vistara_shell.js', 'vistara_logs.js', 'vistara_tag_workspace.js', 'vistara_mine.js', 'vistara_gallery_controls.js', 'vistara_detail.js')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $source) -Destination (Join-Path $client "js/$source")
+}
+foreach ($source in @('vistara.styl', 'vistara-palette.styl', 'vistara-workspaces.styl', 'vistara-detail.styl')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $source) -Destination (Join-Path $client "css/$source")
+}
 # Upstream logs a Browserify error without closing its output stream.
 $builder = Join-Path $client 'build.js'
 $buildSource = [IO.File]::ReadAllText($builder)
@@ -56,7 +63,7 @@ if ($buildSource.Contains($logOnly)) {
 Push-Location -LiteralPath $client
 try {
     $previous = $env:BUILD_INFO
-    $env:BUILD_INFO = "$commit + PVI Desktop"
+    $env:BUILD_INFO = "$commit + Vistara-pvi"
     Invoke-Checked npm.cmd @('ci', '--no-audit', '--no-fund')
     Invoke-Checked npm.cmd @('run', 'build')
     foreach ($bundle in @('public/js/app.min.js', 'public/js/vendor.min.js')) {
@@ -70,8 +77,20 @@ try {
 Copy-Item -LiteralPath (Join-Path $Checkout 'LICENSE.md') -Destination (Join-Path $client 'public/LICENSE.md')
 $public = Join-Path $client 'public'
 $entry = Join-Path $public 'index.htm'
-$html = [IO.File]::ReadAllText($entry).Replace('<head>', '<head><script src="/session.js"></script>')
+$html = [IO.File]::ReadAllText($entry).Replace('<html>', '<html lang="zh-CN">').Replace('<head>', '<head><script src="/session.js"></script>').Replace('<title>Loading...</title>', '<title>Vistara-pvi</title>').Replace('#24aadd', '#0b0c0f').Replace('type="image/png" href="img/favicon.png"', 'type="image/svg+xml" href="img/vistara.svg"')
 [IO.File]::WriteAllText($entry, $html, [Text.UTF8Encoding]::new($false))
+$manifest = Join-Path $public 'manifest.json'
+$manifestData = @{
+    name = 'Vistara-pvi'
+    short_name = 'Vistara-pvi'
+    icons = @(@{src = '/img/vistara.svg'; type = 'image/svg+xml'; sizes = 'any'})
+    start_url = '/'
+    theme_color = '#0b0c0f'
+    background_color = '#0b0c0f'
+    display = 'standalone'
+}
+[IO.File]::WriteAllText($manifest, ($manifestData | ConvertTo-Json -Depth 4 -Compress), [Text.UTF8Encoding]::new($false))
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'vistara.svg') -Destination (Join-Path $public 'img/vistara.svg')
 $destination = Join-Path $PSScriptRoot '../../services/webui/public'
 [IO.Directory]::CreateDirectory($destination) | Out-Null
 foreach ($item in Get-ChildItem -LiteralPath $public) {

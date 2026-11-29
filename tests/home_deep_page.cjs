@@ -30,7 +30,7 @@ const fs=require("node:fs"),path=require("node:path"),assert=require("node:asser
    const crypto=require("node:crypto"),headers={Authorization:"Bearer "+token};
    const truth=JSON.parse(fs.readFileSync(path.join(root,"cli-truth.json")));
    const fixture=JSON.parse(fs.readFileSync(path.join(root,"fixture.json")));
-   const compare=page.getByRole("button",{name:"下一页",exact:true});
+   const compare=page.getByRole("button",{name:"继续加载图片",exact:true});
    const ordered={};
    for(const source of ["any","wd","pixai","all"]){
     let snapshot="",ids=[];
@@ -43,7 +43,7 @@ const fs=require("node:fs"),path=require("node:path"),assert=require("node:asser
     assert.deepEqual({count:ids.length,ordered_sha256:sha},truth[source+"/test_shape"]);
     assert.equal(new Set(ids).size,ids.length);ordered[source]={count:ids.length,sha};
    }
-   assert.ok(await compare.isDisabled());
+   assert.ok(await compare.isHidden());
    const filterTerms=[{field:"raw_tag",value:"test_shape",group:"include"},{field:"raw_tag",value:"blue_sky",group:"exclude"}];
    const filterState={...state,terms:JSON.stringify(filterTerms),offset:0};
    const sourceWd={selection:"FIXED_SOURCES",source_ids:[fixture.members[0].source_id],support:"ANY"};

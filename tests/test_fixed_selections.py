@@ -10,6 +10,7 @@ from test_annotations_api import post
 from test_local_browse import browse, setup
 
 from pvi_core.bootstrap.container import build, maintenance
+from pvi_core.platform.adapters.database import SCHEMA_HEAD
 from pvi_core.kernel.tag_types import canonical, checksum
 from pvi_core.kernel.types import PVIError
 from services.worker.main import run_worker
@@ -402,7 +403,7 @@ def test_schema21_backup_migrates_without_losing_user_facts(container, client, s
     restored = build(container.settings.model_copy(update={"data_dir": tmp_path / "new22"}))
     try:
         with restored.store.read() as tx:
-            assert restored.store.schema_version() == "0034_source_input_artifact"
+            assert restored.store.schema_version() == SCHEMA_HEAD
             assert restored.assets.organization(tx, aid) == saved
             assert restored.store.local_user(tx) == found["store_id"]
             assert tx.connection.execute(text("SELECT count(*) FROM asset_selections")).scalar() == 0

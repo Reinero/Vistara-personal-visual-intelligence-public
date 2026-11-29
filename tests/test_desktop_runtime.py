@@ -7,6 +7,7 @@ import socket
 import pytest
 
 from pvi_core.kernel.types import PVIError
+from pvi_core.platform.adapters.database import SCHEMA_HEAD
 from pvi_core.platform.config import Settings, load_settings
 from services.desktop.runtime_controller import (
     RuntimeController,
@@ -24,7 +25,7 @@ def test_managed_profile_preserves_config_and_initializer_refuses_existing_data(
     config = write_profile(settings, tmp_path / "profiles/config.toml")
     assert load_settings(config) == settings
     result = initialize(settings)
-    assert result["schema"] == "0034_source_input_artifact"
+    assert result["schema"] == SCHEMA_HEAD
     with pytest.raises(PVIError) as caught:
         initialize(settings)
     assert caught.value.code == "INITIALIZE_TARGET_NOT_EMPTY"

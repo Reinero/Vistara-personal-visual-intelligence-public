@@ -129,6 +129,15 @@ def test_b23_01_add_deduplicates_real_file_copies(container, client, source):
     assert current["member_count"] == current["visible_count"] == 2 and current["revision"] == 3
     assert {m["asset_id"] for m in members(client, value)["items"]} == set(ids)
     assert current["kind"] == "MANUAL"
+    scope = {"area": "mine", "album": value["album_id"],
+             "filters": {"sort_keys": ["name_desc"], "group_by": "format"}}
+    response = client.post("/api/browse/gallery-scope", json=scope)
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert {item["asset_id"] for item in items} == set(ids)
+    assert {item["group_label"] for item in items} == {"PNG"}
+    names = [item["display_name"] for item in items]
+    assert names == sorted(names, key=str.casefold, reverse=True)
 
 
 def test_b23_02_existing_no_change_and_03_cas_before_no_change(container, client, source):

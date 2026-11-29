@@ -10,11 +10,14 @@ def ready():
 
 
 class DesktopFrontend:
-    def __init__(self, app, port, token):
+    def __init__(self, app, port, token, request_shutdown=None, read_thumbnail=None):
         from services.webui.client import PVI, create_client
 
         self.backend = app
-        self.client = create_client(PVI(f"http://127.0.0.1:{port}", token), DIST, port, launch_token=token)
+        self.client = create_client(
+            PVI(f"http://127.0.0.1:{port}", token), DIST, port, launch_token=token,
+            request_shutdown=request_shutdown, read_thumbnail=read_thumbnail,
+        )
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":

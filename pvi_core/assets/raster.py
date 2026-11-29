@@ -1,0 +1,190 @@
+"""Read a bounded display image while retaining the identity and size of its source."""
+
+import hashlib
+import os
+import shutil
+import subprocess
+import tempfile
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+from threading import BoundedSemaphore
+from typing import Literal
+
+from PIL import Image, UnidentifiedImageError
+
+from pvi_core.assets.jpeg_preview import LARGE_JPEG_MAX_SOURCE_PIXELS, open_preview_source
+from pvi_core.kernel.types import PVIError
+
+RasterFormat = Literal["JPEG", "PNG", "WEBP", "TIFF", "BMP", "GIF", "ICO", "PSD", "PSB", "AVIF", "HEIC", "JPEG2000"]
+MIME = {
+    "JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp", "TIFF": "image/tiff",
+    "BMP": "image/bmp", "GIF": "image/gif", "ICO": "image/x-icon", "AVIF": "image/avif",
+    "HEIC": "image/heic", "JPEG2000": "image/jp2",
+    "PSD": "image/vnd.adobe.photoshop", "PSB": "image/vnd.adobe.photoshop",
+}
+BROWSER_ORIGINAL_FORMATS = frozenset({"JPEG", "PNG", "WEBP", "BMP", "ICO", "AVIF"})
+EXTENSIONS = frozenset({"jpg", "jpeg", "jpe", "jfif", "png", "webp", "tif", "tiff", "bmp", "dib", "gif", "ico",
+                        "psd", "psb", "avif", "heic", "heif", "jp2", "j2k", "jpc", "jpf", "jpx"})
+MODEL_EDGE = 3072
+MODEL_PIXELS = 40_000_000
+INLINE_SOURCE_BYTES = 192 * 1024**2
+_EXTERNAL = {"PSD": "PSD", "PSB": "PSB", "HEIC": "HEIC", "JPEG2000": "JP2"}
+_FIRST_FRAME = frozenset({"TIFF", "GIF", "PSD", "PSB", "ICO", "HEIC", "AVIF"})
+_SWAPPED = frozenset({"LeftTop", "RightTop", "RightBottom", "LeftBottom"})
+_raster_slots = BoundedSemaphore(1)
+
+
+@dataclass(frozen=True)
+class DiskRaster:
+    """Private, verified source snapshot owned by the caller's staging context."""
+
+    path: Path
+    size: int
+    sha256: str
+
+
+def source_size(raw):
+    return raw.size if isinstance(raw, DiskRaster) else len(raw)
+
+
+def source_digest(raw):
+    return raw.sha256 if isinstance(raw, DiskRaster) else hashlib.sha256(raw).hexdigest()
+
+
+def raster_format(raw):
+    if isinstance(raw, DiskRaster):
+        with raw.path.open("rb") as stream:
+            raw = stream.read(512)
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "JPEG"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return "WEBP"
+    if raw.startswith((b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")):
+        return "TIFF"
+    if raw.startswith(b"BM"):
+        return "BMP"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "GIF"
+    if raw.startswith(b"\x00\x00\x01\x00"):
+        return "ICO"
+    if raw.startswith(b"8BPS\x00\x01"):
+        return "PSD"
+    if raw.startswith(b"8BPS\x00\x02"):
+        return "PSB"
+    if raw.startswith((b"\x00\x00\x00\x0cjP  \r\n\x87\n", b"\xff\x4f\xff\x51")):
+        return "JPEG2000"
+    if raw[4:8] == b"ftyp":
+        brands = {raw[i:i + 4] for i in range(8, min(len(raw), int.from_bytes(raw[:4], "big"), 512), 4)}
+        if brands & {b"avif", b"avis"}:
+            return "AVIF"
+        if brands & {b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"}:
+            return "HEIC"
+    raise PVIError("IMAGE_DECODE_FAILED", "无法识别受支持的图片文件头。", 422)
+
+
+def external_decoder_identity():
+    binary = shutil.which("magick")
+    if not binary:
+        return None
+    info = Path(binary).stat()
+    return [info.st_size, info.st_mtime_ns]
+
+
+def _convert(raw, fmt, edge, max_pixels, known_size):
+    source_limit = max_pixels if max_pixels < MODEL_PIXELS else LARGE_JPEG_MAX_SOURCE_PIXELS
+    if known_size and known_size[0] * known_size[1] > source_limit:
+        raise PVIError("PIXEL_LIMIT_EXCEEDED", "图片超过大图源像素预算。", 422)
+    binary = shutil.which("magick")
+    if not binary:
+        raise PVIError("RASTER_DECODER_UNAVAILABLE", "此格式或大图需要本机 ImageMagick。", 503)
+    with _raster_slots, tempfile.TemporaryDirectory(prefix="pvi-raster-") as folder:
+        directory = Path(folder)
+        if isinstance(raw, DiskRaster):
+            path = raw.path
+        else:
+            path = directory / "source"
+            path.write_bytes(raw)
+        coder = _EXTERNAL.get(fmt, fmt)
+        # Use a private filename and an allowlisted reader. Disable external delegates.
+        (directory / "policy.xml").write_text(
+            '<policymap><policy domain="delegate" rights="none" pattern="*"/>'
+            '<policy domain="filter" rights="none" pattern="*"/></policymap>', encoding="ascii"
+        )
+        environment = {**os.environ, "MAGICK_TEMPORARY_PATH": folder, "MAGICK_CONFIGURE_PATH": folder}
+        limits = ["-limit", "memory", "192MiB", "-limit", "map", "512MiB", "-limit", "disk", "8GiB",
+                  "-limit", "width", "65535", "-limit", "height", "65535", "-limit", "thread", "2"]
+        source = f"{coder}:{path}[0]"
+
+        def run(args):
+            try:
+                return subprocess.run(
+                    [binary, *args], env=environment, check=True, capture_output=True, timeout=90,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                ).stdout
+            except subprocess.TimeoutExpired as exc:
+                raise PVIError("RASTER_DECODE_TIMEOUT", "大图解码超时。", 422) from exc
+            except (OSError, subprocess.CalledProcessError) as exc:
+                raise PVIError("IMAGE_DECODE_FAILED", "无法在资源预算内读取图片。", 422) from exc
+
+        if known_size is None:
+            try:
+                width, height, orientation = run(
+                    ["identify", *limits, "-ping", "-format", "%w %h %[orientation]", source]
+                ).decode("ascii").split()
+                known_size = int(width), int(height)
+                if orientation in _SWAPPED:
+                    known_size = known_size[::-1]
+            except (ValueError, UnicodeError) as exc:
+                raise PVIError("IMAGE_DECODE_FAILED", "无法读取原图尺寸。", 422) from exc
+        source_pixels = known_size[0] * known_size[1]
+        if not 0 < source_pixels <= source_limit:
+            raise PVIError("PIXEL_LIMIT_EXCEEDED", "图片超过大图源像素预算。", 422)
+        scale = min(1, edge / max(known_size), (max_pixels / source_pixels) ** 0.5)
+        long_edge = max(1, int(max(known_size) * scale))
+        rendered = run([
+            *limits, source, "-filter", "Triangle", "-resize", f"{long_edge}x{long_edge}>",
+            "-auto-orient", "-colorspace", "sRGB", "-depth", "8", "-strip", "PNG:-",
+        ])
+        return rendered, known_size
+
+
+@contextmanager
+def raster_source(raw, max_pixels, edge, *, analysis=False):
+    """Yield the representative image, source format, and original size for reduced decodes."""
+    fmt = raster_format(raw)
+    with ExitStack() as stack:
+        size = None
+        if not isinstance(raw, DiskRaster) and fmt not in {"PSD", "PSB", "HEIC"}:
+            try:
+                image, original = stack.enter_context(open_preview_source(raw, max_pixels, edge))
+            except (Image.DecompressionBombError, Image.DecompressionBombWarning, UnidentifiedImageError):
+                pass
+            else:
+                frames = getattr(image, "n_frames", 1)
+                if frames != 1 and fmt not in _FIRST_FRAME:
+                    raise PVIError("ANIMATED_IMAGE_UNSUPPORTED", "此动画图片格式尚不支持入库。", 422)
+                if image.width * image.height <= max_pixels and (
+                    not analysis or max(image.size) ** 2 <= MODEL_PIXELS
+                ):
+                    yield image, fmt, original
+                    return
+                size = image.size
+                if image.getexif().get(274) in {5, 6, 7, 8}:
+                    size = size[::-1]
+        rendered, size = _convert(raw, fmt, edge, max_pixels, size)
+        image = stack.enter_context(Image.open(BytesIO(rendered)))
+        if image.width * image.height > max_pixels or max(image.size) > edge:
+            raise PVIError("IMAGE_DECODE_FAILED", "派生图尺寸超出预算。", 422)
+        yield image, fmt, size
+
+
+@contextmanager
+def model_source(raw, *, edge=MODEL_EDGE):
+    if not isinstance(raw, DiskRaster) and len(raw) > INLINE_SOURCE_BYTES:
+        raise PVIError("PREDICTION_INPUT_UNSUPPORTED", "图片文件超过模型输入字节上限。", 422)
+    with raster_source(raw, MODEL_PIXELS, edge, analysis=True) as (source, _, original):
+        yield source, original

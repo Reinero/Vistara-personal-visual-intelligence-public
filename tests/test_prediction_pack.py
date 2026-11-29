@@ -87,3 +87,19 @@ def test_prediction_pack_v7_restore_and_loose_rollback(tagged, tmp_path):  # noq
     with pytest.raises(PVIError) as exc:
         service.inspect_backup(backup)
     assert exc.value.code == "BACKUP_CORRUPT"
+
+def test_online_frame_is_lossless_and_rejects_damage(tmp_path):
+    import hashlib
+
+    from pvi_core.vision.adapters.prediction_pack import encode_output, read_frame
+
+    raw = b'{"scores":[' + b"0.125," * 8000 + b"1]}"
+    digest = hashlib.sha256(raw).hexdigest()
+    frame, suffix = encode_output(raw)
+    assert suffix == ".json.zst" and len(frame) < len(raw)
+    path = tmp_path / (digest + suffix)
+    path.write_bytes(frame)
+    assert read_frame(path, digest) == raw
+    path.write_bytes(frame[:-1])
+    with pytest.raises(ValueError):
+        read_frame(path, digest)

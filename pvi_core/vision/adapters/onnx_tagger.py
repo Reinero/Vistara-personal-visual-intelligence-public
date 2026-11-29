@@ -1,12 +1,12 @@
 """Allowlisted local ONNX adapter; no download, remote code or output reinterpretation."""
 
 import hashlib
-import io
 from importlib.metadata import version
 from pathlib import Path
 
 from PIL import Image, ImageOps
 
+from pvi_core.assets.raster import model_source
 from pvi_core.kernel.tag_types import checksum, require
 from pvi_core.kernel.types import PVIError
 from pvi_core.vision.wd_execution import CPU, CUDA, CUDA_OPTIONS, build_wd_recipe
@@ -16,7 +16,7 @@ def preprocess_image(raw, p):
     import numpy as np
 
     size = p["size"]
-    with Image.open(io.BytesIO(raw)) as image:
+    with model_source(raw) as (image, _):
         image = ImageOps.exif_transpose(image).convert("RGBA")
         canvas = Image.new("RGBA", image.size, "white")
         canvas.alpha_composite(image)

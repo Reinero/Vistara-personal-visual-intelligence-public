@@ -21,7 +21,7 @@ def _match_kind(needle, names):
     return None
 
 
-def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit):
+def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, category=None):
     pointer = c.tags.sources.pointer(tx)
     require(pointer["projection_id"] == projection_id, "QUERY_CONTEXT_CHANGED")
     scope = "PREDICTED" if source == "all" else "EFFECTIVE"
@@ -44,6 +44,7 @@ def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit):
             source,
             asset_id,
             q,
+            *([category] if category else []),
             revision,
             c.store.revision(tx),
             c.store.revision(tx, "asset_user"),
@@ -87,7 +88,9 @@ def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit):
     }
     needle = unicodedata.normalize("NFC", q.strip()).casefold()
     items = []
-    for (raw, category, cid), sources in observed.items():
+    for (raw, row_category, cid), sources in observed.items():
+        if category and row_category != category:
+            continue
         concept = concepts.get(cid)
         translations = sorted(
             {n for sid in sources for n in raw_names[view["source_views"][sid]["fingerprint"], raw]}
@@ -112,7 +115,7 @@ def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit):
         items.append(
             dict(
                 raw_tag=raw,
-                category=category,
+                category=row_category,
                 name=name,
                 aliases=alternative,
                 field=field,
@@ -137,6 +140,7 @@ def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit):
         common_unknown = None
     return {
         "items": items[offset : offset + limit],
+        "total_count": len(items),
         "next_cursor": f"{basis}:{offset + limit}" if offset + limit < len(items) else None,
         "projection_version": projection_id,
         "alias_revision": revision,

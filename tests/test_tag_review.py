@@ -4,6 +4,7 @@ from test_annotations_api import post
 from test_auto_tags import queue, tagged  # noqa: F401
 
 from pvi_core.bootstrap.container import build, maintenance
+from pvi_core.platform.adapters.database import SCHEMA_HEAD
 from pvi_core.platform.config import Settings
 from services.worker.main import run_worker
 
@@ -256,7 +257,7 @@ def test_schema12_backup_restores_and_migrates_without_losing_assets(tagged, tmp
     restored = Database(tmp_path / "old-restored")
     restored.check_schema(allow_old=True)
     restored.initialize()
-    assert restored.schema_version() == "0034_source_input_artifact"
+    assert restored.schema_version() == SCHEMA_HEAD
     with restored.read() as tx:
         assert tx.connection.execute(text("SELECT asset_id FROM assets")).scalar_one() == aid
         assert tx.connection.execute(text("SELECT count(*) FROM tag_review_feedback")).scalar_one() == 0

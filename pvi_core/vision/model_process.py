@@ -171,8 +171,12 @@ class ModelProcesses:
                     process.wait()
                     if process.stdout:
                         process.stdout.close()
-            except (OSError, ValueError, IndexError, subprocess.TimeoutExpired) as exc:
-                raise PVIError("MODEL_PROCESS_UNAVAILABLE", "Isolated model admission failed", 503) from exc
+            except subprocess.TimeoutExpired as exc:
+                raise PVIError("MODEL_PROCESS_UNAVAILABLE", "模型环境检查超时，请重试。", 503,
+                               reason_code="MODEL_CHECK_TIMEOUT") from exc
+            except (OSError, ValueError, IndexError) as exc:
+                raise PVIError("MODEL_PROCESS_UNAVAILABLE", "无法启动或读取模型环境检查，请检查本机模型安装。", 503,
+                               reason_code="MODEL_CHECK_FAILED") from exc
             if "error" in response:
                 error = response["error"]
                 raise PVIError(error["code"], error["message"], error["status"], **error["details"])

@@ -1,12 +1,36 @@
 """Storage envelope for paged source-set build inputs."""
 
 import hashlib
+import zlib
 
 from pvi_core.kernel.tag_types import canonical, checked, checksum, require
+from pvi_core.kernel.types import PVIError
 
 PAGE_BYTES = 1024**2
 PAGE_ROWS = 1024
 MARKER = "source_input_pages_v1"
+PAGE_CODEC = "source-input-page-zlib-v1"
+_PAGE_PREFIX = b"PVIZ1"
+
+
+def encode_page(payload):
+    raw = payload.encode("utf8")
+    encoded = _PAGE_PREFIX + zlib.compress(raw, level=3)
+    return encoded if len(encoded) < len(raw) else payload
+
+
+def decode_page(payload):
+    if not isinstance(payload, bytes):
+        require(isinstance(payload, str) and len(payload.encode("utf8")) <= PAGE_BYTES, "TAG_ARTIFACT_INVALID")
+        return payload
+    require(payload.startswith(_PAGE_PREFIX) and len(payload) <= PAGE_BYTES, "TAG_ARTIFACT_INVALID")
+    try:
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(payload[len(_PAGE_PREFIX):], PAGE_BYTES + 1)
+        require(len(raw) <= PAGE_BYTES and decoder.eof and not decoder.unused_data, "TAG_ARTIFACT_INVALID")
+        return raw.decode("utf8")
+    except (zlib.error, UnicodeError) as exc:
+        raise PVIError("TAG_ARTIFACT_INVALID", "冻结输入页解码失败", 409) from exc
 
 
 def _hash(payload):
@@ -94,10 +118,9 @@ def read_input(header, stored_pages, *, expected=None, materialize=True):
         for digest in digests:
             entry = next(stored_pages, None)
             require(entry is not None and entry[0] == ordinal, "TAG_ARTIFACT_INVALID")
-            payload = entry[1]
-            require(
-                isinstance(payload, str) and len(payload.encode("utf8")) <= PAGE_BYTES, "TAG_ARTIFACT_INVALID"
-            )
+            if len(entry) == 3 and entry[2] is not None:
+                require(entry[2] == digest, "TAG_ARTIFACT_INVALID")
+            payload = decode_page(entry[1])
             page = checked(payload, digest, list)
             require(
                 0 < len(page) <= PAGE_ROWS and all(isinstance(item, dict) for item in page),

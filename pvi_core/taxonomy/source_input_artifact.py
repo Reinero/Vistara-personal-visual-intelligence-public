@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from pvi_core.kernel.source_publication_input import PAGE_BYTES, prepare_input
+from pvi_core.kernel.source_publication_input import PAGE_BYTES, encode_page, prepare_input
 from pvi_core.kernel.tag_types import canonical, require
 from pvi_core.platform.file_safety import directory_guard, has_link
 
@@ -82,7 +82,7 @@ def prepare(root, frozen):
 
         payload, digest, _ = prepare_input(frozen, append_page=add)
         if stream is None:
-            return payload, digest, inline, None
+            return payload, digest, [encode_page(page) for page in inline], None
         stream.flush()
         os.fsync(stream.fileno())
         stream.close()

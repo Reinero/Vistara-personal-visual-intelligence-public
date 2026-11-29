@@ -2,7 +2,6 @@
 
 import hashlib
 import inspect
-import io
 import json
 import os
 import platform
@@ -19,6 +18,7 @@ from threading import BoundedSemaphore
 from filelock import FileLock, Timeout
 from PIL import Image, features
 
+from pvi_core.assets import jpeg_preview, raster
 from pvi_core.kernel.model_inputs import validate_evidence
 from pvi_core.kernel.tag_types import canonical, checksum, require
 from pvi_core.kernel.types import PVIError, uid
@@ -43,6 +43,7 @@ def implementation_hash(adapter):
         from pvi_core.vision.adapters.pixai_tagger import _preprocess_image, preprocess_image
 
         source = inspect.getsource(preprocess_image) + inspect.getsource(_preprocess_image)
+    source += inspect.getsource(raster) + inspect.getsource(jpeg_preview)
     return hashlib.sha256(source.encode()).hexdigest()
 
 
@@ -51,17 +52,11 @@ def input_identity(raw, manifest):
 
     from pvi_core.vision.wd_execution import runtime_version
 
-    require(len(raw) <= 100 * 1024**2, "PREDICTION_INPUT_UNSUPPORTED")
-    try:
-        with Image.open(io.BytesIO(raw)) as image:
-            require(
-                image.width * image.height <= 40_000_000 and getattr(image, "n_frames", 1) == 1,
-                "PREDICTION_INPUT_UNSUPPORTED",
-            )
-            if manifest["adapter_id"] == "onnx-tagger-v1":
-                require(max(image.size) ** 2 <= 40_000_000, "PREDICTION_INPUT_UNSUPPORTED")
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
-        raise PVIError("PREDICTION_INPUT_UNSUPPORTED", "无法读取受支持的静态图片", 422) from exc
+    require(
+        isinstance(raw, raster.DiskRaster) or len(raw) <= raster.INLINE_SOURCE_BYTES,
+        "PREDICTION_INPUT_UNSUPPORTED",
+    )
+    raster.raster_format(raw)
     adapter, p = manifest["adapter_id"], manifest["preprocess"]
     require(adapter in {"onnx-tagger-v1", "pixai-local-v1"}, "MODEL_MANIFEST_INVALID")
     size = p["size"]
@@ -80,6 +75,7 @@ def input_identity(raw, manifest):
         jpeg=features.version("jpg"),
         webp=features.version("webp"),
         zlib=features.version("zlib"),
+        raster_decoder=raster.external_decoder_identity(),
     )
     if adapter == "pixai-local-v1":
         import torch
@@ -107,7 +103,7 @@ def input_identity(raw, manifest):
     }
     shape = [1, size, size, 3] if layout == "NHWC" else [1, 3, size, size]
     identity = {
-        "asset_sha256": hashlib.sha256(raw).hexdigest(),
+        "asset_sha256": raster.source_digest(raw),
         "model_fingerprint": checksum(content_identity(manifest)),
         "preprocess_fingerprint": checksum(recipe),
         "dtype": "<f4",

@@ -98,7 +98,7 @@ def run_worker(container, stopping=None, once=False, on_acquired=None):
                     "workflows.annotation.rank",
                     "evaluation.annotation.report",
                 } or job["payload"].get("payload_version") not in (
-                    {1, 2} if job["kind"] == "workflows.tags.predict" else {1}
+                    {1, 2} if job["kind"] in {"workflows.tags.predict", "assets.scope_prepare"} else {1}
                 ):
                     raise PVIError("HANDLER_UNAVAILABLE", "Unsupported task kind or payload", 409)
                 if job["kind"] == "people.scan":
@@ -117,7 +117,13 @@ def run_worker(container, stopping=None, once=False, on_acquired=None):
                 elif job["kind"] == "workflows.scoped_ingest":
                     container.scoped_ingest.run(job, stopping)
                 elif job["kind"] == "assets.scope_prepare":
-                    container.scopes.run(job, stopping)
+                    tagged = job["payload"]["payload_version"] == 2
+                    if tagged != ("tag_context" in job["payload"]):
+                        raise PVIError("HANDOFF_CORRUPT", "扫描请求的任务版本与模型选择不一致。", 409)
+                    if tagged:
+                        container.ingest_tagging.run_scan_request(job, stopping)
+                    else:
+                        container.scopes.run(job, stopping)
                 elif job["kind"] == "workflows.tags.source_set_build":
                     container.source_sets.run(job, stopping)
                 elif job["kind"] == "workflows.tags.project":

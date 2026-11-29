@@ -9,6 +9,7 @@ from test_browse_navigation import media, nav
 from test_local_browse import browse, setup
 
 from pvi_core.bootstrap.container import build
+from pvi_core.platform.adapters.database import SCHEMA_HEAD
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.adapters.maintenance import backup, restore
 from services.worker.main import run_worker
@@ -105,7 +106,7 @@ def test_backup_manifest3_restores_jobs_but_not_disposable_cache(container, clie
     finally:
         c.store.engine.dispose()
     manifest["format_version"] = 1
-    manifest["schema"] = "0034_source_input_artifact"
+    manifest["schema"] = SCHEMA_HEAD
     (dest / "manifest.json").write_text(json.dumps(manifest))
     rejected = tmp_path / "rejected"
     with pytest.raises(PVIError, match="预览任务"):
@@ -130,7 +131,7 @@ def test_batch_qualification_and_cache_quota_do_not_touch_originals(container, c
     state = client.get("/api/jobs/" + job["job_id"]).json()
     assert state["state"] == "FAILED" and state["error"]["code"] == "RENDITION_CACHE_FULL"
     assert media(client, item, "preview").status_code == 200
-    assert container.store.schema_version() == "0034_source_input_artifact"
+    assert container.store.schema_version() == SCHEMA_HEAD
 
 
 def test_viewer_refresh_retains_explicit_original_but_grid_does_not(container, client, source):

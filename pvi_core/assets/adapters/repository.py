@@ -170,6 +170,8 @@ class SQLAssets:
             return result
         rows = tx.connection.execute(
             text("""SELECT a.asset_id,a.sha256,a.width,a.height,a.format,a.phash AS dhash,
+          (SELECT MIN(f.normalized_path) FROM asset_files f JOIN libraries l USING(library_id)
+          WHERE f.asset_id=a.asset_id AND f.status='AVAILABLE' AND l.enabled=1) AS available_path,
           COALESCE(v.hidden,1) AS hidden,EXISTS(SELECT 1 FROM asset_files f JOIN libraries l USING(library_id)
           WHERE f.asset_id=a.asset_id AND f.status='AVAILABLE' AND l.enabled=1) AS readable
           FROM assets a LEFT JOIN asset_visibility v USING(asset_id) WHERE a.asset_id IN :ids""").bindparams(
@@ -252,6 +254,12 @@ class SQLAssets:
         self.store.bump(tx)
         return self.library(tx, library_id)
 
+    def compacted_thumbnail(self, tx, digest):
+        return tx.connection.execute(text("""
+            SELECT format,width,height,phash,thumbnail_ref FROM assets
+            WHERE sha256=:sha AND retired_at IS NULL AND thumbnail_ref LIKE '%.webp'
+        """), {"sha": digest}).mappings().one_or_none()
+
     def record(self, tx, library_id, path, info, scan_id):
         c = tx.connection
         asset_id = c.execute(
@@ -276,7 +284,7 @@ class SQLAssets:
             c.execute(text("INSERT INTO asset_visibility(asset_id) VALUES(:id)"), {"id": asset_id})
         else:
             c.execute(
-                text("UPDATE assets SET thumbnail_ref=:t WHERE asset_id=:id"),
+                text("UPDATE assets SET thumbnail_ref=:t WHERE asset_id=:id AND thumbnail_ref IS NOT :t"),
                 {"t": info.thumbnail_ref, "id": asset_id},
             )
         old = (

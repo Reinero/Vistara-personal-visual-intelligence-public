@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from fastapi import Query, Request
+from fastapi import Query, Request, Response
 from pydantic import Field, model_validator
 
 from pvi_core.assets.query_types import BrowseQuery
@@ -14,7 +14,7 @@ from pvi_core.taxonomy.multi_source_query import prepare
 from pvi_core.workflows.browse_tag_index import browse_tag_index
 from pvi_core.workflows.catalog_query import CatalogQuery
 from pvi_core.workflows.catalog_query_types import CatalogRequest
-from services.api.home_read_view import HomeReadView
+from services.api.home_read_view import HomeReadViews
 
 
 class OrganizationWrite(StrictModel):
@@ -46,12 +46,21 @@ def feedback_state(event):
     return {key: event.get(key) for key in ("asset_id", "revision", "rating", "favorite")}
 
 
+def gallery_thumbnail_bytes(assets, asset_id):
+    raw = assets.thumbnail(asset_id, browsable=True)
+    webp = raw.startswith(b"RIFF") and raw[8:12] == b"WEBP"
+    return raw, "image/webp" if webp else "image/png"
+
+
 def register_local_browse(app, c, mutate):
+    from services.api.gallery_scope import register_gallery_scope
+
+    register_gallery_scope(app, c)
     from services.api.gallery_files import register_gallery_files
 
     register_gallery_files(app, c, mutate)
     combined = CatalogQuery(c.store, c.assets, c.tag_projection)
-    home = HomeReadView(c.store)
+    home = HomeReadViews(c.store)
 
     @app.post("/api/browse/query")
     def query(body: CatalogRequest):
@@ -64,9 +73,11 @@ def register_local_browse(app, c, mutate):
         return result
 
     @app.post("/api/browse/home")
-    def home_query(body: CatalogRequest, view: str | None = Query(None, max_length=160)):
+    def home_query(body: CatalogRequest, view: str | None = Query(None, max_length=160), bootstrap: bool = False):
         require(not body.cursor and not body.filters.people_group, "HOME_VIEW_QUERY_INVALID", status=422)
-        with home.open(view) as (tx, snapshot):
+        libraries = body.filters.library_ids
+        library = str(libraries[0]) if len(libraries) == 1 else None
+        with home.open(view, bootstrap=bootstrap and not body.page_offset, library=library) as (tx, snapshot):
             result = combined.execute(tx, body.model_dump(mode="json"))
         if result["canonical_text"]:
             c.evaluation_workflows.record_development_searches([body.filter_query, result["canonical_text"]])
@@ -76,6 +87,11 @@ def register_local_browse(app, c, mutate):
     def home_view(view: str = Query(..., max_length=160)):
         with home.open(view) as (_, snapshot):
             return snapshot
+
+    @app.get("/api/browse/assets/{asset_id}/thumbnail")
+    def gallery_thumbnail(asset_id: str):
+        raw, media_type = gallery_thumbnail_bytes(c.assets, asset_id)
+        return Response(raw, media_type=media_type)
 
     @app.get("/api/browse/assets/{asset_id}/published-tags")
     def published_tags(asset_id: str, projection_id: str, source_id: str | None = None):
@@ -144,15 +160,16 @@ def register_local_browse(app, c, mutate):
         q: str = Query("", max_length=128),
         cursor: str | None = Query(None, max_length=100),
         limit: int = Query(40, ge=1, le=100),
+        category: Literal["artist", "character", "copyright", "general", "meta", "rating"] | None = None,
         home_view: str | None = Query(None, max_length=160),
     ):
         if home_view:
             require(not asset_id, "HOME_VIEW_QUERY_INVALID", status=422)
             with home.open(home_view) as (tx, snapshot):
-                return dict(browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit),
+                return dict(browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, category),
                             home_view=snapshot)
         with c.store.read() as tx:
-            return browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit)
+            return browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, category)
 
     @app.post("/api/browse/assets")
     def browse(body: BrowseQuery):
@@ -186,6 +203,7 @@ def register_local_browse(app, c, mutate):
         cursor: str | None = Query(None, max_length=128),
         limit: int = Query(42, ge=1, le=200),
         page_offset: int | None = Query(None, ge=0, le=MAX_CATALOG_OFFSET),
+        anchor: str | None = Query(None, max_length=128),
     ):
         from pvi_core.kernel.types import PVIError
 
@@ -200,7 +218,7 @@ def register_local_browse(app, c, mutate):
         with c.store.read() as tx:
             require(page_offset is None or cursor is None and page_offset % limit == 0,
                     "INVALID_PAGE_OFFSET", status=422)
-            return c.assets.personal_library(tx, view, sort, rating, start, before, cursor, limit, page_offset)
+            return c.assets.personal_library(tx, view, sort, rating, start, before, cursor, limit, page_offset, anchor)
 
     @app.get("/api/assets/{asset_id}/organization")
     def organization(asset_id: str):

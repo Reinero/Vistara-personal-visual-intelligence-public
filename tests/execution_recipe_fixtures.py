@@ -39,6 +39,8 @@ def revert_fixture_prediction_table(store, ddl=None):
         assert not db.execute("SELECT 1 FROM people_face_changes LIMIT 1").fetchone()
         assert not db.execute("SELECT 1 FROM tag_source_input_pages LIMIT 1").fetchone()
         db.execute("DROP TABLE tag_source_input_pages")
+        assert not db.execute("SELECT 1 FROM tag_source_input_blobs LIMIT 1").fetchone()
+        db.execute("DROP TABLE tag_source_input_blobs")
         db.execute("ALTER TABLE tag_source_builds DROP COLUMN input_revision")
         db.execute("ALTER TABLE tag_source_builds DROP COLUMN input_artifact")
         for operation in ("insert", "update", "delete"):

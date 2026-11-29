@@ -12,6 +12,16 @@ TERMINAL = {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"}
 
 
 class SQLJobs:
+    def scan_requests(self, tx):
+        ids = tx.connection.execute(text("""
+            SELECT j.job_id FROM jobs j JOIN ingest_preparations p ON p.job_id=j.job_id
+            WHERE j.kind='assets.scope_prepare' AND p.accepted_batch_id IS NULL
+              AND CASE WHEN json_valid(j.payload_json) THEN json_type(j.payload_json,'$.tag_context') END='object'
+            ORDER BY CASE WHEN j.state IN ('RUNNING','QUEUED') THEN 0 ELSE 1 END, j.created_at DESC
+            LIMIT 50
+        """)).scalars()
+        return [self.get(tx, identity) for identity in ids]
+
     def active_jobs(self, tx):
         return [
             dict(row)
@@ -491,7 +501,9 @@ class SQLJobs:
                     "t": now(),
                 },
             )
-            return self.get(tx, identity)
+            job = self.get(tx, identity)
+            self.store.audit(tx, "worker.state", identity, {"kind": job["kind"], "state": "RUNNING"})
+            return job
 
     def guard(self, tx, identity, token):
         row = self.get(tx, identity)
@@ -543,11 +555,36 @@ class SQLJobs:
         )
 
     def finish(self, tx, identity, token, state, error=None):
-        self.guard(tx, identity, token)
+        job = self.guard(tx, identity, token)
         tx.connection.execute(
             text("UPDATE jobs SET state=:s,error_json=:e,lease_token=NULL,updated_at=:t WHERE job_id=:id"),
             {"s": state, "e": json.dumps(error) if error else None, "t": now(), "id": identity},
         )
+        self.store.audit(tx, "worker.state", identity,
+                         {"kind": job["kind"], "state": state, "code": error.get("code") if error else None})
+
+    def inherit_scan_items(self, tx, parent, job):
+        tx.connection.execute(
+            text("""INSERT INTO job_items(job_id,item_key,state,error_code,asset_id)
+                SELECT :job,item_key,state,error_code,asset_id FROM job_items WHERE job_id=:parent"""),
+            {"job": job, "parent": parent["job_id"]},
+        )
+        previous = parent["checkpoint"] or {}
+        counts = {name: previous.get(name, 0) for name in ("processed", "succeeded", "failed", "skipped")}
+        counts["retry_reused"] = counts["succeeded"] + counts["skipped"]
+        counts["retry_attempted"] = 0
+        if "total" in previous:
+            counts["total"] = previous["total"]
+        tx.connection.execute(
+            text("UPDATE jobs SET checkpoint_json=:data WHERE job_id=:job"),
+            {"job": job, "data": json.dumps(counts)},
+        )
+
+    def failed_scan_keys(self, tx, identity):
+        return tx.connection.execute(
+            text("SELECT item_key FROM job_items WHERE job_id=:job AND state='FAILED' ORDER BY item_key"),
+            {"job": identity},
+        ).scalars().all()
 
     def copy_successful_items(self, tx, previous_job_id, new_job_id):
         tx.connection.execute(

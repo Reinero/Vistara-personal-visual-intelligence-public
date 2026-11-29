@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 from typing import Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import Query, Request
 from fastapi.responses import JSONResponse, Response
@@ -11,9 +11,12 @@ from pydantic import Field, field_validator
 from sqlalchemy import bindparam, text
 
 from pvi_core.assets.scope_types import relative_path
+from pvi_core.kernel.navigation import film_neighbors, film_window
 from pvi_core.kernel.types import PVIError
 from pvi_core.people.ann import ELIGIBLE, PeopleCandidates, parse_pointer
-from pvi_core.people.catalog import VISIBLE, VISIBLE_FILE_ROWS, Catalog, current, restrict_state
+from pvi_core.people.catalog import (
+    VISIBLE, VISIBLE_FILE_ROWS, Catalog, asset_faces, current, edit_face_assignment, restrict_state, visible_face_edit,
+)
 from pvi_core.platform.config import StrictModel
 from services.worker.people_scan import runtime
 
@@ -38,7 +41,7 @@ class Import(StrictModel):
 
 class Edit(StrictModel):
     version: str
-    action: Literal["save-group", "save-candidates", "skip", "stash", "merge", "undo"]
+    action: Literal["save-group", "save-candidates", "assign", "unassign", "skip", "stash", "merge", "undo"]
     face: str = ""
     group: str = ""
     name: str = Field(default="", max_length=120)
@@ -68,7 +71,7 @@ def indexed_page_context(tx):
     return True, f"{generation}:{revision}:{catalog}:{watermark}:{edits}"
 
 
-def indexed_people_view(tx, version, after, face):
+def indexed_people_view(tx, version, after, face, group=""):
     sql = tx.connection
     if face:
         eligible = sql.execute(
@@ -86,27 +89,42 @@ def indexed_people_view(tx, version, after, face):
             None,
         )
         return {"version": version, "choices": [], "candidate_index_available": True, "saved_group": saved}
+    _, state, previous = current(tx)
+    selected = state["groups"].get(group)
+    scope = "AND p.id IN (SELECT value FROM json_each(:members))" if selected else ""
     rows = sql.execute(
         text(
-            f"SELECT p.position,p.id,p.asset_id FROM people_faces p WHERE p.position>:after AND {ELIGIBLE} "
+            f"SELECT p.position,p.id,p.asset_id,a.format FROM people_faces p JOIN assets a ON a.asset_id=p.asset_id "
+            f"WHERE p.position>:after AND {ELIGIBLE} {scope} "
             "ORDER BY p.position LIMIT :limit"
         ),
-        {"after": after, "limit": PEOPLE_PAGE + 1},
+        {"after": after, "limit": PEOPLE_PAGE + 1, "members": json.dumps(selected["items"]) if selected else None},
     ).all()
     page = rows[:PEOPLE_PAGE]
-    previous = sql.execute(text("SELECT previous FROM people_edits ORDER BY rev DESC LIMIT 1")).scalar()
+    visible = {row.id for row in page}
+    assignments = {
+        face: {"key": key, "name": item["name"]}
+        for key, item in state["groups"].items()
+        for face in item["items"]
+        if face in visible
+    }
     return {
         "version": version,
         "indexed_page": True,
         "after": after,
         "next_after": page[-1].position if len(rows) > PEOPLE_PAGE else None,
-        "faces": [{"id": row.id, "asset": row.asset_id} for row in page],
-        "groups": [],
+        "faces": [
+            {"id": row.id, "asset": row.asset_id, "format": row.format, "assignment": assignments.get(row.id)}
+            for row in page
+        ],
+        "suggestions": sorted({item["name"] for item in state["groups"].values() if item["name"]})[:200],
+        "groups": ([dict(key=group, name=selected["name"], items=[row.id for row in page],
+                         saved=True, rep=page[0].id if page else None)] if selected else []),
         "step": 0,
         "steps": 0,
         "canUndo": previous is not None and previous >= 0,
         "pending": [],
-        "skipped": [],
+        "skipped": [face for face in state["skipped"] if face in visible],
     }
 
 
@@ -133,6 +151,14 @@ def edit_indexed_people(tx, req, version):
                 ).scalars()
             )
             state, previous = restrict_state(old, existing), row.previous
+    elif req.action in {"assign", "unassign", "skip"}:
+        if sql.execute(
+            text(f"SELECT 1 FROM people_faces p WHERE p.id=:face AND {ELIGIBLE}"), {"face": req.face}
+        ).scalar() is None:
+            raise PVIError("MEMBER_CHANGED", "此人物已不可用", 409)
+        group, changed = edit_face_assignment(state, req)
+        if not changed:
+            return {"revision": revision, "group": group, "version": version}
     elif req.action == "save-group" and req.group in state["groups"] and req.name.strip():
         group = req.group
         state["groups"][group]["name"] = req.name.strip()
@@ -156,7 +182,7 @@ def edit_indexed_people(tx, req, version):
         text("INSERT INTO people_edits VALUES(:rev,:state,:previous)"),
         {"rev": revision + 1, "state": json.dumps(state, ensure_ascii=False), "previous": previous},
     )
-    return {"revision": revision + 1, "group": group}
+    return {"revision": revision + 1, "group": group, "version": indexed_page_context(tx)[1]}
 
 
 def register_people(app, c, mutate):
@@ -171,13 +197,14 @@ def register_people(app, c, mutate):
     def view(
         mode: str = "standard",
         face: str = "",
+        group: str = "",
         after: int = Query(-1, ge=-1),
         page_version: str = Query("", max_length=160),
     ):
         with c.store.read() as tx:
             indexed, version = indexed_page_context(tx)
             if version:
-                out = indexed_people_view(tx, version, after if page_version == version else -1, face)
+                out = indexed_people_view(tx, version, after if page_version == version else -1, face, group)
                 if face:
                     return out
             else:
@@ -219,6 +246,42 @@ def register_people(app, c, mutate):
                 summary = c.scoped_ingest.summary(tx, batch)
                 out["ingest"] = dict(id=batch, state=summary["ingest_state"])
             return out
+
+    @app.get("/api/people/asset/{asset_id}")
+    def for_asset(asset_id: UUID):
+        with c.store.read() as tx:
+            _, version = indexed_page_context(tx)
+            return asset_faces(tx, str(asset_id), version)
+
+    @app.get("/api/people/around/{asset_id}")
+    def around(asset_id: UUID, mode: str = "standard", group: str = ""):
+        anchor = str(asset_id)
+        with c.store.read() as tx:
+            _, version = indexed_page_context(tx)
+            if not version:
+                return Catalog(tx).around(mode, group, anchor)
+            _, state, _ = current(tx)
+            selected = state["groups"].get(group)
+            scope = "AND p.id IN (SELECT value FROM json_each(:members))" if selected else ""
+            ordered = f"""
+                WITH ordered AS (
+                    SELECT p.asset_id, row_number() OVER (ORDER BY min(p.position))-1 AS position,
+                           count(*) OVER () AS total
+                    FROM people_faces p WHERE {ELIGIBLE} {scope} GROUP BY p.asset_id
+                )
+            """
+            args = {"anchor": anchor, "members": json.dumps(selected["items"]) if selected else None}
+            found = tx.connection.execute(
+                text(ordered + "SELECT position,total FROM ordered WHERE asset_id=:anchor"), args
+            ).first()
+            if not found:
+                return film_neighbors([anchor], 0, 1, 0)
+            start, count = film_window(found.total, found.position)
+            ids = tx.connection.execute(
+                text(ordered + "SELECT asset_id FROM ordered ORDER BY position LIMIT :count OFFSET :start"),
+                args | {"start": start, "count": count},
+            ).scalars().all()
+            return film_neighbors(ids, found.position, found.total, start)
 
     @app.get("/api/people/portrait/{face}")
     def portrait(face: str):
@@ -316,6 +379,8 @@ def register_people(app, c, mutate):
                 return 200, edit_indexed_people(tx, body, version)
             if body.action == "save-candidates":
                 raise PVIError("GROUP_INVALID", "当前视图使用原有人物组操作。", 422)
+            if body.action in {"assign", "unassign", "skip"}:
+                return 200, visible_face_edit(tx, body)
             return 200, Catalog(tx).edit(tx, body)
 
         return mutate(request, action)

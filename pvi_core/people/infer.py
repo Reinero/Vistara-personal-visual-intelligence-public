@@ -3,15 +3,18 @@
 import hashlib
 import json
 import sys
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
-from scipy.cluster.hierarchy import linkage
-from scipy.spatial.distance import squareform
-from sklearn.cluster import HDBSCAN
 
-from .ccip import box_detector, deepghs, session
+from pvi_core.assets.raster import INLINE_SOURCE_BYTES, MODEL_EDGE, DiskRaster, model_source
+
+from .ccip import box_detector, deepghs, detector_input, session
 
 WEIGHTS = {
     "face": "403b5bc93b6ff789b7d183418df4a1364049bac00c24acd927604a7ff6891483",
@@ -20,6 +23,28 @@ WEIGHTS = {
     "ccip_onnx/model_metrics.onnx": "7e4646fdfbe369ad485b227ec47ac4092c98b8deef3af44e19fdbd8ba7bc25c1",
 }
 
+
+def original_box(box, rendered, original):
+    if original is None or rendered == original:
+        return box
+    width, height = original
+    sx, sy = width / rendered[0], height / rendered[1]
+    left, top, right, bottom = box
+    return (
+        max(0, min(width, round(left * sx))),
+        max(0, min(height, round(top * sy))),
+        max(0, min(width, round(right * sx))),
+        max(0, min(height, round(bottom * sy))),
+    )
+
+
+
+def staged_model_input(folder, asset, hashes):
+    path = folder / asset
+    size = path.stat().st_size
+    if size <= INLINE_SOURCE_BYTES:
+        return path.read_bytes(), MODEL_EDGE
+    return DiskRaster(path, size, hashes[asset]), 4096
 
 def character_boxes(faces, people):
     matches = []
@@ -51,33 +76,64 @@ def detect_faces(folder):
     face_detect = box_detector(session(config["face"]), 0.307)
     detect, embed, _ = deepghs(weights)
     faces = []
-    with (folder / "new.vec").open("wb") as output:
-        for i, asset in enumerate(config["assets"]):
+    hashes = config.get("source_hashes", {})
+
+    # Keep at most two decoded sources in flight; commit vectors in frozen asset order.
+    def process(asset):
+        vectors = BytesIO()
+        items = list(detect_asset(folder, asset, face_detect, detect, embed, vectors, hashes))
+        return items, vectors.getvalue()
+
+    assets = iter(config["assets"])
+    with ThreadPoolExecutor(max_workers=2) as pool, (folder / "new.vec").open("wb") as output:
+        pending = deque(pool.submit(process, asset) for asset in islice(assets, 2))
+        completed = 0
+        while pending:
             if (folder / "stop").exists():
+                for task in pending:
+                    task.cancel()
                 return
-            faces.extend(detect_asset(folder, asset, face_detect, detect, embed, output))
-            (folder / f"progress-{i + 1}").touch()
+            items, vectors = pending.popleft().result()
+            output.write(vectors)
+            faces.extend(items)
+            completed += 1
+            (folder / f"progress-{completed}").touch()
+            asset = next(assets, None)
+            if asset is not None and not (folder / "stop").exists():
+                pending.append(pool.submit(process, asset))
     (folder / "detected.json").write_text(json.dumps(faces), encoding="utf8")
 
 
-def detect_asset(folder, asset, face_detect, detect, embed, output):
-    with Image.open(folder / asset) as src:
-        rgba = ImageOps.exif_transpose(src).convert("RGBA")
-        img = Image.new("RGB", rgba.size, "white")
-        img.paste(rgba, mask=rgba.getchannel("A"))
-    detected = sorted(tuple(round(v) for v in box) for box in face_detect(img))
+def detect_asset(folder, asset, face_detect, detect, embed, output, hashes):
+    raw, edge = staged_model_input(folder, asset, hashes)
+    with model_source(raw, edge=edge) as (src, original):
+        oriented = ImageOps.exif_transpose(src)
+        if oriented.mode == "RGB" and "transparency" not in oriented.info:
+            img = oriented
+            # Derived portraits inherit pixels, not source comments or EXIF.
+            img.info.clear()
+        else:
+            rgba = oriented.convert("RGBA")
+            img = Image.new("RGB", rgba.size, "white")
+            img.paste(rgba, mask=rgba.getchannel("A"))
+    prepared = detector_input(img)
+    detected = sorted(tuple(round(v) for v in box) for box in face_detect(img, prepared))
     detected = [b for b in detected if b[2] > b[0] and b[3] > b[1]]
-    boxes = character_boxes(detected, detect(img)) if detected else []
+    boxes = character_boxes(detected, detect(img, prepared)) if detected else []
     for index, (box, vec) in enumerate(zip(detected, embed(img, boxes), strict=True)):
         face_id = f"{asset}-{index + 1}"
         crop = img.crop(box)
         crop.thumbnail((184, 184), Image.Resampling.LANCZOS)
         crop.save(folder / (face_id + ".jpg"), quality=88)
         output.write(np.asarray(vec, dtype="<f4").tobytes())
-        yield dict(id=face_id, asset=asset, box=box)
+        yield dict(id=face_id, asset=asset, box=original_box(box, img.size, original))
 
 
 def cluster(folder):
+    from scipy.cluster.hierarchy import linkage
+    from scipy.spatial.distance import squareform
+    from sklearn.cluster import HDBSCAN
+
     if (folder / "stop").exists():
         return
     config = json.loads((folder / "request.json").read_text("utf8"))

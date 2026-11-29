@@ -1,1 +1,1 @@
-{"name":"szurubooru","icons":[{"src":"/img/android-chrome-192x192.png","type":"image/png","sizes":"192x192"},{"src":"/img/android-chrome-512x512.png","type":"image/png","sizes":"512x512"}],"start_url":"/","theme_color":"#24aadd","background_color":"#ffffff","display":"standalone"}
+{"display":"standalone","start_url":"/","short_name":"Vistara-pvi","theme_color":"#0b0c0f","background_color":"#0b0c0f","icons":[{"src":"/img/vistara.svg","type":"image/svg+xml","sizes":"any"}],"name":"Vistara-pvi"}

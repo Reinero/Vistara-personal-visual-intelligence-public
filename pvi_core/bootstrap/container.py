@@ -99,7 +99,7 @@ def build(settings: Settings, initialize=False, allow_old=False, encoder_factory
     assets = Assets(
         store,
         SQLAssets(store),
-        LocalImageFiles(settings.data_dir, settings.images, settings.display_cache.max_bytes),
+        LocalImageFiles(settings.data_dir, settings.images, settings.display_cache.max_bytes, settings.image_stages),
     )
     jobs = SQLJobs(store, settings.jobs.lease_seconds, settings.jobs.max_attempts,
                    interactive_aging_seconds=settings.jobs.interactive_aging_seconds)
@@ -346,7 +346,7 @@ def build(settings: Settings, initialize=False, allow_old=False, encoder_factory
 
 
 def image_files(settings: Settings):
-    return LocalImageFiles(settings.data_dir, settings.images, settings.display_cache.max_bytes)
+    return LocalImageFiles(settings.data_dir, settings.images, settings.display_cache.max_bytes, settings.image_stages)
 
 
 def maintenance():

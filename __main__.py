@@ -1,4 +1,4 @@
-"""Run the project with python . or by opening PVI.pyw."""
+"""Run Vistara-pvi with python . or by opening Vistara-pvi.pyw."""
 
 import subprocess
 import sys

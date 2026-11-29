@@ -179,7 +179,7 @@ class ManualAlbums:
         require(album["state"] == "ACTIVE", "NAVIGATION_STALE", "相册已归档")
         return album["revision"]
 
-    def members(self, tx, identity, visibility, cursor, limit, navigation=None, candidate_ids=None):
+    def members(self, tx, identity, visibility, cursor, limit, navigation=None, candidate_ids=None, page_offset=None):
         history = self.records.history(tx, identity)
         album = history["album"]
         preview = self.enabled() and album["state"] == "ACTIVE"
@@ -201,6 +201,7 @@ class ManualAlbums:
                     width=data["width"],
                     height=data["height"],
                     format=data["format"],
+                    display_name=(data.get("available_path") or member["asset_id"]).replace(chr(92), "/").rsplit("/", 1)[-1],
                     thumbnail_url=f"/api/assets/{member['asset_id']}/thumbnail",
                 )
             values.append(row)
@@ -218,18 +219,26 @@ class ManualAlbums:
             selected = set(candidate_ids)
             values = [v for v in values if v["asset_id"] in selected]
         start = self.offset(cursor, signature, len(values))
+        if page_offset is not None:
+            from pvi_core.kernel.navigation import clamped_page_offset
+
+            start = clamped_page_offset(page_offset, len(values), limit)
         if navigation is not None:
-            from pvi_core.kernel.navigation import target_position
+            from pvi_core.kernel.navigation import film_window, target_position
 
             position = next(
                 (i for i, a in enumerate(values) if a["asset_id"] == navigation["current_asset_id"]), None
             )
             require(position is not None, "NAVIGATION_CURRENT_UNAVAILABLE")
             target = target_position(position, len(values), navigation["action"])
-            start = max(0, target - 1)
-            limit = min(len(values), target + 2) - start
+            if navigation.get("filmstrip"):
+                start, limit = film_window(len(values), target)
+            else:
+                start = max(0, target - 1)
+                limit = min(len(values), target + 2) - start
         return {
             **({"position": target, "window_start": start} if navigation is not None else {}),
+            **({"page_offset": start} if page_offset is not None else {}),
             "album_id": identity,
             "album_revision": album["revision"],
             "store_id": self.store.local_user(tx),

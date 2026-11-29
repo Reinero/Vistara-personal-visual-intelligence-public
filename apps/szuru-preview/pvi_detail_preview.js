@@ -1,0 +1,84 @@
+"use strict";
+
+const router = require("./router.js");
+
+const prepared = new Map();
+const maxEncodedBytes = 12 * 1024 * 1024;
+
+function clear(except = []) {
+    for (const [key, entry] of prepared) {
+        if (!except.includes(key)) {
+            prepared.delete(key);
+            entry.abort.abort();
+            entry.promise.then(release, () => {});
+        }
+    }
+}
+
+function release(image) {
+    URL.revokeObjectURL(image.src);
+}
+
+function prepare(id, original = false) {
+    const abort = new AbortController();
+    const entry = {abort};
+    entry.promise = (async () => {
+        const variant = original ? "original" : "detail";
+        const url = "/media/" + encodeURIComponent(id) + "/" + variant;
+        let response = await fetch(url, {signal: abort.signal});
+        for (const delay of [120, 240]) {
+            if (response.status !== 429) break;
+            await new Promise(resolve => setTimeout(resolve, delay));
+            response = await fetch(url, {signal: abort.signal});
+        }
+        if (!response.ok) throw new Error("目标图片暂不可读");
+        const blob = await response.blob();
+        if (!original && blob.size > maxEncodedBytes) throw new Error("详情预览超出大小限制");
+        const image = new Image();
+        image.src = URL.createObjectURL(blob);
+        try {
+            await image.decode();
+            if (abort.signal.aborted) throw new Error("预览加载已取消");
+            image.dataset.pviReadyAt = performance.now();
+            if (original) image.dataset.pviOriginal = "true";
+            return image;
+        } catch (error) {
+            release(image);
+            throw error;
+        }
+    })();
+    return entry;
+}
+
+function take(scope, id, original) {
+    const key = scope + ":" + id;
+    const entry = !original && prepared.get(key);
+    if (entry) prepared.delete(key);
+    return (entry || prepare(id, original)).promise;
+}
+
+function warm(scope, ids) {
+    const keys = ids.filter(Boolean).map(id => [scope + ":" + id, id]);
+    clear(keys.map(([key]) => key));
+    for (const [key, id] of keys) {
+        if (prepared.has(key)) continue;
+        const entry = prepare(id);
+        prepared.set(key, entry);
+        entry.promise.catch(() => {
+            if (prepared.get(key) === entry) prepared.delete(key);
+        });
+    }
+}
+
+router.enter(null, (ctx, next) => {
+    if (!ctx.path.startsWith("/post/")) clear();
+    next();
+});
+
+function originalSupported(post) {
+    const budget = 32 * 1024 * 1024;
+    const browserFormats = ["image/jpeg", "image/png", "image/webp", "image/bmp", "image/x-icon", "image/avif"];
+    return browserFormats.includes(post.mimeType) && post.canvasWidth * post.canvasHeight * 4 <= budget && post.fileSize <= budget;
+}
+
+module.exports = {take, warm, clear, release, prepare, originalSupported};

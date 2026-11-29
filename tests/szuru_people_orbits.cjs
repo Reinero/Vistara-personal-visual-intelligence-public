@@ -33,7 +33,7 @@ for(const distances of [[0],[0,0,0,0],[0,.02,.02,.05,.09],Array.from({length:80}
  await expect(wall.locator("button:visible")).toHaveCount(start.faces.length);
  const all=await visible(),g=start.groups.find(g=>g.saved);
  await p.locator('[data-group="'+g.key+'"]').click();assert.deepEqual((await visible()).sort(),g.items.slice().sort());
- await p.getByRole("button",{name:"全部人脸",exact:true}).click();assert.deepEqual(await visible(),all);
+ await p.getByRole("button",{name:"人脸视图",exact:true}).click();assert.deepEqual(await visible(),all);
  const level=p.getByLabel("聚类粒度");
  const last=Number(await level.getAttribute("max"));
  await level.evaluate((e,n)=>{for(const v of [1,2,n]){e.value=v;e.dispatchEvent(new Event("input",{bubbles:true}));}},last);

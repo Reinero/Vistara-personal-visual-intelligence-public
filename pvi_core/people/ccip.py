@@ -12,14 +12,19 @@ def session(path):
     return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
 
 
+def detector_input(image):
+    scale = 640 / max(image.size)
+    w, h = (max(1, round(v * scale)) for v in image.size)
+    ox, oy = (640 - w) // 2, (640 - h) // 2
+    canvas = Image.new("RGB", (640, 640), (114, 114, 114))
+    canvas.paste(image.resize((w, h), Image.Resampling.BILINEAR), (ox, oy))
+    data = np.asarray(canvas, dtype=np.float32).transpose(2, 0, 1)[None] / 255
+    return data, scale, ox, oy
+
+
 def box_detector(detector, threshold, on_call=None):
-    def detect(image):
-        scale = 640 / max(image.size)
-        w, h = (max(1, round(v * scale)) for v in image.size)
-        ox, oy = (640 - w) // 2, (640 - h) // 2
-        canvas = Image.new("RGB", (640, 640), (114, 114, 114))
-        canvas.paste(image.resize((w, h), Image.Resampling.BILINEAR), (ox, oy))
-        data = np.asarray(canvas, dtype=np.float32).transpose(2, 0, 1)[None] / 255
+    def detect(image, prepared=None):
+        data, scale, ox, oy = detector_input(image) if prepared is None else prepared
         if on_call:
             on_call("detect")
         rows = detector.run(None, {"images": data})[0][0]
@@ -48,7 +53,7 @@ def box_detector(detector, threshold, on_call=None):
 def deepghs(weights, on_call=None):
     detector = session(weights / "anime_person_detection/model.onnx")
     feature = session(weights / "ccip_onnx/model_feat.onnx")
-    metric = session(weights / "ccip_onnx/model_metrics.onnx")
+    metric = None
 
     detect = box_detector(detector, 0.324, on_call)
 
@@ -68,6 +73,9 @@ def deepghs(weights, on_call=None):
         return features
 
     def distances(features):
+        nonlocal metric
+        if metric is None:
+            metric = session(weights / "ccip_onnx/model_metrics.onnx")
         if on_call:
             on_call("metric")
         return metric.run(None, {"input": np.asarray(features, dtype="float32")})[0]

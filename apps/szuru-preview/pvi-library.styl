@@ -1186,3 +1186,80 @@ body.darktheme
         margin: 0
         &:empty
             display: none
+
+.pvi-library-content
+    overflow-anchor: none
+
+.pvi-library .pvi-library-grid
+    display: block
+
+.pvi-tile-batch
+    display: grid
+    grid-template-columns: unquote('repeat(auto-fill, minmax(min(100%, var(--tile-size)), 1fr))')
+    gap: .65rem
+    margin-bottom: .65rem
+
+.pvi-original-ratio .pvi-tile-batch
+    display: flex
+    flex-wrap: wrap
+    align-items: flex-start
+    .pvi-library-tile
+        max-width: 100%
+        width: calc(var(--tile-size) * var(--tile-ratio, 1))
+        img
+            height: var(--tile-size)
+            object-fit: contain
+
+.pvi-library-rail .pvi-power
+    position: fixed
+    bottom: .75rem
+    left: .45rem
+    width: 3rem
+    place-items: center
+    z-index: 2
+
+.pvi-library .pvi-library-rail button.pvi-power,
+.darktheme .pvi-library .pvi-library-rail button.pvi-power
+    min-width: 44px
+    min-height: 44px
+    background: transparent
+    border-color: transparent
+    box-shadow: none
+    color: var(--lib-muted)
+    i
+        font-size: 1.1rem
+    &:hover:not(:disabled), &:focus-visible
+        background: transparent
+        color: var(--lib-text)
+    &:focus-visible
+        outline: 2px solid var(--lib-accent)
+        outline-offset: -3px
+
+@media (max-width: 720px)
+    .pvi-library-rail .pvi-power
+        position: static
+
+.pvi-system-log-filters
+    display: flex
+    align-items: center
+    gap: .6rem
+    flex-wrap: wrap
+
+.pvi-system-log-list
+    list-style: none
+    padding: 0
+    li
+        padding: .7rem 0
+        border-bottom: 1px solid currentColor
+    span, time
+        display: inline-block
+        margin-inline-end: 1rem
+    p
+        margin: .35rem 0
+    code
+        overflow-wrap: anywhere
+
+.pvi-system-level
+    font-weight: 700
+
+@require "vistara"

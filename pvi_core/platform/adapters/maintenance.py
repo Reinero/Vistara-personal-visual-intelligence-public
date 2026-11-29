@@ -10,6 +10,7 @@ from filelock import FileLock
 from sqlalchemy import text
 
 from pvi_core.kernel.correction_events import validate_ledger
+from pvi_core.kernel.source_publication_input import PAGE_CODEC
 from pvi_core.kernel.tag_types import checked
 from pvi_core.kernel.tag_types import checksum as content_checksum
 from pvi_core.kernel.types import PVIError
@@ -18,13 +19,21 @@ from pvi_core.people.ann import ROOT as PEOPLE_ANN_ROOT
 from pvi_core.people.ann import artifact_paths as people_ann_artifact_paths
 from pvi_core.platform.adapters.mixed_album_backup import requires_mixed_album_reader
 from pvi_core.platform.file_safety import directory_guard, has_link
+from pvi_core.taxonomy.adapters.source_page_storage import (
+    INLINE_PAGE_SQL,
+    POOL_TRIGGERS,
+    SHARED_PAGE_CODEC,
+    SHARED_PAGE_REVISION,
+    SHARED_PAGE_SQL,
+)
+from pvi_core.taxonomy.adapters import source_checkpoints
 from pvi_core.taxonomy.source_input_artifact import ARTIFACT as SOURCE_INPUT_ARTIFACT
 from pvi_core.taxonomy.source_input_artifact import ROOT as SOURCE_INPUT_ROOT
 from pvi_core.taxonomy.source_input_artifact import read_pages as read_source_input_pages
 from pvi_core.taxonomy.source_input_artifact import reference as source_input_reference
 from pvi_core.taxonomy.tag_index_storage import POSTINGS_FILE, ROOT as SOURCE_POSTINGS_ROOT
 from pvi_core.taxonomy.tag_index_storage import reference as source_postings_reference
-from pvi_core.vision.adapters.prediction_pack import PACK_MEMBER, PACK_ROOT, PredictionPackReaders
+from pvi_core.vision.adapters.prediction_pack import FRAME_REF, PACK_MEMBER, PACK_ROOT, PredictionPackReaders, read_frame
 
 
 def _maintenance_path(value):
@@ -91,7 +100,7 @@ def _validate_prediction_outputs(database_path: Path, root: Path, files):
                     or ":" in ref
                     or any(part in {"", ".", ".."} for part in ref.split("/"))
                     or not ref.startswith("tag-predictions/")
-                    or not ref.endswith(".json")
+                    or not (ref.endswith(".json") or FRAME_REF.fullmatch(ref))
                 ):
                     raise PVIError("BACKUP_CORRUPT", "Required prediction output missing from backup", 409)
                 if ref.startswith(PACK_ROOT + "/"):
@@ -100,7 +109,7 @@ def _validate_prediction_outputs(database_path: Path, root: Path, files):
                     path = root / ref
                     if ref not in files or not path.resolve().is_relative_to(root) or path.is_symlink():
                         raise PVIError("BACKUP_CORRUPT", "Unsafe or missing prediction output", 409)
-                    raw = path.read_text(encoding="utf-8")
+                    raw = read_frame(path, row["checksum"]).decode("utf-8") if FRAME_REF.fullmatch(ref) else path.read_text(encoding="utf-8")
                 output = checked(raw, row["checksum"])
                 version = output.get("format_version")
                 recipe_id = row["execution_recipe_id"] if "execution_recipe_id" in row.keys() else None
@@ -219,6 +228,7 @@ def _source_input_files(database_path):
 
 
 def _validate_source_chunks(database_path):
+    from pvi_core.taxonomy.source_publication import chunk_belongs, stable_chunk
     from pvi_core.kernel.confirmed_initialization import validate_input
     from pvi_core.kernel.source_publication_input import MARKER, read_input
 
@@ -232,6 +242,17 @@ def _validate_source_chunks(database_path):
             has_pages = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tag_source_input_pages'"
             ).fetchone()
+            has_pool = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tag_source_input_blobs'"
+            ).fetchone()
+            if has_pool:
+                triggers = dict(db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'"))
+                for name, definition in POOL_TRIGGERS.items():
+                    if " ".join((triggers.get(name) or "").split()) != " ".join(definition.split()):
+                        raise ValueError("missing or modified frozen page pool trigger")
+                if db.execute("""SELECT 1 FROM tag_source_input_blobs b WHERE NOT EXISTS(
+                    SELECT 1 FROM tag_source_input_pages p WHERE p.blob_digest=b.digest) LIMIT 1""").fetchone():
+                    raise ValueError("unreferenced frozen page payload")
             for row in db.execute("SELECT * FROM tag_projections WHERE format_version=3"):
                 data = checked(row["data_json"], row["checksum"])
                 if (
@@ -252,8 +273,7 @@ def _validate_source_chunks(database_path):
                     content = checked(chunk["data_json"], chunk["checksum"])
                     if (
                         content_checksum(content) != cid
-                        or content["input_hash"] != data["input_hash"]
-                        or content["index"] != index
+                        or not chunk_belongs(content, data, index)
                     ):
                         raise ValueError("source chunk identity")
                     observations = set()
@@ -283,13 +303,25 @@ def _validate_source_chunks(database_path):
                             raise ValueError("missing model observation")
                 if count != data["asset_count"]:
                     raise ValueError("missing asset")
+            if db.execute("SELECT version_num FROM alembic_version").fetchone()[0] >= source_checkpoints.REVISION:
+                source_checkpoints.validate_layout(db)
             for row in db.execute("SELECT * FROM tag_source_builds"):
                 header = checked(row["input_json"], row["checksum"])
+                if row["state"] == "RETIRED":
+                    bound = db.execute("""SELECT h.handoff_id FROM ingest_handoff_publications h
+                        JOIN jobs j USING(job_id) WHERE j.job_id=? AND j.state='SUCCEEDED'""",
+                        (row["job_id"],)).fetchone()
+                    if (not bound or not header.get("scope_handoff_id") or bound[0] != header["scope_handoff_id"]
+                            or row["projection_id"] is not None or row["chunks_json"] != "[]"
+                            or row["input_artifact"] is not None
+                            or db.execute("SELECT 1 FROM tag_source_input_pages WHERE build_id=?", (row["build_id"],)).fetchone()):
+                        raise ValueError("retired publication binding changed")
+                    continue
                 if MARKER in header and not has_pages:
                     raise ValueError("source input page table missing")
                 pages = db.execute(
-                    "SELECT ordinal,data_json FROM tag_source_input_pages WHERE build_id=? ORDER BY ordinal",
-                    (row["build_id"],),
+                    SHARED_PAGE_SQL if has_pool else INLINE_PAGE_SQL,
+                    {"id": row["build_id"]},
                 ) if has_pages else ()
                 if MARKER not in header and next(iter(pages), None) is not None:
                     raise ValueError("unexpected source input page")
@@ -309,15 +341,15 @@ def _validate_source_chunks(database_path):
                         or json.loads(job["payload_json"])["build_id"] != row["build_id"]
                     ):
                         raise ValueError("initialization job mismatch")
-                for index, cid in enumerate(json.loads(row["chunks_json"])):
+                for index, cid in enumerate(source_checkpoints.chunks(db, row["build_id"], row["chunks_json"])):
                     chunk = db.execute("SELECT * FROM tag_source_chunks WHERE chunk_id=?", (cid,)).fetchone()
                     if not chunk:
                         raise ValueError("missing checkpoint chunk")
                     content = checked(chunk["data_json"], chunk["checksum"])
                     if (
                         content_checksum(content) != cid
-                        or content["input_hash"] != row["checksum"]
-                        or content["index"] != index
+                        or (not stable_chunk(content) and
+                            (content["input_hash"] != row["checksum"] or content["index"] != index))
                     ):
                         raise ValueError("checkpoint identity")
     except (OSError, ValueError, KeyError, TypeError, sqlite3.DatabaseError, PVIError) as exc:
@@ -440,10 +472,15 @@ def _validate_scope_manifests(database_path, root, files):
                     or job["kind"] != "assets.scope_prepare"
                     or job["library_id"] != row["library_id"]
                     or not isinstance(payload, dict)
-                    or payload.get("payload_version") != 1
+                    or payload.get("payload_version") != (2 if "tag_context" in payload else 1)
                     or payload.get("preparation_id") != row["preparation_id"]
                 ):
                     raise ValueError("scope task identity mismatch")
+                if payload.get("payload_version") == 2:
+                    from pvi_core.kernel.ingest_handoff import validate_source_context
+                    validate_source_context(payload["tag_context"])
+                    if not payload["tag_context"].get("review_sources"):
+                        raise ValueError("scan request has no selected sources")
                 ref = row["manifest_ref"]
                 if ref is None:
                     if (
@@ -1149,6 +1186,14 @@ def _requires_confirmed_reader(database_path):
         )
 
 
+def _has_row_progress(path):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='tag_source_progress'").fetchone():
+            return False
+        return bool(db.execute("SELECT 1 FROM tag_source_builds WHERE chunks_json=? LIMIT 1",
+                               (source_checkpoints.MARK,)).fetchone())
+
+
 def _required_formats(version):
     formats = {"source_publication_build": ["source-publication-v1", "source-publication-v2"]}
     if version >= 3:
@@ -1162,12 +1207,23 @@ def _required_formats(version):
         formats["execution_recipe"] = ["model-execution-recipe-v1"]
     if version >= 7:
         formats["prediction_storage"] = ["tag-prediction-pack-v1"]
+    if version >= 8:
+        formats["prediction_storage"].append("tag-prediction-frame-v1")
+        formats["thumbnail_storage"] = ["png", "lossless-webp"]
+    if version >= 9:
+        formats["source_chunk_storage"] = ["stable-v1", "retired-scoped-input-v1"]
+    if version >= 10:
+        formats["source_input_page_storage"] = [PAGE_CODEC]
+    if version >= 11:
+        formats["source_input_page_storage"].append(SHARED_PAGE_CODEC)
+    if version >= 12:
+        formats["source_build_progress"] = ["ordinal-v1"]
     return formats
 
 
 def _manifest_revision(manifest):
     version = manifest.get("format_version")
-    if type(version) is not int or version not in (1, 2, 3, 4, 5, 6, 7):
+    if type(version) is not int or not 1 <= version <= 12:
         raise PVIError("BACKUP_INCOMPATIBLE", "不支持此备份清单版本", 409)
     schema = manifest.get("schema")
     if version >= 2:
@@ -1181,6 +1237,34 @@ def _manifest_revision(manifest):
     if not isinstance(schema, str):
         raise PVIError("BACKUP_INCOMPATIBLE", "不支持此备份数据库版本", 409)
     return schema
+
+
+def _requires_stable_source_reader(database_path):
+    with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='tag_source_chunks'").fetchone():
+            return False
+        return bool(db.execute("""SELECT 1 FROM tag_projections
+            WHERE json_extract(data_json,'$.chunk_storage')='stable-v1'
+            UNION ALL SELECT 1 FROM tag_source_builds WHERE state='RETIRED'
+            UNION ALL SELECT 1 FROM tag_source_chunks
+                WHERE substr(data_json,-24) LIKE '%"storage":"stable-v1"}'
+            LIMIT 1""").fetchone())
+
+
+def _requires_source_input_page_codec(database_path):
+    with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='tag_source_input_pages'").fetchone():
+            return False
+        return bool(db.execute(
+            "SELECT 1 FROM tag_source_input_pages WHERE typeof(data_json)='blob' LIMIT 1"
+        ).fetchone())
+
+
+def _requires_shared_source_pages(database_path):
+    with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='tag_source_input_blobs'").fetchone():
+            return False
+        return bool(db.execute("SELECT 1 FROM tag_source_input_blobs LIMIT 1").fetchone())
 
 
 def _requires_rendition_reader(database_path):
@@ -1305,6 +1389,16 @@ def backup(store, data_dir: Path, destination: Path, *, locked=False):
         version = max(
             1, 2 * requires_v2, 3 * requires_v3, 4 * requires_v4, 5 * requires_v5, 6 * requires_v6, 7 * requires_v7
         )
+        if any(FRAME_REF.fullmatch(ref) or ref.endswith(".webp") for ref in files):
+            version = max(version, 8)
+        if _requires_stable_source_reader(destination / "pvi.sqlite3"):
+            version = max(version, 9)
+        if _requires_source_input_page_codec(destination / "pvi.sqlite3"):
+            version = max(version, 10)
+        if _requires_shared_source_pages(destination / "pvi.sqlite3"):
+            version = max(version, 11)
+        if _has_row_progress(destination / "pvi.sqlite3"):
+            version = 12
         schema = (
             {
                 "database_revision": store.schema_version(),
@@ -1376,6 +1470,9 @@ def inspect_backup(source: Path):
         "0032_people_ann_changes",
         "0033_source_input_revision",
         "0034_source_input_artifact",
+        "0035_source_input_page_codec",
+        SHARED_PAGE_REVISION,
+        source_checkpoints.REVISION,
     }:
         raise PVIError("BACKUP_INCOMPATIBLE", "Unsupported backup schema", 409)
     for ref, checksum in manifest["files"].items():
@@ -1384,6 +1481,8 @@ def inspect_backup(source: Path):
         if (
             ref != "pvi.sqlite3"
             and not (ref.startswith("thumbnails/") and ref.endswith(".png"))
+            and not (manifest["format_version"] >= 8 and ref.startswith("thumbnails/") and ref.endswith(".webp"))
+            and not (manifest["format_version"] >= 8 and FRAME_REF.fullmatch(ref))
             and not (manifest["format_version"] >= 7 and PACK_MEMBER.fullmatch(ref))
             and not PEOPLE_ANN_ARTIFACT.fullmatch(ref)
             and not POSTINGS_FILE.fullmatch(ref)
@@ -1429,8 +1528,21 @@ def inspect_backup(source: Path):
         raise PVIError("BACKUP_INCOMPATIBLE", "混合查询相册需要备份清单v5，禁止伪装旧备份", 409)
     if _requires_recipe_reader(source / "pvi.sqlite3") and version < 6:
         raise PVIError("BACKUP_INCOMPATIBLE", "执行配方需要备份清单v6，禁止伪装旧备份", 409)
+    if _requires_stable_source_reader(source / "pvi.sqlite3") and version < 9:
+        raise PVIError("BACKUP_INCOMPATIBLE", "来源分块需要备份清单 v9。", 409)
+    if _requires_source_input_page_codec(source / "pvi.sqlite3") and (
+        version < 10 or database_revision < "0035_source_input_page_codec"
+    ):
+        raise PVIError("BACKUP_INCOMPATIBLE", "压缩冻结输入页需要备份清单 v10 和相容的数据库版本。", 409)
+    if _requires_shared_source_pages(source / "pvi.sqlite3") and (
+        version < 11 or database_revision < SHARED_PAGE_REVISION
+    ):
+        raise PVIError("BACKUP_INCOMPATIBLE", "共享冻结输入页需要备份清单 v11 和相容的数据库版本。", 409)
     if _referenced_pack_directories(source / "pvi.sqlite3") and version < 7:
         raise PVIError("BACKUP_INCOMPATIBLE", "预测分片需要备份清单 v7，不能用旧版备份读取", 409)
+    if (version >= 12 and database_revision < source_checkpoints.REVISION
+            or _has_row_progress(source / "pvi.sqlite3") and version < 12):
+        raise PVIError("BACKUP_INCOMPATIBLE", "分行检查点需要 v12 备份读取器。", 409)
     return manifest, database_revision
 
 
@@ -1491,7 +1603,8 @@ def gc_thumbnails(store, data_dir: Path, apply=False):
                 ).scalars()
             )
         root = (data_dir / "thumbnails").resolve()
-        orphaned = [p for p in root.rglob("*.png") if p.relative_to(root).as_posix() not in refs]
+        orphaned = [p for p in root.rglob("*") if p.is_file() and p.suffix in {".png", ".webp"}
+                    and p.relative_to(root).as_posix() not in refs]
         if apply:
             for path in orphaned:
                 if path.resolve().is_relative_to(root) and not path.is_symlink():

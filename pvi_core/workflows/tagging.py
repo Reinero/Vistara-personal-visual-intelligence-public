@@ -10,6 +10,7 @@ import secrets
 import time
 from traceback import extract_tb
 
+from pvi_core.assets.raster import source_digest
 from pvi_core.kernel.execution_recipes import CPU_FALLBACK_MAX_IMAGES, FALLBACK_ERRORS, validate_device_state
 from pvi_core.kernel.tag_types import canonical, checked, checksum, require
 from pvi_core.kernel.types import PVIError, now, uid
@@ -631,16 +632,14 @@ class TaggingWorkflows:
                             "PREDICTION_CACHE_MISS",
                             "所选配方没有完整预测，已跳过推理",
                         )
-                        raw = self.assets.original(aid)[0]
-                        require(
-                            hashlib.sha256(raw).hexdigest() == asset["sha256"], "PREDICTION_INPUT_CHANGED"
-                        )
-                        if cached:
-                            with self.store.read() as tx:
-                                self.vision.validated_output(tx, cached, asset, frozen["fingerprint"])
-                            output = cached
-                        else:
-                            output, cached = infer(asset, raw)
+                        with self.assets.prediction_source(aid) as raw:
+                            require(source_digest(raw) == asset["sha256"], "PREDICTION_INPUT_CHANGED")
+                            if cached:
+                                with self.store.read() as tx:
+                                    self.vision.validated_output(tx, cached, asset, frozen["fingerprint"])
+                                output = cached
+                            else:
+                                output, cached = infer(asset, raw)
                     else:
                         payload, tags = self.assets.legacy_metadata(
                             aid, frozen["formats"], frozen["library_ids"]

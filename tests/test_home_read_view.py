@@ -100,6 +100,41 @@ def test_read_view_keeps_pages_and_discards_revoked_files(dual, tmp_path):
     assert api.post("/api/browse/home", json={"limit": 2}).json()["home_view"]["updating"] is False
 
 
+def test_incoming_collection_warms_independently_of_existing_library(client, container, source, tmp_path):
+    incoming_root = tmp_path / "incoming"
+    incoming_root.mkdir()
+    with container.store.write() as tx:
+        existing = container.assets.register(tx, str(source), "Existing")
+        incoming = container.assets.register(tx, str(incoming_root), "Incoming")
+    for offset, (folder, library) in enumerate(((source, existing), (incoming_root, incoming))):
+        folder.mkdir(exist_ok=True)
+        if offset:
+            with container.store.write() as tx:
+                container.workflows.queue(tx, incoming["library_id"], catalog_only=True)
+            ordinary = client.post("/api/browse/home", json={"limit": 42}).json()
+            initial = client.post(
+                "/api/browse/home?bootstrap=true",
+                json={"limit": 42, "filters": {"library_ids": [library["library_id"]]}},
+            ).json()
+            assert ordinary["total_count"] >= 42
+            assert initial["total_count"] == 0 and initial["home_view"]["warming"]
+        for n in range(42):
+            source_file = folder / f"generated-{n}.png"
+            Image.new("RGB", (16, 16), (n + 50 * offset, 33, 54)).save(source_file)
+            info = container.assets.inspect(source_file, folder)
+            with container.store.write() as tx:
+                container.assets.record(tx, library["library_id"], source_file, info, "test")
+    fresh = client.post(
+        "/api/browse/home?bootstrap=true",
+        json={"limit": 42, "filters": {"library_ids": [incoming["library_id"]]}},
+    ).json()
+    assert len(fresh["items"]) == 42 and not fresh["home_view"]["warming"]
+    assert fresh["home_view"]["version"] != initial["home_view"]["version"]
+    assert client.get("/api/browse/home-view", params={"view": initial["home_view"]["version"]}).status_code == 409
+    assert client.get("/api/browse/home-view", params={"view": ordinary["home_view"]["version"]}).status_code == 200
+    assert client.get("/api/browse/home-view", params={"view": fresh["home_view"]["version"]}).status_code == 200
+
+
 def test_copy_can_change_file_choice_and_folder_membership(dual, tmp_path):
     container, api, *_ = dual
     root = tmp_path / "0-incoming"
@@ -153,3 +188,36 @@ def test_view_expiry_is_enforced_before_background_timer(client, container, tmp_
     assert stale.status_code == 409 and stale.json()["error"]["code"] == "HOME_VIEW_STALE"
     next_page = client.post("/api/browse/home", json={}).json()["home_view"]
     assert next_page["updating"] and next_page["version"] != first["version"]
+
+
+def test_initial_home_refreshes_short_page_then_holds_full_snapshot(dual, tmp_path):
+    container, api, *_ = dual
+    root = tmp_path / "bootstrap"
+    root.mkdir()
+    with container.store.write() as tx:
+        incoming = container.assets.register(tx, str(root), "initial")
+        container.workflows.queue(tx, incoming["library_id"], catalog_only=True)
+
+    def add(number):
+        path = root / f"{number}.png"
+        Image.new("RGB", (32, 30), (number, number, 90)).save(path)
+        info = container.assets.inspect(path, root, warm_display=False)
+        with container.store.write() as tx:
+            return container.assets.record(tx, incoming["library_id"], path, info, "bootstrap")
+
+    endpoint = "/api/browse/home?bootstrap=true"
+    first = api.post(endpoint, json={"limit": 42}).json()
+    assert first["home_view"]["warming"]
+    inserted = add(1)
+    second = api.post(endpoint, json={"limit": 42}).json()
+    assert second["home_view"]["version"] != first["home_view"]["version"]
+    assert inserted in {item["asset_id"] for item in second["items"]}
+    for n in range(2, 45):
+        add(n)
+    full = api.post(endpoint, json={"limit": 42}).json()
+    assert len(full["items"]) == 42
+    assert not full["home_view"]["warming"]
+    added_after = add(50)
+    held = api.post(endpoint, json={"limit": 42}).json()
+    assert held["home_view"] == full["home_view"]
+    assert added_after not in {item["asset_id"] for item in held["items"]}

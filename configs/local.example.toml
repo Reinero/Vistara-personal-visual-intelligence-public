@@ -32,13 +32,19 @@ lease_seconds = 60
 max_attempts = 4
 
 [images]
-max_bytes = 104857600
+max_bytes = 201326592
 max_pixels = 40000000
 thumbnail_size = 512
 
 # Disposable display renditions only; independent of model-input caching (P5).
+[image_stages]
+ingest_source_bytes = 2147483648
+preview_source_bytes = 2147483648
+tag_source_bytes = 2147483648
+people_source_bytes = 2147483648
+
 [display_cache]
-max_bytes = 8589934592 # 8 GiB, positive byte quota; full cache rejects new generation.
+max_bytes = 1073741824 # 1 GiB, positive byte quota; full cache rejects new generation.
 
 
 # Exact CPU inputs for retry/reprocessing hot sets, separate from display previews.

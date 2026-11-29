@@ -27,6 +27,7 @@ def test_people_groups_order_medoid_and_undo(client, container):
                 ),
                 {"a": asset},
             )
+            db.execute(text("INSERT OR IGNORE INTO asset_visibility(asset_id) VALUES(:a)"), {"a": asset})
             db.execute(text("INSERT INTO people_scans VALUES(:a,'job')"), {"a": asset})
         for i, ident in enumerate(faces):
             db.execute(
@@ -64,6 +65,30 @@ def test_people_groups_order_medoid_and_undo(client, container):
     saved = view("hdb")
     assert saved["faces"] == first["faces"] and saved["groups"][0]["items"] == faces[:2]
     assert view("step-0")["groups"][0] == saved["groups"][0]
+    gallery = client.post("/api/browse/assets", json={"group_by": "people"})
+    assert gallery.status_code == 200, gallery.text
+    grouped = {row["asset_id"]: row["group_label"] for row in gallery.json()["items"]}
+    assert grouped[ids[0]] == "演练"
+    assert grouped[ids[1]].startswith("候选组 ")
+    scope = {"area": "people", "group": saved["groups"][0]["key"],
+             "filters": {"sort_keys": ["name_desc"], "group_by": "people"}}
+    photos = client.post("/api/browse/gallery-scope", json=scope)
+    assert photos.status_code == 200, photos.text
+    assert [(row["asset_id"], row["face_count"], row["group_label"]) for row in photos.json()["items"]] == [
+        (ids[0], 2, "演练")
+    ]
+    film = client.post("/api/browse/gallery-scope", json=scope | {"anchor": ids[0]})
+    assert film.json()["filmstrip"] == ids[:1]
+    detail = client.get("/api/people/asset/" + ids[0]).json()
+    assert detail["scanned"] and detail["version"] == saved["version"]
+    assert detail["faces"] == [
+        {"id": face, "group": saved["groups"][0]["key"], "name": "演练"} for face in faces[:2]
+    ]
+    assert client.get("/api/people/asset/" + ids[1]).json()["faces"] == [
+        {"id": faces[2], "group": None, "name": None}
+    ]
+    around = client.get("/api/people/around/" + ids[0], params={"group": saved["groups"][0]["key"]}).json()
+    assert around["filmstrip"] == ids[:1]
     rec = client.get("/api/people", params={"face": faces[-1]}).json()["choices"]
     assert rec[0]["closest"] == faces[1] and rec[0]["key"] == saved["groups"][0]["key"]
     assert edit(dict(action="undo", version=saved["version"]), "undo").status_code == 200

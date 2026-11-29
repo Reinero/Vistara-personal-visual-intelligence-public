@@ -4,13 +4,14 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from pvi_core.assets.raster import RasterFormat
 from pvi_core.assets.scope_types import relative_path
 from pvi_core.kernel.time_bounds import utc_nanoseconds
 from pvi_core.platform.config import StrictModel
 
 
 class CatalogClause(StrictModel):
-    field: Literal["folder", "name", "date", "score", "favorite"]
+    field: Literal["folder", "name", "date", "score", "favorite", "orientation"]
     value: str = Field(min_length=1, max_length=128)
     exclude: bool = Field(default=False, strict=True)
     start: datetime | None = None
@@ -35,7 +36,35 @@ class CatalogClause(StrictModel):
             raise ValueError("invalid personal score")
         if self.field == "favorite" and self.value not in {"yes", "no"}:
             raise ValueError("favorite requires yes or no")
+        if self.field == "orientation" and self.value not in {"landscape", "square", "portrait"}:
+            raise ValueError("invalid image orientation")
         return self
+
+
+BrowseOrder = Literal[
+    "name_asc",
+    "name_desc",
+    "imported_asc",
+    "imported_desc",
+    "modified_asc",
+    "modified_desc",
+    "bytes_asc",
+    "bytes_desc",
+    "area_asc",
+    "area_desc",
+    "path_asc",
+    "path_desc",
+    "created_asc",
+    "created_desc",
+    "format_asc",
+    "format_desc",
+    "rating_asc",
+    "rating_desc",
+    "orientation_asc",
+    "orientation_desc",
+]
+BrowseSortKey = BrowseOrder | Literal["tags_asc", "tags_desc"]
+GalleryGroup = Literal["none", "path", "format", "people", "week", "month", "year"]
 
 
 class BrowseFilters(StrictModel):
@@ -45,7 +74,7 @@ class BrowseFilters(StrictModel):
     directory: str | None = None
     recursive: bool = True
     path_text: str = Field(default="", max_length=500)
-    formats: list[Literal["JPEG", "PNG", "WEBP"]] = Field(default_factory=list)
+    formats: list[RasterFormat] = Field(default_factory=list)
     min_bytes: int | None = Field(default=None, ge=0, le=2**63 - 1)
     max_bytes: int | None = Field(default=None, ge=0, le=2**63 - 1)
     min_width: int | None = Field(default=None, ge=0, le=2**63 - 1)
@@ -59,28 +88,10 @@ class BrowseFilters(StrictModel):
     imported_unknown: bool = Field(default=False, strict=True)
     favorite: bool | None = Field(default=None, strict=True)
     catalog_clauses: list[CatalogClause] = Field(default_factory=list, max_length=12)
-    sort: Literal[
-        "name_asc",
-        "name_desc",
-        "imported_asc",
-        "imported_desc",
-        "modified_asc",
-        "modified_desc",
-        "bytes_asc",
-        "bytes_desc",
-        "area_asc",
-        "area_desc",
-        "path_asc",
-        "path_desc",
-        "created_asc",
-        "created_desc",
-        "format_asc",
-        "format_desc",
-        "rating_asc",
-        "rating_desc",
-        "orientation_asc",
-        "orientation_desc",
-    ] = "imported_desc"
+    sort: BrowseOrder = "imported_desc"
+    sort_keys: list[BrowseSortKey] = Field(default_factory=list, max_length=3)
+    group_by: GalleryGroup = "none"
+    gallery_assets: list[str] | None = None
 
     @field_validator("directory")
     @classmethod
@@ -89,6 +100,8 @@ class BrowseFilters(StrictModel):
 
     @model_validator(mode="after")
     def bounds(self):
+        if len({key.rsplit("_", 1)[0] for key in self.sort_keys}) != len(self.sort_keys):
+            raise ValueError("排序条件不能重复")
         for kind in ("bytes", "width", "height"):
             lo, hi = getattr(self, "min_" + kind), getattr(self, "max_" + kind)
             if lo is not None and hi is not None and lo > hi:

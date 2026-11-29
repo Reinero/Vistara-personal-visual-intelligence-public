@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pvi"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first Personal Visual Intelligence"
 requires-python = ">=3.11,<3.12"
 dependencies = [
   "fastapi>=0.115,<1", "uvicorn>=0.34,<1", "pydantic>=2.10,<3",
   "sqlalchemy>=2.0,<2.1", "alembic>=1.14,<2", "pillow>=11,<13",
-  "typer>=0.15,<1", "filelock>=3.17,<4", "psutil>=6,<8",
+  "typer>=0.15,<1", "filelock>=3.17,<4", "psutil>=6,<8", "zstandard==0.23.0",
 ]
 
 [project.optional-dependencies]

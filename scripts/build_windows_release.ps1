@@ -17,7 +17,7 @@ if ($LASTEXITCODE -ne 0 -or $metadata -notmatch '(?m)^version = "([0-9]+\.[0-9]+
     throw 'Expected a numeric release version in pyproject.toml.'
 }
 $version = $Matches[1]
-$filename = "PVI-$version-windows-x64-setup.exe"
+$filename = "Vistara-pvi-$version-windows-x64-setup.exe"
 $temporary = Join-Path ([IO.Path]::GetTempPath()) ('pvi-release-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $temporary | Out-Null
 $payload = Join-Path $temporary 'payload.zip'
@@ -26,7 +26,7 @@ $source = Join-Path $temporary 'WindowsSetup.cs'
 $binary = Join-Path $temporary $filename
 try {
     git -C $repo archive --format=zip "--output=$payload" $revision -- `
-        .python-version LICENSE README.md PVI.pyw __main__.py pyproject.toml uv.lock `
+        .python-version LICENSE README.md PVI.pyw Vistara-pvi.pyw __main__.py pyproject.toml uv.lock `
         configs migrations pvi_core services scripts/install_windows.ps1 scripts/initialize_windows_models.py
     if ($LASTEXITCODE -ne 0) { throw 'Could not archive the application.' }
     $entry = git -C $repo show "$($revision):scripts/WindowsSetup.cs"
@@ -34,7 +34,7 @@ try {
     $entry | Set-Content -LiteralPath $source -Encoding utf8
     @"
 using System.Reflection;
-[assembly: AssemblyTitle("Personal Visual Intelligence Setup")]
+[assembly: AssemblyTitle("Vistara-pvi Setup")]
 [assembly: AssemblyVersion("$version.0")]
 [assembly: AssemblyFileVersion("$version.0")]
 internal static class ReleaseIdentity

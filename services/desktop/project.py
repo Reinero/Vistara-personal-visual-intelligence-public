@@ -50,7 +50,7 @@ def open_project(config=None, *, browser=webbrowser.open):
     state = owner.inspect(entry, count_assets=False)
     running = owner.runtime.probe(entry.settings)
     needs_restart = running and (
-        running["status"].get("project_entry") != "people-file-move-v1"
+        running["status"].get("project_entry") != "vistara-source-checkpoints-v1"
         or running["status"].get("config_digest")
         != hashlib.sha256(entry.settings.model_dump_json().encode()).hexdigest()
     )
@@ -60,7 +60,7 @@ def open_project(config=None, *, browser=webbrowser.open):
     if confirm_upgrade:
         from tkinter import messagebox
 
-        if not messagebox.askyesno("升级 PVI 图库", "打开前需要备份并升级当前数据库。现在继续？"):
+        if not messagebox.askyesno("升级 Vistara-pvi 图库", "打开前需要备份并升级当前数据库。现在继续？"):
             return
     if needs_restart:
         owner.runtime.stop(entry.settings)
@@ -72,7 +72,7 @@ def open_project(config=None, *, browser=webbrowser.open):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="打开本地 PVI 项目")
+    parser = argparse.ArgumentParser(description="打开 Vistara-pvi 本地图库")
     parser.add_argument("--config", type=Path)
     args = parser.parse_args()
     try:
@@ -80,5 +80,5 @@ def main():
     except Exception as exc:
         from tkinter import messagebox
 
-        messagebox.showerror("无法打开 PVI", str(exc))
+        messagebox.showerror("无法打开 Vistara-pvi", str(exc))
         raise SystemExit(1) from exc

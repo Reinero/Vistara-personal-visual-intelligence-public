@@ -94,6 +94,7 @@ def snapshot(store, legacy_only=True):
         if legacy_only:
             assert result.pop("people_face_changes", []) == []
             assert result.pop("tag_source_input_pages", []) == []
+            assert result.pop("tag_source_input_blobs", []) == []
             assert result.pop("tag_user_aliases", []) == []
             assert result.pop("collection_lifecycle", []) == []
             for table in ("people_faces", "people_scans", "people_edits", "people_imports"):

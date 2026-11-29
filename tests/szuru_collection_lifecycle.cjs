@@ -13,8 +13,8 @@ async function run(browser, root, kind, reopen) {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     const get = async url => (await (await page.request.get(session.url + url)).json());
-    const settings = () => page.getByRole("link", {name: "Setting", exact: true}).click();
-    const home = () => page.getByRole("link", {name: "Home", exact: true}).click();
+    const settings = () => page.getByRole("link", {name: "合集", exact: true}).click();
+    const home = () => page.getByRole("link", {name: "Vistara-pvi", exact: true}).click();
     const list = async () => (await get("/api/pvi/libraries")).items;
     const open = async () => {
         await page.goto(session.url + "/#token=" + session.token);

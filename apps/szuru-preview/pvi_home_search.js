@@ -77,8 +77,17 @@ function labelOf(term) {
     return (term.group === "exclude" ? "排除 " : "") + value;
 }
 
-function installHomeSearch(host, form, draft, parameters, navigate, browseVersion) {
+function installHomeSearch(host, form, draft, parameters, navigate, browseVersion, resultBar, conditionsHost) {
     const applied = termsOf(parameters);
+    const orientations = {landscape: "横图", square: "方图", portrait: "竖图"};
+    const activeOrientation = applied.find(term => term.field === "orientation" && term.group === "include");
+    const layoutFilter = select("画面比例", Object.assign({any: "不限比例"}, orientations),
+        activeOrientation && activeOrientation.value);
+    const quickFavorite = term => term.field === "favorite" && term.value === "yes" && term.group === "include";
+    const favorite = element("input", "", {type: "checkbox"});
+    favorite.checked = applied.some(quickFavorite);
+    const favoriteLabel = element("label", "仅收藏", {class: "pvi-lib-check"});
+    favoriteLabel.prepend(favorite);
     let pending = [], options = [], active = -1, generation = 0, composing = false, timer;
     const source = select("模型范围", scopes, parameters.source);
     const mode = select("匹配方式", {AND: "全部满足", OR: "任一满足"}, parameters.mode);
@@ -87,10 +96,12 @@ function installHomeSearch(host, form, draft, parameters, navigate, browseVersio
     const menu = element("ul", "", {id: "pvi-home-suggestions", class: "pvi-command-menu", role: "listbox", "aria-label": "搜索候选", hidden: ""});
     const appliedChips = element("div", "", {class: "pvi-conditions", "aria-label": "当前筛选"});
     const error = element("p", "", {role: "alert"});
+    const suggestionStatus = element("small", "", {role: "status", hidden: ""});
     const more = element("details", "", {class: "pvi-search-disclosure"});
-    const summary = element("summary", "筛选");
+    const summary = element("summary", conditionsHost ? "高级" : "筛选");
     const filterPanel = element("div", "", {class: "pvi-search-filter-panel"});
-    filterPanel.append(mode.wrapper, button("高级搜索", () => {
+    if (!conditionsHost) filterPanel.append(layoutFilter.wrapper);
+    filterPanel.append(favoriteLabel, mode.wrapper, button("高级搜索", () => {
         more.open = false;
         enterCommands();
     }));
@@ -101,16 +112,19 @@ function installHomeSearch(host, form, draft, parameters, navigate, browseVersio
         more.open = false;
         summary.focus();
     });
-    layout.append(chips, draft, menu);
+    const shortcut = element("kbd", "Ctrl K", {"aria-hidden": "true"});
+    layout.append(element("i", "", {class: "fa fa-search", "aria-hidden": "true"}), chips, draft, shortcut, menu);
     form.prepend(layout);
     form.append(source.wrapper, more);
-    host.append(appliedChips, error);
+    if (conditionsHost) conditionsHost.prepend(appliedChips);
+    else resultBar.insertBefore(appliedChips, resultBar.children[1] || null);
+    host.append(suggestionStatus, error);
     draft.setAttribute("aria-label", "输入标签");
     draft.setAttribute("role", "combobox");
     draft.setAttribute("aria-autocomplete", "list");
     draft.setAttribute("aria-controls", menu.id);
     draft.setAttribute("autocomplete", "off");
-    draft.placeholder = "中文、别名或英文原词";
+    draft.placeholder = "搜索标签、别名、英文原词或 $name:文件名";
 
     const go = next => navigate(replaceTerms({source: source.input.value, mode: mode.input.value}, next));
     function addPending(items) {
@@ -122,12 +136,14 @@ function installHomeSearch(host, form, draft, parameters, navigate, browseVersio
     function drawChips() {
         chips.replaceChildren();
         for (const [index, term] of pending.entries()) {
-            const chip = element("span", labelOf(term), {class: "pvi-chip"});
+            const chip = element("span", term.field === "orientation" ? orientations[term.value] : labelOf(term), {class: "pvi-chip"});
             chip.append(button("×", () => {pending.splice(index, 1); drawChips(); draft.focus();}, "移除待搜索 " + term.value));
             chips.append(chip);
         }
     }
     function showMenu(entries) {
+        suggestionStatus.hidden = true;
+        suggestionStatus.textContent = "";
         options = entries;
         active = -1;
         menu.replaceChildren();
@@ -169,6 +185,8 @@ function installHomeSearch(host, form, draft, parameters, navigate, browseVersio
         const advanced = {label: "高级搜索", icon: "fa fa-search", action: enterCommands};
         showMenu([advanced]);
         if (!query || query[0] === '"') return;
+        suggestionStatus.textContent = "正在查找标签…";
+        suggestionStatus.hidden = false;
         timer = setTimeout(async () => {
             try {
                 const params = {source: source.input.value, q: query};
@@ -190,7 +208,7 @@ function installHomeSearch(host, form, draft, parameters, navigate, browseVersio
                     },
                 }))]);
             } catch (_) {
-                // The search itself reports service and validation failures.
+                if (generation === revision && draft.isConnected) showMenu([advanced]);
             }
         }, 220);
     }
@@ -256,7 +274,7 @@ function installHomeSearch(host, form, draft, parameters, navigate, browseVersio
         }
     });
     for (const [index, term] of applied.entries()) {
-        const chip = element("span", labelOf(term), {class: "pvi-chip"});
+        const chip = element("span", term.field === "orientation" ? orientations[term.value] : labelOf(term), {class: "pvi-chip"});
         chip.append(button("×", () => go(applied.filter((_, i) => i !== index)), "移除 " + term.value));
         appliedChips.append(chip);
     }
@@ -266,6 +284,18 @@ function installHomeSearch(host, form, draft, parameters, navigate, browseVersio
     }
     source.input.addEventListener("change", applyScope);
     mode.input.addEventListener("change", applyScope);
+    function applyQuickFilters() {
+        const terms = applied.filter(term => !(term.field === "orientation" && term.group === "include") && !quickFavorite(term));
+        if (layoutFilter.input.value !== "any") terms.push({field: "orientation", value: layoutFilter.input.value, group: "include"});
+        if (favorite.checked) terms.push({field: "favorite", value: "yes", group: "include"});
+        if (terms.length > 12) {
+            error.textContent = "最多十二项筛选。";
+            return;
+        }
+        go(terms);
+    }
+    layoutFilter.input.addEventListener("change", applyQuickFilters);
+    favorite.addEventListener("change", applyQuickFilters);
     drawChips();
 }
 

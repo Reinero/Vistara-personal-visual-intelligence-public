@@ -16,6 +16,7 @@ from test_manual_albums_contract import (
 )
 
 from pvi_core.bootstrap.container import maintenance
+from pvi_core.platform.adapters.database import SCHEMA_HEAD
 from pvi_core.kernel.tag_types import canonical, checksum
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.adapters.manual_backup import validate_manual_albums
@@ -240,7 +241,7 @@ def test_f10_real_schema23_restore_upgrade_preserves_org_receipts_then_both_owne
             for table, rows in original.items():
                 assert db.execute("SELECT * FROM " + table + " ORDER BY rowid").fetchall() == rows
             assert (
-                db.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0034_source_input_artifact"
+                db.execute("SELECT version_num FROM alembic_version").fetchone()[0] == SCHEMA_HEAD
             )
         with TestClient(create_app(upgraded, "upgraded-session")) as api:
             api.headers.update({"Authorization": "Bearer upgraded-session"})

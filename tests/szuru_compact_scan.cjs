@@ -11,7 +11,7 @@ const path=require("node:path"),fs=require("node:fs"),assert=require("node:asser
  const groups=async()=>(await (await p.request.get(url+"/api/pvi/libraries")).json()).items;
  const catalogue=async()=>(await (await p.request.get(url+"/api/pvi/people")).json());
  await p.goto(url+"/#token="+token);
- await p.getByRole("link",{name:"Setting",exact:true}).click();
+ await p.getByRole("link",{name:"合集",exact:true}).click();
  const add=async()=>{
     await p.getByLabel("合集目录").fill(dir);
     await p.getByRole("button",{name:"添加合集",exact:true}).click();
@@ -27,18 +27,18 @@ const path=require("node:path"),fs=require("node:fs"),assert=require("node:asser
  }
  await add();
  await expect(p.locator("#collection-progress progress")).toBeVisible();
- await p.getByRole("link",{name:"Home",exact:true}).click();
+ await p.getByRole("link",{name:"Vistara-pvi",exact:true}).click();
  await expect(p.locator("#collection-progress progress")).toBeVisible();
  await expect(p.locator("#collection-progress progress")).toHaveAttribute("max",/^[1-9]/);
  await expect(p.locator("#collection-progress")).toBeHidden({timeout:180000});
  const id=(await groups()).find(l=>l.name===name).id;
- await p.getByRole("link",{name:"Setting",exact:true}).click();
+ await p.getByRole("link",{name:"合集",exact:true}).click();
  await remove();
  await expect.poll(async()=>(await groups()).some(l=>l.id===id)).toBe(false);
  assert.ok(fs.existsSync(path.join(dir,"selected/nested")));
  await add();await expect(p.getByRole("region",{name:"最近合集操作"})).toContainText("入库已完成",{timeout:180000});
  assert.notEqual((await groups()).find(l=>l.name===name).id,id);
- await p.getByRole("link",{name:"Home",exact:true}).click();await p.getByRole("button",{name:"人物",exact:true}).click();
+ await p.getByRole("link",{name:"Vistara-pvi",exact:true}).click();await p.getByRole("button",{name:"人物",exact:true}).click();
  const pane=p.locator(".people-scan"),before=await catalogue();
  await expect(pane.locator(".album-picker")).toBeHidden();
  await pane.getByRole("button",{name:"选择相册",exact:true}).click();

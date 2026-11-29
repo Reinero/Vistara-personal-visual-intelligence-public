@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from pvi_core.assets.raster import EXTENSIONS
 from pvi_core.platform.config import StrictModel
 
 
@@ -48,7 +49,7 @@ class Exclude(StrictModel):
 
 
 class Filters(StrictModel):
-    extensions: list[str] = Field(default_factory=lambda: ["jpg", "jpeg", "png", "webp"], min_length=1)
+    extensions: list[str] = Field(default_factory=lambda: sorted(EXTENSIONS), min_length=1)
     min_bytes: int = Field(default=0, ge=0)
     max_bytes: int | None = Field(default=None, ge=0)
     modified_from: datetime | None = None
@@ -58,7 +59,7 @@ class Filters(StrictModel):
     @classmethod
     def extensions_valid(cls, values):
         values = sorted(set(v.lower() for v in values))
-        if not set(values) <= {"jpg", "jpeg", "png", "webp"}:
+        if not set(values) <= EXTENSIONS:
             raise ValueError("unsupported extension")
         return values
 

@@ -5,7 +5,7 @@ index e4f75d5..e7e0f83 100644
 @@ -178,7 +178,7 @@
      white-space: nowrap
      text-align: left
- 
+
 -    label
 +    label:not(.pvi-source-label)
          display: none !important
@@ -37,13 +37,13 @@ index 84e48b1..0b3eb50 100644
 @@ -49,7 +50,9 @@
          <div class='sidebar-container'></div>
      </aside>
- 
+
 -    <div class='content'>
 +    <div class='content' data-asset-id='<%- ctx.post.id %>'>
 +        <h1><%- ctx.post.displayName %></h1>
 +        <p class='pvi-image-error' role='status' hidden>原图不可读，请重新打开预览或查看该图是否仍可访问。</p>
          <div class='post-container'></div>
- 
+
          <div class='after-mobile-controls'>
 diff --git a/client/html/post_readonly_sidebar.tpl b/client/html/post_readonly_sidebar.tpl
 index 4709452..1108eed 100644
@@ -63,18 +63,18 @@ index 4709452..1108eed 100644
 @@ -26,10 +26,6 @@
              <% } %>
          </section>
- 
+
 -        <section class='upload-info'>
 -            <%= ctx.makeUserLink(ctx.post.user) %>,
 -            <%= ctx.makeRelativeTime(ctx.post.creationTime) %>
 -        </section>
- 
+
          <% if (ctx.enableSafety) { %>
              <section class='safety'>
 @@ -54,18 +50,7 @@
              </section>
          <% } %>
- 
+
 -        <section class='search'>
 -            Search on
 -            <a href='http://iqdb.org/?url=<%- encodeURIComponent(ctx.post.fullContentUrl) %>'>IQDB</a> &middot;
@@ -84,16 +84,16 @@ index 4709452..1108eed 100644
 -
 -        <section class='social'>
 -            <div class='score-container'></div>
- 
+
 -            <div class='fav-container'></div>
 -        </section>
      </article>
- 
+
      <% if (ctx.post.relations.length) { %>
 @@ -83,7 +68,7 @@
          </nav>
      <% } %>
- 
+
 -    <nav class='tags'>
 +    <% if (ctx.post.tags.length) { %><nav class='tags'>
          <h1>Tags (<%- ctx.post.tags.length %>)</h1>
@@ -145,7 +145,7 @@ index 52011ad..c180df5 100644
                          <%= ctx.makeThumbnail(post.thumbnailUrl) %>
                          <span class='type' data-type='<%- post.type %>'>
 diff --git a/client/js/api.js b/client/js/api.js
-index 7846d47..c610bb0 100644
+index 7846d47..d61cc68 100644
 --- a/client/js/api.js
 +++ b/client/js/api.js
 @@ -38,17 +38,7 @@ class Api extends events.EventTarget {
@@ -188,6 +188,14 @@ index 7846d47..c610bb0 100644
          const request = matches[2];
          return [baseUrl, request];
      }
+@@ -458,6 +448,7 @@ class Api extends events.EventTarget {
+                             response.body.description || "Unknown error"
+                         );
+                         error.response = response.body;
++                        error.status = response.status;
+                     }
+                     reject(error);
+                 } else {
 diff --git a/client/js/controllers/base_post_controller.js b/client/js/controllers/base_post_controller.js
 index 7a21449..3017d25 100644
 --- a/client/js/controllers/base_post_controller.js
@@ -195,7 +203,7 @@ index 7a21449..3017d25 100644
 @@ -12,7 +12,7 @@ class BasePostController {
              return;
          }
- 
+
 -        topNavigation.activate("posts");
 +        topNavigation.activate("home");
          topNavigation.setTitle("Post #" + ctx.parameters.id.toString());
@@ -206,7 +214,7 @@ index d3ee7e9..a3d97d2 100644
 --- a/client/js/controllers/page_controller.js
 +++ b/client/js/controllers/page_controller.js
 @@ -6,11 +6,7 @@ const ManualPageView = require("../views/manual_page_view.js");
- 
+
  class PageController {
      constructor(ctx) {
 -        if (settings.get().endlessScroll) {
@@ -216,7 +224,7 @@ index d3ee7e9..a3d97d2 100644
 -        }
 +        this._view = new ManualPageView();
      }
- 
+
      get view() {
 diff --git a/client/js/controllers/post_list_controller.js b/client/js/controllers/post_list_controller.js
 index fdb7b84..1590526 100644
@@ -227,12 +235,12 @@ index fdb7b84..1590526 100644
  const PostsPageView = require("../views/posts_page_view.js");
  const EmptyView = require("../views/empty_view.js");
 +const pvi = require("../pvi_browse.js");
- 
+
  const fields = [
      "id",
 @@ -75,11 +76,7 @@ class PostListController {
      }
- 
+
      _evtNavigate(e) {
 -        router.showNoDispatch(
 -            uri.formatClientLink("posts", e.detail.parameters)
@@ -241,7 +249,7 @@ index fdb7b84..1590526 100644
 -        this._syncPageController();
 +        router.show(uri.formatClientLink("posts", e.detail.parameters));
      }
- 
+
      _evtTag(e) {
 @@ -137,7 +134,11 @@ class PostListController {
      _syncPageController() {
@@ -284,25 +292,28 @@ index fdb7b84..1590526 100644
                  view.addEventListener("untag", (e) => this._evtUntag(e));
                  view.addEventListener("changeSafety", (e) =>
 diff --git a/client/js/controllers/post_main_controller.js b/client/js/controllers/post_main_controller.js
-index ebb079e..90e6397 100644
+index ebb079e..863f986 100644
 --- a/client/js/controllers/post_main_controller.js
 +++ b/client/js/controllers/post_main_controller.js
-@@ -16,48 +16,16 @@ class PostMainController extends BasePostController {
+@@ -11,56 +11,44 @@ const PostList = require("../models/post_list.js");
+ const PostMainView = require("../views/post_main_view.js");
+ const BasePostController = require("./base_post_controller.js");
+ const EmptyView = require("../views/empty_view.js");
++const preview = require("../pvi_detail_preview.js");
++const detailWorkspace = require("../vistara_detail.js");
+ 
+ class PostMainController extends BasePostController {
      constructor(ctx, editMode) {
          super(ctx);
  
 -        let parameters = ctx.parameters;
-+        const parameters = ctx.parameters;
-+        this._view = new EmptyView();
-         Promise.all([
+-        Promise.all([
 -            Post.get(ctx.parameters.id),
 -            PostList.getAround(
 -                ctx.parameters.id,
 -                parameters ? parameters.query : null
 -            ),
-+            Post.get(parameters.id),
-+            PostList.getAround(parameters.id, parameters),
-         ]).then(
+-        ]).then(
 -            (responses) => {
 -                const [post, aroundResponse] = responses;
 -
@@ -335,32 +346,77 @@ index ebb079e..90e6397 100644
 -                if (nextPostId) {
 -                    Post.get(nextPostId, { noProgress: true }).then(misc.preloadPostImages);
 -                    PostList.getAround(nextPostId, parameters ? parameters.query : null, { noProgress: true });
--                }
++        const parameters = ctx.parameters;
++        const scope = JSON.stringify([parameters.home, parameters.query, parameters.terms,
++            parameters.source, parameters.mode, parameters.sort, parameters.snapshot, parameters.people]);
++        const currentImage = document.querySelector(".post-view .post-content img");
++        const preferOriginal = settings.get().fitMode === "fit-original";
++        let original = false;
++        const started = performance.now();
++        const timings = {};
++        const measure = (name, pending) => pending.then(value => {
++            timings[name] = performance.now() - started;
++            return value;
++        });
++        const postRequest = measure("visibility", Post.get(parameters.id, {noProgress: true}));
++        const access = Promise.all([postRequest, measure("adjacent", PostList.getAround(parameters.id, parameters, {noProgress: true}))]);
++        const image = measure("image", preferOriginal ? postRequest.then(post => {
++            original = preview.originalSupported(post);
++            return preview.take(scope, parameters.id, original);
++        }) : preview.take(scope, parameters.id, false));
++        Promise.all([access, image]).then(
++            ([[post, around], loadedImage]) => {
++                if (router.ctx !== ctx) {
++                    preview.release(loadedImage);
++                    return;
+                 }
 -
-+            ([post, around]) => {
-+                if (router.ctx !== ctx) return;
 +                const prevPostId = around.prev && around.prev.id;
 +                const nextPostId = around.next && around.next.id;
                  this._post = post;
++                const replaceStarted = performance.now();
                  this._view = new PostMainView({
                      post: post,
-@@ -70,6 +38,7 @@ class PostMainController extends BasePostController {
++                    loadedImage,
+                     editMode: editMode,
+                     prevPostId: prevPostId,
+                     nextPostId: nextPostId,
+@@ -70,8 +58,18 @@ class PostMainController extends BasePostController {
                      canListComments: api.hasPrivilege("comments:list"),
                      canCreateComments: api.hasPrivilege("comments:create"),
                      parameters: parameters,
 +                    projection: around.projection,
++                    position: around.position,
++                    totalCount: around.total_count,
++                    filmstrip: around.filmstrip,
++                    filmstripStart: around.filmstrip_start,
                  });
  
++                timings.replace = performance.now() - replaceStarted;
++                loadedImage.dataset.pviNavigationTimings = JSON.stringify(timings);
++                if (!original) preview.warm(scope, [prevPostId, nextPostId]);
++                else preview.clear();
++
                  if (this._view.sidebarControl) {
-@@ -131,6 +100,7 @@ class PostMainController extends BasePostController {
+                     this._view.sidebarControl.addEventListener(
+                         "favorite",
+@@ -131,6 +129,15 @@ class PostMainController extends BasePostController {
                  }
              },
              (error) => {
++                image.then(preview.release, () => {});
 +                if (router.ctx !== ctx) return;
++                detailWorkspace.cancelRelative();
++                if (currentImage && currentImage.isConnected) {
++                    const message = document.querySelector(".pvi-image-error");
++                    message.hidden = false;
++                    message.textContent = error.message;
++                    return;
++                }
                  this._view = new EmptyView();
                  this._view.showError(error.message);
              }
-@@ -289,18 +259,7 @@ class PostMainController extends BasePostController {
+@@ -289,18 +296,7 @@ class PostMainController extends BasePostController {
  }
  
  module.exports = (router) => {
@@ -386,7 +442,7 @@ index fbc5399..2eb6b4a 100644
 +++ b/client/js/controllers/top_navigation_controller.js
 @@ -35,9 +35,9 @@ class TopNavigationController {
              : null;
- 
+
          topNavigation.showAll();
 -        if (!api.hasPrivilege("posts:list")) {
 -            topNavigation.hide("posts");
@@ -404,16 +460,16 @@ index d11fa92..7c23115 100644
 @@ -17,8 +17,6 @@ class PostReadonlySidebarControl extends events.EventTarget {
          this._post = post;
          this._postContentControl = postContentControl;
- 
+
 -        post.addEventListener("changeFavorite", (e) => this._evtChangeFav(e));
 -        post.addEventListener("changeScore", (e) => this._evtChangeScore(e));
- 
+
          views.replaceContent(
              this._hostNode,
 @@ -34,8 +32,6 @@ class PostReadonlySidebarControl extends events.EventTarget {
              })
          );
- 
+
 -        this._installFav();
 -        this._installScore();
          this._installFitButtons();
@@ -421,29 +477,38 @@ index d11fa92..7c23115 100644
      }
 @@ -212,11 +208,9 @@ class PostReadonlySidebarControl extends events.EventTarget {
      }
- 
+
      _evtChangeFav(e) {
 -        this._installFav();
      }
- 
+
      _evtChangeScore(e) {
 -        this._installScore();
      }
  }
- 
+
 diff --git a/client/js/main.js b/client/js/main.js
-index d1b59e6..1806389 100644
+index d1b59e6..f884cde 100644
 --- a/client/js/main.js
 +++ b/client/js/main.js
+@@ -25,7 +25,7 @@ history.scrollRestoration = "manual";
+ router.exit(null, (ctx, next) => {
+     ctx.state.scrollX = window.scrollX;
+     ctx.state.scrollY = window.scrollY;
+-    router.replace(router.url, ctx.state);
++    if (router.url === ctx.canonicalPath) ctx.replaceState();
+     if (misc.confirmPageExit()) {
+         next();
+     }
 @@ -37,8 +37,6 @@ router.enter(null, (ctx, next) => {
      next();
  });
- 
+
 -const tags = require("./tags.js");
 -const pools = require("./pools.js");
  const api = require("./api.js");
  const settings = require("./models/settings.js");
- 
+
 @@ -46,47 +44,12 @@ Promise.resolve()
      .then(() => api.fetchConfig())
      .then(
@@ -530,7 +595,7 @@ index 854b89a..9ba3338 100644
 @@ -34,6 +34,10 @@ class Post extends events.EventTarget {
          return this._type;
      }
- 
+
 +    get displayName() {
 +        return this._displayName;
 +    }
@@ -547,15 +612,15 @@ index 854b89a..9ba3338 100644
              _checksumSHA1: response.checksum,
              _checksumMD5: response.checksumMD5,
 diff --git a/client/js/models/post_list.js b/client/js/models/post_list.js
-index ffee173..61a067a 100644
+index ffee173..e9662e8 100644
 --- a/client/js/models/post_list.js
 +++ b/client/js/models/post_list.js
-@@ -7,21 +7,30 @@ const AbstractList = require("./abstract_list.js");
+@@ -7,21 +7,31 @@ const AbstractList = require("./abstract_list.js");
  const Post = require("./post.js");
  
  class PostList extends AbstractList {
 -    static getAround(id, searchQuery, options) {
-+    static getAround(id, parameters) {
++    static getAround(id, parameters, options) {
          return api.get(
              uri.formatApiLink("post", id, "around", {
 -                query: PostList._decorateSearchQuery(searchQuery || ""),
@@ -569,7 +634,8 @@ index ffee173..61a067a 100644
 +                mode: parameters.mode,
 +                sort: parameters.sort,
 +                home: parameters.home,
-+            })
++                people: parameters.people,
++            }), options
          );
      }
  
@@ -601,10 +667,10 @@ index a469a03..1326dbd 100644
      ret.add("comments", new TopNavigationItem("C", "Comments", "comments"));
      ret.add("tags", new TopNavigationItem("T", "Tags", "tags"));
 diff --git a/client/js/util/views.js b/client/js/util/views.js
-index 3ea3a33..3509d7d 100644
+index 3ea3a33..d75995c 100644
 --- a/client/js/util/views.js
 +++ b/client/js/util/views.js
-@@ -181,7 +181,16 @@ function getPostUrl(id, parameters) {
+@@ -181,7 +181,17 @@ function getPostUrl(id, parameters) {
      return uri.formatClientLink(
          "post",
          id,
@@ -618,6 +684,7 @@ index 3ea3a33..3509d7d 100644
 +            mode: parameters.mode,
 +            sort: parameters.sort,
 +            home: parameters.home,
++            people: parameters.people,
 +        } : {}
      );
  }
@@ -627,14 +694,14 @@ index 390994d..7a9a5e5 100644
 --- a/client/js/views/manual_page_view.js
 +++ b/client/js/views/manual_page_view.js
 @@ -68,12 +68,15 @@ class ManualPageView {
- 
+
      run(ctx) {
          const offset = parseInt(ctx.parameters.offset || 0);
 -        const limit = parseInt(ctx.parameters.limit || ctx.defaultLimit);
 +        const limit = ctx.defaultLimit;
          this.clearMessages();
          views.emptyContent(this._pageNavNode);
- 
+
 +        const holder = this._pageContentHolderNode;
          ctx.requestPage(offset, limit).then(
              (response) => {
@@ -645,7 +712,7 @@ index 390994d..7a9a5e5 100644
                      response: response,
 @@ -114,9 +117,17 @@ class ManualPageView {
                  });
- 
+
                  views.syncScrollPosition();
 +                const selected = history.state && history.state.selectedAsset;
 +                const card = selected && holder.querySelector(
@@ -663,22 +730,35 @@ index 390994d..7a9a5e5 100644
          );
      }
 diff --git a/client/js/views/post_main_view.js b/client/js/views/post_main_view.js
-index 5ef7f61..2c9d1ca 100644
+index 5ef7f61..83193a4 100644
 --- a/client/js/views/post_main_view.js
 +++ b/client/js/views/post_main_view.js
-@@ -14,6 +14,8 @@ const CommentControl = require("../controls/comment_control.js");
+@@ -1,6 +1,5 @@
+ "use strict";
+ 
+-const iosCorrectedInnerHeight = require("ios-inner-height");
+ const router = require("../router.js");
+ const views = require("../util/views.js");
+ const uri = require("../util/uri.js");
+@@ -14,6 +13,9 @@ const CommentControl = require("../controls/comment_control.js");
  const CommentListControl = require("../controls/comment_list_control.js");
  
  const template = views.getTemplate("post-main");
 +const pvi = require("../pvi_browse.js");
 +const personalLibrary = require("../pvi_library.js");
++const detailWorkspace = require("../vistara_detail.js");
  
  class PostMainView {
      constructor(ctx) {
-@@ -25,6 +27,22 @@ class PostMainView {
+@@ -24,25 +26,30 @@ class PostMainView {
+         const sidebarNode = sourceNode.querySelector(".sidebar");
          views.replaceContent(this._hostNode, sourceNode);
          views.syncScrollPosition();
- 
+-
+-        const topNavigationNode =
+-            document.body.querySelector("#top-navigation");
++        const detailLayout = detailWorkspace.structure(sourceNode, ctx);
++
 +        sourceNode.querySelector(".pvi-return").addEventListener("click", () => {
 +            if (personalLibrary.returnFromDetail(ctx.parameters, ctx.post.id)) return;
 +            const { query, source, offset, snapshot, terms, mode, sort } = ctx.parameters;
@@ -694,34 +774,121 @@ index 5ef7f61..2c9d1ca 100644
 +                sourceNode.querySelector(".pvi-image-error").hidden = false;
 +            }
 +        }, true);
-+
-         const topNavigationNode =
-             document.body.querySelector("#top-navigation");
  
-@@ -55,6 +73,7 @@ class PostMainView {
+         this._postContentControl = new PostContentControl(
+             postContainerNode,
+             ctx.post,
+-            () => {
+-                const margin = sidebarNode.getBoundingClientRect().left;
+-
+-                return [
+-                    window.innerWidth -
+-                        postContainerNode.getBoundingClientRect().left -
+-                        margin,
+-                    iosCorrectedInnerHeight() -
+-                        topNavigationNode.getBoundingClientRect().height -
+-                        margin * 2,
+-                ];
+-            }
++            () => [Math.max(1, postContainerNode.clientWidth), Math.max(1, postContainerNode.clientHeight)],
++            undefined,
++            ctx.loadedImage
+         );
+ 
+         this._postNotesOverlayControl = new PostNotesOverlayControl(
+@@ -55,37 +62,28 @@ class PostMainView {
          }
  
          this._installSidebar(ctx);
-+        pvi.postTags(sidebarNode, ctx.parameters, ctx.post.id, ctx.projection);
++        pvi.postTags(sidebarNode, ctx.parameters, ctx.post.id, ctx.projection, detailWorkspace.fileInfo(ctx.post));
          this._installCommentForm();
          this._installComments(ctx.post.comments);
  
+         const showPreviousImage = () => {
+-            if (ctx.prevPostId) {
+-                if (ctx.editMode) {
+-                    router.show(
+-                        ctx.getPostEditUrl(ctx.prevPostId, ctx.parameters)
+-                    );
+-                } else {
+-                    router.show(
+-                        ctx.getPostUrl(ctx.prevPostId, ctx.parameters)
+-                    );
+-                }
++            if (!ctx.editMode) {
++                detailWorkspace.stepRelative(ctx, -1);
++            } else if (ctx.prevPostId) {
++                router.show(ctx.getPostEditUrl(ctx.prevPostId, ctx.parameters));
+             }
+         };
+ 
+         const showNextImage = () => {
+-            if (ctx.nextPostId) {
+-                if (ctx.editMode) {
+-                    router.show(
+-                        ctx.getPostEditUrl(ctx.nextPostId, ctx.parameters)
+-                    );
+-                } else {
+-                    router.show(
+-                        ctx.getPostUrl(ctx.nextPostId, ctx.parameters)
+-                    );
+-                }
++            if (!ctx.editMode) {
++                detailWorkspace.stepRelative(ctx, 1);
++            } else if (ctx.nextPostId) {
++                router.show(ctx.getPostEditUrl(ctx.nextPostId, ctx.parameters));
+             }
+         };
+ 
++        detailWorkspace.connect(sourceNode, detailLayout, this._postContentControl, ctx, showPreviousImage, showNextImage);
++
+         keyboard.bind("e", () => {
+             if (ctx.editMode) {
+                 router.show(uri.formatClientLink("post", ctx.post.id));
+@@ -93,8 +91,10 @@ class PostMainView {
+                 router.show(uri.formatClientLink("post", ctx.post.id, "edit"));
+             }
+         });
+-        keyboard.bind(["a", "left"], showPreviousImage);
+-        keyboard.bind(["d", "right"], showNextImage);
++        if (ctx.editMode) {
++            keyboard.bind(["a", "left"], showPreviousImage);
++            keyboard.bind(["d", "right"], showNextImage);
++        }
+         keyboard.bind("del", (e) => {
+             if (ctx.editMode) {
+                 this.sidebarControl._evtDeleteClick(e);
+@@ -104,12 +104,12 @@ class PostMainView {
+         new Touch(
+             postContainerNode,
+             () => {
+-                if (!ctx.editMode) {
++                if (!ctx.editMode && !postContainerNode.classList.contains("can-pan")) {
+                     showPreviousImage();
+                 }
+             },
+             () => {
+-                if (!ctx.editMode) {
++                if (!ctx.editMode && !postContainerNode.classList.contains("can-pan")) {
+                     showNextImage();
+                 }
+             }
 diff --git a/client/js/views/posts_header_view.js b/client/js/views/posts_header_view.js
 index 3731032..9fbf074 100644
 --- a/client/js/views/posts_header_view.js
 +++ b/client/js/views/posts_header_view.js
 @@ -10,6 +10,7 @@ const TagList = require("../models/tag_list.js");
  const TagAutoCompleteControl = require("../controls/tag_auto_complete_control.js");
- 
+
  const template = views.getTemplate("posts-header");
 +const pvi = require("../pvi_browse.js");
- 
+
  class BulkEditor extends events.EventTarget {
      constructor(hostNode) {
 @@ -178,17 +179,9 @@ class PostsHeaderView extends events.EventTarget {
          this._hostNode = ctx.hostNode;
          views.replaceContent(this._hostNode, template(ctx));
- 
+
 -        this._autoCompleteControl = new TagAutoCompleteControl(
 -            this._queryInputNode,
 -            {
@@ -736,7 +903,7 @@ index 3731032..9fbf074 100644
 +        pvi.installSearch(this._hostNode, this._formNode, this._queryInputNode, ctx.parameters, parameters => {
 +            this.dispatchEvent(new CustomEvent("navigate", {detail: {parameters}}));
 +        });
- 
+
          keyboard.bind("p", () => this._focusFirstPostNode());
          search.searchInputNodeFocusHelper(this._queryInputNode);
 @@ -198,9 +191,7 @@ class PostsHeaderView extends events.EventTarget {
@@ -747,12 +914,12 @@ index 3731032..9fbf074 100644
 -            this._evtFormSubmit(e)
 -        );
 +
- 
+
          this._bulkEditors = [];
          if (this._bulkEditTagsNode) {
 @@ -316,15 +307,10 @@ class PostsHeaderView extends events.EventTarget {
      }
- 
+
      _navigate() {
 -        this._autoCompleteControl.hide();
 -        let parameters = { query: this._queryInputNode.value };
@@ -782,15 +949,118 @@ index c4b1988..4b0a700 100644
 +            link.addEventListener("click", () => {
 +                sessionStorage.setItem("pvi-szuru-return:" + ctx.parameters.snapshot + ":" + (ctx.parameters.offset || 0), String(window.scrollY));
 +            });
- 
+
              const tagFlipperNode = this._getTagFlipperNode(listItemNode);
              if (tagFlipperNode) {
 @@ -52,7 +56,7 @@ class PostsPageView extends events.EventTarget {
      }
- 
+
      get _listItemNodes() {
 -        return this._hostNode.querySelectorAll("li");
 +        return this._hostNode.querySelectorAll("li[data-post-id]");
      }
- 
+
      _getTagFlipperNode(listItemNode) {
+diff --git a/client/html/post_content.tpl b/client/html/post_content.tpl
+index fd5b094..46def5d 100644
+--- a/client/html/post_content.tpl
++++ b/client/html/post_content.tpl
+@@ -1,7 +1,7 @@
+ <div class='post-content post-type-<%- ctx.post.type %>'>
+     <% if (['image', 'animation'].includes(ctx.post.type)) { %>
+
+-        <img class='resize-listener' alt='' src='<%- ctx.post.contentUrl %>'/>
++        <img class='resize-listener' alt='' <% if (!ctx.loadedImage) { %>src='<%- ctx.post.contentUrl %>'<% } %>/>
+
+     <% } else if (ctx.post.type === 'flash') { %>
+
+diff --git a/client/js/controls/post_content_control.js b/client/js/controls/post_content_control.js
+index 8cbd5d8..1be99e2 100644
+--- a/client/js/controls/post_content_control.js
++++ b/client/js/controls/post_content_control.js
+@@ -3,9 +3,11 @@
+ const settings = require("../models/settings.js");
+ const views = require("../util/views.js");
+ const optimizedResize = require("../util/optimized_resize.js");
++const preview = require("../pvi_detail_preview.js");
+ 
+ class PostContentControl {
+-    constructor(hostNode, post, viewportSizeCalculator, fitFunctionOverride) {
++    constructor(hostNode, post, viewportSizeCalculator, fitFunctionOverride, loadedImage) {
++        this._loadedImage = loadedImage;
+         this._post = post;
+         this._viewportSizeCalculator = viewportSizeCalculator;
+         this._hostNode = hostNode;
+@@ -74,8 +76,35 @@ class PostContentControl {
+     }
+ 
+     fitOriginal() {
++        if (!preview.originalSupported(this._post)) {
++            const message = this._hostNode.closest(".post-view").querySelector(".pvi-image-error");
++            message.textContent = "这张图片使用适屏预览。可在系统文件管理器中打开原文件。";
++            message.hidden = false;
++            this.fitBoth();
++            return;
++        }
+         this._currentFitFunction = this.fitOriginal;
+         this._resize(this._post.canvasWidth, this._post.canvasHeight);
++        const displayed = this._postContentNode.querySelector("img[data-pvi-ready-at]");
++        if (!displayed || displayed.dataset.pviOriginal || this._originalTask) return;
++        this._originalTask = preview.prepare(this._post.id, true);
++        this._originalTask.promise.then(image => {
++            if (!displayed.isConnected || this._currentFitFunction !== this.fitOriginal) {
++                preview.release(image);
++                return;
++            }
++            image.className = "resize-listener";
++            displayed.replaceWith(image);
++            views.monitorNodeRemoval(image, () => preview.release(image));
++            this._resize(this._post.canvasWidth, this._post.canvasHeight);
++        }).catch(() => {
++            const view = this._hostNode.closest(".post-view");
++            const message = view && view.querySelector(".pvi-image-error");
++            if (message) {
++                message.hidden = false;
++                message.textContent = "原图暂不可读，当前仍显示详情预览。";
++            }
++        }).finally(() => { this._originalTask = null; });
+     }
+ 
+     get _viewportWidth() {
+@@ -132,7 +161,8 @@ class PostContentControl {
+ 
+     _install() {
+         this._reinstall();
+-        optimizedResize.add(() => this._refreshSize());
++        this._onResize = () => this._refreshSize();
++        optimizedResize.add(this._onResize);
+         views.monitorNodeRemoval(this._hostNode, () => {
+             this._uninstall();
+         });
+@@ -141,8 +171,16 @@ class PostContentControl {
+     _reinstall() {
+         const newNode = this._template({
+             post: this._post,
++            loadedImage: this._loadedImage,
+             autoplay: settings.get().autoplayVideos,
+         });
++        if (this._loadedImage) {
++            const image = this._loadedImage;
++            image.className = "resize-listener";
++            newNode.querySelector("img").replaceWith(image);
++            views.monitorNodeRemoval(image, () => preview.release(image));
++            this._loadedImage = null;
++        }
+         if (settings.get().transparencyGrid) {
+             newNode.classList.add("transparency-grid");
+         }
+@@ -156,7 +194,8 @@ class PostContentControl {
+     }
+ 
+     _uninstall() {
+-        optimizedResize.remove(() => this._refreshSize());
++        optimizedResize.remove(this._onResize);
++        if (this._originalTask) this._originalTask.abort.abort();
+     }
+ }
+ 

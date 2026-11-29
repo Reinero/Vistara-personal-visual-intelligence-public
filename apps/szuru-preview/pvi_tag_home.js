@@ -2,6 +2,7 @@
 const {element,button,select,get,homeUrl}=require("./pvi_browse.js");
 const {call}=require("./pvi_workstation.js");
 const nav=require("./models/top_navigation.js");
+const router=require("./router.js");
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 function safe(label,fn,status){
     const b=button(label,async()=>{
@@ -16,10 +17,14 @@ function popup(title){
     document.body.append(d);d.onclose=()=>d.remove();d.showModal();return {d,body,status};
 }
 function setting(){
-    nav.activate("tags");nav.setTitle("Setting");
-    const page=element("main","",{class:"pvi-collections"}),list=element("div"),status=element("p","",{role:"status"});
+    require("./vistara_shell.js").activate("setting");
+    nav.activate("tags");nav.setTitle("本地合集");
+    const page=element("main","",{class:"pvi-collections vistara-management"}),list=element("div"),status=element("p","",{role:"status"});
     status.className="collection-status";
     const history=element("section","",{"aria-label":"最近合集操作"});
+    function showSystem(filter, severity) {
+        router.show("/system?" + new URLSearchParams({module: filter, level: severity}));
+    }
     const input=element("input","",{placeholder:"本机文件夹绝对路径","aria-label":"合集目录"});
     const pendingName="pvi-pending-collection";
     const titles={remove:"移除合集",takeover:"接管子合集",add:"添加合集",restore:"重新启用合集",
@@ -58,7 +63,15 @@ function setting(){
                 const checkpoint=r.scan.checkpoint;
                 detail.append(element("p","入库"+states[r.scan.state]+" · 成功 "+(checkpoint.succeeded||0)+
                     " · 跳过 "+(checkpoint.skipped||0)+" · 失败 "+(checkpoint.failed||0)));
+                if (Number.isInteger(checkpoint.retry_attempted)) {
+                    detail.append(element("p", "沿用 " + checkpoint.retry_reused + " 项 · 本次处理 " + checkpoint.retry_attempted + " 项"));
+                }
+                const oversized = (r.scan.failure_counts || {}).PIXEL_LIMIT_EXCEEDED;
+                if (oversized) detail.append(element("p", oversized + " 张图片超过入库像素上限。"));
                 if(r.scan.error)detail.append(element("p",r.scan.error.message||r.scan.error.code||"入库中断"));
+                if (r.scan.state === "FAILED" || r.scan.state === "PARTIAL") {
+                    detail.append(button("查看入库日志", () => showSystem("library", r.scan.state === "FAILED" ? "ERROR" : "WARNING")));
+                }
                 if(["FAILED","PARTIAL","CANCELLED"].includes(r.scan.state) && !items.some(
                     newer=>newer.libraries.some(lib=>lib.library_id===r.library_id) &&
                     ["remove","takeover"].includes(newer.kind)
@@ -87,7 +100,7 @@ function setting(){
             try{p=await call("collection_preview",null,selection);}
             catch(e){
                 if(e.status===405||e.message.includes("未知工作站操作")||e.message.includes("Method Not Allowed")){
-                    throw new Error("当前连接的是旧版图库服务。请从 PVI.pyw 重新打开项目，按提示完成备份升级后再移除。");
+                    throw new Error("当前连接的是旧版图库服务。请从 Vistara-pvi.pyw 重新打开项目，按提示完成备份升级后再移除。");
                 }
                 throw e;
             }
@@ -166,9 +179,11 @@ function setting(){
         const root=input.value.trim()||(await call("pick_folder")).folder;
         if(root)await showPreview({action:"add",root});
     },status);
-    const actions=element("div","",{class:"collection-actions"});
+    const actions=element("div","",{class:"collection-actions vistara-add-collection"});
     actions.append(input,add,status);
-    page.append(element("h1","Setting"),element("h2","本地合集"),list,actions,history);
+    const header=element("header");
+    header.append(element("h1","本地合集"),element("p","登记本地图片目录，查看入库进度和最近操作。"));
+    page.append(header,element("h2","添加本地合集"),actions,element("h2","已配置合集"),list,history);
     document.getElementById("content-holder").replaceChildren(page);
     (async()=>{
         const pending=JSON.parse(localStorage.getItem(pendingName)||"null");
@@ -308,20 +323,9 @@ async function dictionary(){
     }catch(e){status.textContent=e.message;}
 }
 function attach(layout,panel,state,go){
-    layout.classList.add("tag-home");
-    const presence=select("标签状态",{"":"全部","no_tags":"无标签","has_tags":"有标签"},state.presence||"");
-    presence.input.onchange=()=>go({presence:presence.input.value});panel.prepend(presence.wrapper,button("查看词表",dictionary));
-    const right=element("aside","",{class:"tag-attributes"}),format=select("文件格式",{"":"全部",JPEG:"JPEG",PNG:"PNG",WEBP:"WebP"},state.file_format||"");
-    const width=element("input","",{type:"number",min:"0",placeholder:"不限","aria-label":"最小宽度"}),size=element("input","",{type:"number",min:"0",placeholder:"不限","aria-label":"最小字节数"});
-    width.value=state.min_width||"";size.value=state.min_bytes||"";
-    const people=element("select","",{"aria-label":"人物聚类筛选"});people.add(new Option("全部人物",""));
-    let version=state.people_version;
-    get("pvi/people",{}).then(r=>{version=r.version;r.groups.forEach(g=>people.add(new Option((g.name||g.key)+" · "+g.items.length,g.key)));people.value=state.people_group||"";}).catch(e=>status.textContent=e.message);
-    const update=()=>go({file_format:format.input.value,min_width:width.value?Number(width.value):null,min_bytes:size.value?Number(size.value):null,people_group:people.value||null,people_version:people.value?version:null});
-    const wl=element("label","最小宽度（像素）"),sl=element("label","最小文件大小（字节）");wl.append(width);sl.append(size);
-    right.append(element("h2","文件属性"),format.wrapper,wl,sl,element("h2","人物聚类"),people,button("应用筛选",update));
-    layout.append(right);
-    const scope=element("details","",{class:"tag-scan-scope"});scope.open=true;
+    const heading=panel.querySelector(".vistara-sidebar-header");
+    heading.insertBefore(button("查看词表",dictionary),heading.lastElementChild);
+    const scope=element("section","",{class:"tag-scan-scope"});
     const status=element("p","",{role:"status"}),modelBox=element("div");
     const albums=require("./pvi_album_scope.js").albumScope("pvi-tag-albums",status,false);
     const tree=albums.host;
@@ -336,9 +340,11 @@ function attach(layout,panel,state,go){
     const remember=()=>sessionStorage.setItem("pvi-tag-scan-options",JSON.stringify({
         sourceIds:Array.from(models).filter(pair=>pair[1].checked).map(pair=>pair[0])
     }));
+    let sourceContext;
     async function init(){
         (await albums.load()).forEach(l=>libraryNames.set(l.library_id,l.display_name));
         const opts=await call("options");
+        sourceContext=opts.source_context;
         Object.entries(opts.source_names||{}).forEach(([id,name])=>{
             const ck=element("input","",{type:"checkbox"});ck.checked=!previous.sourceIds||previous.sourceIds.includes(id);
             ck.onchange=remember;models.set(id,ck);
@@ -365,27 +371,46 @@ function attach(layout,panel,state,go){
         if(!selected.length||!ids.length)throw Error("请选择扫描目录和至少一个模型。");
         starting=true;
         try{
-            for(const {lib,paths} of selected){
-                status.textContent="预检 "+lib.display_name+"…";
-                const prep=await call("prepare",null,{library_id:lib.library_id,expected_library_revision:lib.revision,selection:{include:paths.map(d=>({kind:"DIRECTORY",relative_path:d,recursive:true}))}});
-                let ready;
-                do{await wait(400);ready=await call("preparation",prep.preparation_id);}while(["QUEUED","RUNNING"].includes(ready.state));
-                if(ready.state!=="READY")throw Error("预检 "+ready.state);
-                const cost=await call("estimate",prep.preparation_id,{source_ids:ids});
-                await call("queue",null,{preparation_id:prep.preparation_id,expected_revision:cost.revision,manifest_hash:cost.manifest_hash,mode:"IMPORT_AND_TAGS",publish_after_scan:true,expected_source_context:cost.context});
+            const body={scopes:selected.map(({lib,paths})=>({
+                library_id:lib.library_id,expected_library_revision:lib.revision,
+                selection:{include:paths.map(relative_path=>({kind:"DIRECTORY",relative_path,recursive:true}))},
+            })),expected_source_context:Object.assign({},sourceContext,{review_sources:ids.sort()})};
+            const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(body)));
+            const signature=Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("");
+            const storageKey="pvi-tag-scan-request";
+            let prior;
+            try{prior=JSON.parse(sessionStorage.getItem(storageKey));}catch(_){}
+            const key=prior && prior.signature===signature ? prior.key : crypto.randomUUID();
+            try{sessionStorage.setItem(storageKey,JSON.stringify({signature,key}));}catch(_){}
+            status.textContent="正在提交扫描…";
+            let receipt;
+            try{
+                receipt=await call("scan_request",null,body,{},key);
+            }catch(error){
+                if(error.status>=400 && error.status<500 && ![408,429].includes(error.status)){
+                    try{sessionStorage.removeItem(storageKey);}catch(_){}
+                }
+                throw error;
             }
-            status.textContent="已提交扫描";if(scopeDialog.open)scopeDialog.close();await progress();
+            try{sessionStorage.removeItem(storageKey);}catch(_){}
+            status.textContent="扫描已受理";
+            tasks.replaceChildren(element("span","扫描已受理 · 等待后台预检",{"data-job-id":receipt.requests[0].job_id}));
+            if(scopeDialog.open)scopeDialog.close();
+            await progress();
         }finally{starting=false;}
     }
-    scope.append(element("summary","标签扫描"),scopeTab,modelsTab,tree,modelBox,safe("扫描标签",scan,status),status);panel.append(scope);
-    const footer=element("section","",{class:"tag-scan-footer","aria-label":"扫描进度"}),tasks=element("div");
-    const scopeDialog=element("dialog","",{class:"pvi-tag-dialog scan-scope-dialog","aria-label":"选择扫描相册范围"});
-    const closeScope=button("完成选择",()=>scopeDialog.close());
-    scopeDialog.onclose=()=>panel.append(scope);
+    scope.append(scopeTab,modelsTab,tree,modelBox,safe("扫描标签",scan,status),status);
+    const footer=element("section","",{class:"tag-scan-footer vistara-tag-scan","aria-label":"扫描进度"}),tasks=element("div");
+    const scopeDialog=element("dialog","",{class:"pvi-tag-dialog scan-scope-dialog","aria-label":"标签扫描控制台"});
+    const closeScope=button("关闭",()=>scopeDialog.close());
+    const scanHeading=element("header");
+    scanHeading.append(element("h3","标签扫描"),button("扫描范围",()=>{
+        scopeTab.click();scopeDialog.showModal();albums.expand();
+    }));
+    scopeDialog.append(element("h2","标签扫描控制台"),scope,closeScope);
     layout.append(scopeDialog);
-    footer.append(button("扫描范围",()=>{
-        scope.open=true;scopeTab.click();scopeDialog.replaceChildren(scope,closeScope);scopeDialog.showModal();albums.expand();
-    }),tasks);right.append(footer);
+    footer.append(scanHeading,tasks);
+    panel.append(footer);
     let timer,lastPublished=null,interval=1500;
     async function progress(){
         clearTimeout(timer);
@@ -418,7 +443,13 @@ function attach(layout,panel,state,go){
                     await call("retry",row.batch_id,{expected_revision:row.revision});await progress();
                 },status));
             }
-            if(!data.items.length)tasks.append(element("span","没有扫描任务"));
+            for(const req of data.requests||[]){
+                const label={RUNNING:"正在后台预检",QUEUED:"已排队",FAILED:"预检失败",CANCELLED:"已取消"}[req.state]||req.state;
+                const detail=req.error ? " · "+req.error.message+" ("+req.error.code+")" : "";
+                tasks.append(element("span",(libraryNames.get(req.library_id)||"合集")+" · "+label+detail,{"data-job-id":req.job_id}));
+                if(req.state==="RUNNING"||req.state==="QUEUED")interval=1200;
+            }
+            if(!data.items.length&&!(data.requests||[]).length)tasks.append(element("span","没有扫描任务"));
         }catch(e){status.textContent=e.message;}
         if(layout.isConnected)timer=setTimeout(progress,interval);
     }
