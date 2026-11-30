@@ -181,7 +181,7 @@ def test_v2_output_cannot_be_disguised_as_older_backup(tagged, tmp_path, version
     assert error.value.code == "BACKUP_INCOMPATIBLE" and not (tmp_path / "rejected").exists()
 
 
-def test_manifest4_coexists_with_confirmed_and_rendition_jobs(tagged, tmp_path):
+def test_model_evidence_coexists_with_confirmed_and_rendition_jobs(tagged, tmp_path):
     c, api, _, aid, *_ = tagged
     save_output(tagged)
     prepare(api, nav(api, aid)["current"])
@@ -199,7 +199,11 @@ def test_manifest4_coexists_with_confirmed_and_rendition_jobs(tagged, tmp_path):
         )
     destination = tmp_path / "mixed"
     backup(c.store, c.settings.data_dir, destination)
-    assert json.loads((destination / "manifest.json").read_text())["format_version"] == 4
+    manifest = json.loads((destination / "manifest.json").read_text())
+    assert manifest["format_version"] == 12
+    assert {"prediction_output", "source_publication_build", "asset_rendition_job", "source_build_progress"} <= set(
+        manifest["schema"]["required_formats"]
+    )
     restore(destination, tmp_path / "mixed-restored")
 
 

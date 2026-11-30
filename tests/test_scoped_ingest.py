@@ -73,6 +73,41 @@ def test_same_metadata_changed_content_is_failed_not_imported(client, container,
     assert client.get("/api/assets").json()["items"] == []
 
 
+def test_scoped_rescan_reuses_verified_assets_and_repairs_missing_rendition(client, container, source, monkeypatch):
+    library, _, original = accepted(client, container, source)
+    run_worker(container, once=True)
+    assert summary(client, original)["state"] == "SUCCEEDED"
+    asset = client.get("/api/assets").json()["items"][0]
+    digest = hashlib.sha256((source / "blue.png").read_bytes()).hexdigest()
+    files = container.assets.files
+    metadata = files.renditions.metadata(digest, "fit1600")
+    cached = files.renditions.root / f"{metadata['recipe_key']}-{metadata['content_hash']}.bin"
+    before = cached.stat().st_mtime_ns
+    monkeypatch.setattr(files, "inspect_bytes", lambda *a, **k: pytest.fail("original metadata was decoded again"))
+
+    def rescan(key):
+        prep = s1.post(client, "/api/ingest/preparations", {
+            "library_id": library["library_id"], "expected_library_revision": library["revision"],
+            "selection": {"include": [{"kind": "DIRECTORY", "relative_path": "", "recursive": True}]},
+        }, key + "-prepare").json()
+        run_worker(container, once=True)
+        ready = s1.read(client, prep)
+        response = s1.post(client, "/api/ingest/batches", {
+            "preparation_id": prep["preparation_id"], "expected_revision": ready["revision"],
+            "manifest_hash": ready["manifest_hash"],
+        }, key)
+        assert response.status_code == 202, response.text
+        run_worker(container, once=True)
+        assert summary(client, response.json())["state"] == "SUCCEEDED"
+        assert client.get("/api/assets").json()["items"][0]["asset_id"] == asset["asset_id"]
+
+    rescan("cached")
+    assert cached.stat().st_mtime_ns == before
+    cached.unlink()
+    rescan("recover")
+    assert files.renditions.metadata(digest, "fit1600")["state"] == "READY"
+
+
 def test_cancel_queued_retry_original_manifest_and_conflict(client, container, source):
     _, _, batch = accepted(client, container, source)
     route = f"/api/ingest/batches/{batch['batch_id']}"

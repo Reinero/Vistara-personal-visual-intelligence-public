@@ -172,9 +172,13 @@ def live_backend(tmp_path):
             controller.child.wait(timeout=10)
         # Only Popen descendants captured while our own fixture supervisor was alive.
         for worker in workers:
-            if worker.is_running():
-                worker.terminate()
-                worker.wait(timeout=10)
+            try:
+                if worker.is_running():
+                    worker.terminate()
+                    worker.wait(timeout=10)
+            except psutil.NoSuchProcess:
+                # An owned worker can finish between the check and termination.
+                pass
 
 
 def test_supervisor_crash_releases_owned_worker_and_can_restart(live_backend):

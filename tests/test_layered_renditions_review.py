@@ -66,7 +66,7 @@ def test_running_cancel_stops_before_cache_publication(container, client, source
     assert nav(client, aid)["current"]["renditions"]["fit2560"]["state"] == "MISSING"
 
 
-def test_mixed_q1_rendition_manifest3_old_reader_rejects(container, client, source, tmp_path):
+def test_mixed_q1_rendition_manifest_rejects_older_readers(container, client, source, tmp_path):
     setup(container, client, source)
     aid = browse(client)["items"][0]["asset_id"]
     prepare(client, nav(client, aid)["current"])
@@ -86,28 +86,38 @@ def test_mixed_q1_rendition_manifest3_old_reader_rejects(container, client, sour
     package = tmp_path / "mixed"
     backup(container.store, container.settings.data_dir, package)
     manifest = json.loads((package / "manifest.json").read_text())
-    assert manifest["format_version"] == 3
-    assert set(manifest["schema"]["required_formats"]) == {"source_publication_build", "asset_rendition_job"}
+    assert manifest["format_version"] == 12
+    assert {"source_publication_build", "asset_rendition_job", "source_build_progress"} <= set(
+        manifest["schema"]["required_formats"]
+    )
     restore(package, tmp_path / "new-reader")
-    # Execute the actual prior reader's manifest dispatcher without changing checkout.
+    # Private history carries the old binary reader; source archives still exercise
+    # current manifest checks without a dependency on that Git object.
     prior = subprocess.run(
         ["git", "show", "05b17ad:pvi_core/platform/adapters/maintenance.py"],
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
-    ).stdout
-    namespace = {"__name__": "prior_maintenance_review"}
-    exec(compile(prior, "prior_maintenance_review", "exec"), namespace)
-    with pytest.raises(PVIError) as error:
-        namespace["restore"](package, tmp_path / "old-reader")
-    assert error.value.code == "BACKUP_INCOMPATIBLE"
-    assert not (tmp_path / "old-reader").exists()
-    manifest["format_version"] = 2
-    del manifest["schema"]["required_formats"]["asset_rendition_job"]
-    (package / "manifest.json").write_text(json.dumps(manifest))
-    with pytest.raises(PVIError):
-        restore(package, tmp_path / "forged-v2")
-    assert not (tmp_path / "forged-v2").exists()
+    )
+    if prior.returncode == 0:
+        namespace = {"__name__": "prior_maintenance_review"}
+        exec(compile(prior.stdout, "prior_maintenance_review", "exec"), namespace)
+        with pytest.raises(PVIError) as error:
+            namespace["restore"](package, tmp_path / "old-reader")
+        assert error.value.code == "BACKUP_INCOMPATIBLE"
+        assert not (tmp_path / "old-reader").exists()
+
+    from pvi_core.platform.adapters.maintenance import _required_formats
+
+    for version in (2, 11):
+        manifest["format_version"] = version
+        manifest["schema"]["required_formats"] = _required_formats(version)
+        (package / "manifest.json").write_text(json.dumps(manifest))
+        target = tmp_path / f"forged-v{version}"
+        with pytest.raises(PVIError) as error:
+            restore(package, target)
+        assert error.value.code == "BACKUP_INCOMPATIBLE"
+        assert not target.exists()
 
 
 def test_checksum_valid_but_invalid_media_is_domain_error(container):

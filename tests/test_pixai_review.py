@@ -57,6 +57,7 @@ def test_preprocess_reference_and_odd_padding(mode, size):
 
 def test_exif_transpose_before_resize():
     torch = pytest.importorskip("torch")
+    pytest.importorskip("torchvision")
     image = Image.new("RGB", (5, 9), "black")
     image.putpixel((0, 0), (255, 0, 0))
     exif = Image.Exif()
@@ -68,16 +69,20 @@ def test_exif_transpose_before_resize():
     assert torch.equal(preprocess_image(raw.getvalue(), 56), preprocess_image(target.getvalue(), 56))
 
 
-def test_bad_image_and_animated_input_are_controlled():
-    pytest.importorskip("torch")
-    animated = io.BytesIO()
-    Image.new("RGB", (5, 5), "red").save(
-        animated, format="GIF", save_all=True, append_images=[Image.new("RGB", (5, 5), "blue")]
-    )
-    for raw in [b"not an image", animated.getvalue()]:
+def test_bad_image_and_animated_input_follow_shared_format_policy():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torchvision")
+    first = Image.new("RGB", (5, 5), "red")
+    second = Image.new("RGB", (5, 5), "blue")
+    gif, apng, still = io.BytesIO(), io.BytesIO(), io.BytesIO()
+    first.save(gif, format="GIF", save_all=True, append_images=[second])
+    first.save(apng, format="PNG", save_all=True, append_images=[second])
+    first.save(still, format="PNG")
+    assert torch.equal(preprocess_image(gif.getvalue(), 56), preprocess_image(still.getvalue(), 56))
+    for raw, reason in [(b"not an image", "IMAGE_DECODE_FAILED"), (apng.getvalue(), "ANIMATED_IMAGE_UNSUPPORTED")]:
         with pytest.raises(PVIError) as exc:
             preprocess_image(raw, 56)
-        assert exc.value.code == "PREDICTION_INPUT_UNSUPPORTED"
+        assert exc.value.code == reason
 
 
 @pytest.mark.parametrize("bad_output", ["short", "nan", "inf"])
