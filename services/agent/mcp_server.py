@@ -23,7 +23,7 @@ SEARCH_INSTRUCTIONS = (
 )
 
 
-def create_server(client, *, read_only=False):
+def create_server(client, *, read_only=False, external=False, **settings):
     from mcp.server.fastmcp import FastMCP
 
     instructions = SEARCH_INSTRUCTIONS
@@ -33,21 +33,31 @@ def create_server(client, *, read_only=False):
             "RESULT_UNKNOWN requires resolve of the original key. Tagging uses fixed selections or a confirmed "
             "batch source context. Never infer completion from enqueue."
         )
-    server = FastMCP("PVI backend", instructions=instructions)
+    if external:
+        instructions = ("Search the authorized Vistara-pvi project. List collections, resolve labels, search, "
+                        "inspect asset metadata, or request an authenticated original-file download.")
+    server = FastMCP("Vistara-pvi" if external else "PVI backend", instructions=instructions, **settings)
     typed = AgentTools(client)
     allowed = set(OPERATIONS)
-    if read_only:
+    if external:
+        allowed = {"libraries", "resolve_tag_name", "search", "asset"}
+    elif read_only:
         allowed = {name for name, op in OPERATIONS.items() if not op.write and name != "resolve"}
+
+    def internal_tool(fn):
+        if not external:
+            server.add_tool(fn)
+        return fn
 
     def invoke(operation, **kwargs):
         try:
-            if read_only and operation not in allowed:
+            if (read_only or external) and operation not in allowed:
                 raise PVIError("READ_ONLY", "This MCP connection only permits read operations", 403)
             return {"ok": True, "result": client.call(operation, **kwargs)}
         except PVIError as exc:
             return {"ok": False, "error": {"code": exc.code, "message": exc.message, "details": exc.details}}
 
-    @server.tool()
+    @internal_tool
     def pvi_readiness(check_models: bool = False) -> dict:
         """Diagnose configuration, database, worker and model readiness, even offline. Explicit check hashes files, never infers."""
         try:
@@ -55,12 +65,12 @@ def create_server(client, *, read_only=False):
         except PVIError as exc:
             return {"ok": False, "error": {"code": exc.code, "message": exc.message}}
 
-    @server.tool()
+    @internal_tool
     def pvi_operations() -> dict:
         """List the allowed API operations, paths and write-key requirements."""
         return {name: op for name, op in describe_operations().items() if name in allowed}
 
-    @server.tool()
+    @internal_tool
     def pvi_call(
         operation: str,
         body: dict[str, Any] | None = None,
@@ -119,10 +129,17 @@ def create_server(client, *, read_only=False):
 
     for name, spec in TOOLS.items():
         if name not in {"pvi_search", "pvi_thumbnail"} and spec.operation in allowed:
-            server.add_tool(make_tool(name), name=name, description=spec.description)
+            description = spec.description
+            if external:
+                description = {
+                    "pvi_libraries": "List enabled collections in the authorized project.",
+                    "pvi_asset": "Get visible image metadata without local filesystem paths.",
+                    "pvi_resolve_tag_name": "Resolve a tag name or alias before searching.",
+                }[name]
+            server.add_tool(make_tool(name), name=name, description=description)
 
     # A thumbnail is native MCP image content, never an authenticated URL.
-    @server.tool()
+    @internal_tool
     def pvi_thumbnail(request: TOOLS["pvi_thumbnail"].model):
         """Read one existing PNG thumbnail (at most 1MiB). No original image or model input."""
         import json
@@ -140,5 +157,14 @@ def create_server(client, *, read_only=False):
                 ImageContent(type="image", data=data["data_base64"], mimeType=data["mime_type"]),
             ]
         )
+
+    if external:
+        @server.tool()
+        def pvi_original(request: TOOLS["pvi_asset"].model) -> dict:
+            """Get the exact original file descriptor and authenticated download path for a visible asset."""
+            try:
+                return {"ok": True, "result": client.original_info(request.asset_id)}
+            except PVIError as exc:
+                return {"ok": False, "error": {"code": exc.code, "message": exc.message}}
 
     return server

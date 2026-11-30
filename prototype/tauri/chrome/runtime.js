@@ -47,6 +47,9 @@ function render(event) {
         row.append(label, retry);
         return row;
     }));
+    $("external-mcp").hidden = phase !== "RUNNING";
+    if (phase === "RUNNING") manageMcp("mcp-status");
+    else clearMcpSecret();
     clearTimeout(refreshTimer);
     if (phase === "STOPPING" || phase === "STOP_PENDING") {
         refreshTimer = setTimeout(() => send("activity"), 1000);
@@ -91,4 +94,56 @@ $("stop").addEventListener("click", () => {
 for (const [id, action] of [["refresh", "activity"], ["background", "background"], ["exit", "exit"]]) {
     $(id).addEventListener("click", () => send(action));
 }
+
+let mcpBusy = false;
+let mcpInfo = null;
+function clearMcpSecret() {
+    $("mcp-secret").value = "";
+    $("mcp-secret").type = "password";
+    $("mcp-credential").hidden = $("mcp-reveal").hidden = true;
+    $("mcp-reveal").textContent = "显示凭据";
+}
+function renderMcp(info) {
+    mcpInfo = info;
+    $("mcp-toggle").checked = info.enabled;
+    $("mcp-revoke").disabled = !info.has_credential;
+    $("mcp-project").textContent = "项目 " + info.project;
+    $("mcp-address").textContent = info.url;
+    $("mcp-collections").textContent = info.collections.length
+        ? "项目合集 " + info.collections.map(row => row.display_name).join("、")
+        : "项目暂无启用的合集。";
+    const states = {OFF:"已关闭", RUNNING:"正在监听", STARTING:"正在启动…",
+        NEEDS_CREDENTIAL:"等待生成凭据", ERROR:"服务未启动"};
+    $("mcp-state").textContent = info.message || states[info.state];
+    if (info.credential) {
+        $("mcp-secret").value = info.credential;
+        $("mcp-credential").hidden = $("mcp-reveal").hidden = false;
+    }
+}
+async function manageMcp(action) {
+    if (mcpBusy || phase !== "RUNNING") return;
+    mcpBusy = $("mcp-toggle").disabled = $("mcp-rotate").disabled = $("mcp-revoke").disabled = true;
+    try {
+        const response = await invoke(action);
+        if (response?.state !== "MCP") throw new Error(response?.message || "后台 MCP 不可用");
+        if (action === "mcp-disable" || action === "mcp-revoke" || action === "mcp-rotate") clearMcpSecret();
+        if (phase === "RUNNING") renderMcp(response.mcp);
+        if (response.mcp.state === "STARTING") setTimeout(() => manageMcp("mcp-status"), 450);
+    } catch (error) {
+        $("mcp-toggle").checked = !!mcpInfo?.enabled;
+        $("mcp-state").textContent = String(error);
+    } finally {
+        mcpBusy = $("mcp-toggle").disabled = $("mcp-rotate").disabled = false;
+        $("mcp-revoke").disabled = !mcpInfo?.has_credential;
+    }
+}
+$("mcp-toggle").addEventListener("change", () => manageMcp($("mcp-toggle").checked ? "mcp-enable" : "mcp-disable"));
+$("mcp-rotate").addEventListener("click", () => manageMcp("mcp-rotate"));
+$("mcp-revoke").addEventListener("click", () => manageMcp("mcp-revoke"));
+$("mcp-reveal").addEventListener("click", () => {
+    const field = $("mcp-secret");
+    field.type = field.type === "password" ? "text" : "password";
+    $("mcp-reveal").textContent = field.type === "text" ? "隐藏凭据" : "显示凭据";
+});
+document.addEventListener("visibilitychange", () => { if (document.hidden) clearMcpSecret(); });
 window.openRuntime(false);

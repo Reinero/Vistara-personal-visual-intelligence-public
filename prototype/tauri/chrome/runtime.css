@@ -26,3 +26,8 @@ button.danger:hover { background: #863b36; }
 button:disabled { opacity: .6; }
 ul { list-style: none; padding: 0; margin: 10px 0 0; }
 li { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 6px 0; }
+
+#external-mcp p, #external-mcp .actions { margin-top: 8px; }
+#mcp-address, #mcp-collections { overflow-wrap: anywhere; }
+#mcp-credential:not([hidden]) { display: grid; gap: 4px; margin-top: 8px; }
+#mcp-secret { width: 100%; font: inherit; }

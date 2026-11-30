@@ -358,6 +358,15 @@ class RuntimeController:
             finally:
                 store.engine.dispose()
 
+    def desktop_mcp(self, settings, expected_epoch, action=None):
+        session = self.desktop_session(settings, expected_epoch)
+        if not session or session["status"].get("stopping") or not expected_epoch:
+            raise PVIError("MCP_CONTEXT", "请先重新打开图库。", 409)
+        path = "/api/runtime/external-mcp"
+        if action is None:
+            return self._runtime_request(session, path, read=True)
+        return self._runtime_request(session, path, data={"epoch": expected_epoch, "action": action})
+
     def retry_desktop_job(self, settings, job_id, expected_epoch):
         session = self.desktop_session(settings, expected_epoch)
         if not session or session["status"].get("stopping"):

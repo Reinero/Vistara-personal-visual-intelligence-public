@@ -229,6 +229,7 @@ def inventory(
 @app.command()
 def start(config: Path | None = typer.Option(None)):
     """Foreground supervisor: owns the app lock, API and hidden worker child."""
+    from services.agent.external_mcp import ExternalMCP
     from services.api.app import create_app
 
     settings = load_settings(config)
@@ -245,6 +246,7 @@ def start(config: Path | None = typer.Option(None)):
     worker = None
     c = None
     owns_runtime = False
+    external_mcp = None
     stop_event = threading.Event()
     try:
         if (install / ".pvi-release").is_file() and lease_path.is_file():
@@ -305,7 +307,8 @@ def start(config: Path | None = typer.Option(None)):
             ],
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
-        application = create_app(c, token, request_shutdown=stop_file.touch)
+        external_mcp = ExternalMCP(c, protect)
+        application = create_app(c, token, request_shutdown=stop_file.touch, external_mcp=external_mcp)
         server = uvicorn.Server(
             uvicorn.Config(
                 application,
@@ -331,6 +334,7 @@ def start(config: Path | None = typer.Option(None)):
 
         watcher = threading.Thread(target=supervise, daemon=True)
         watcher.start()
+        external_mcp.start()
         ticket = application.state.ui_sessions.issue()
         typer.echo(f"Open in your browser within 30 seconds: http://127.0.0.1:{settings.api.port}/session#ticket={ticket}")
         server.run()
@@ -338,6 +342,8 @@ def start(config: Path | None = typer.Option(None)):
         stop_event.set()
         if c and owns_runtime:
             (settings.data_dir / "runtime" / "stop.request").touch()
+        if external_mcp:
+            external_mcp.stop()
         if worker:
             try:
                 worker.wait(timeout=30)

@@ -18,6 +18,19 @@
             <button id="stop" class="danger" type="button">停止后台</button>
         </div>
     </section>
+    <section id="external-mcp" hidden>
+        <label><input id="mcp-toggle" type="checkbox"> 允许外部 Agent 查图库</label>
+        <p id="mcp-state" role="status"></p>
+        <p id="mcp-project"></p>
+        <p id="mcp-address"></p>
+        <p id="mcp-collections"></p>
+        <label id="mcp-credential" hidden>接入凭据 <input id="mcp-secret" type="password" readonly></label>
+        <div class="actions">
+            <button id="mcp-reveal" type="button" hidden>显示凭据</button>
+            <button id="mcp-rotate" type="button">生成新凭据</button>
+            <button id="mcp-revoke" type="button">撤销凭据</button>
+        </div>
+    </section>
     <section id="jobs" hidden>
         <h2>可重试的入库作业</h2>
         <ul id="retryable"></ul>

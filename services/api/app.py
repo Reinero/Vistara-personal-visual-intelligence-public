@@ -73,7 +73,7 @@ def public_job(job):
     return {k: v for k, v in job.items() if k not in {"lease_token", "lease_owner", "lease_until", "payload"}}
 
 
-def create_app(container, token: str, *, request_shutdown=None):
+def create_app(container, token: str, *, request_shutdown=None, external_mcp=None):
     from services.webui.sessions import BrowserSessions
 
     c = container
@@ -331,6 +331,26 @@ def create_app(container, token: str, *, request_shutdown=None):
     def runtime_activity():
         with c.store.read() as tx:
             return {"epoch": c.store.epoch(tx), **c.jobs.desktop_activity(tx)}
+
+    if external_mcp is not None:
+        @app.get("/api/runtime/external-mcp")
+        def external_mcp_status(request: Request):
+            if request.headers.get("origin"):
+                raise PVIError("MCP_DESKTOP_CONTEXT", "只有本地后台面板可管理 MCP。", 403)
+            return external_mcp.status()
+
+        @app.post("/api/runtime/external-mcp")
+        def external_mcp_control(request: Request):
+            data = request.state.payload
+            with c.store.read() as tx:
+                epoch = c.store.epoch(tx)
+            if (request.headers.get("origin") or not isinstance(data, dict) or
+                    data.get("epoch") != epoch or stopping()):
+                raise PVIError("MCP_DESKTOP_CONTEXT", "请从当前图库的后台面板重试。", 409)
+            action = data.get("action")
+            if not isinstance(action, str):
+                raise PVIError("MCP_ACTION_INVALID", "未知的 MCP 操作。", 422)
+            return external_mcp.control(action)
 
     @app.post("/api/runtime/ui-ticket", status_code=201)
     def issue_ui_ticket(request: Request):

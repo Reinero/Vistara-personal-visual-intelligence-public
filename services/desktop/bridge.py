@@ -20,7 +20,8 @@ def emit(state, **details):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("select", "prepare", "stop", "status", "activity", "watch-stop", "retry"))
+    parser.add_argument("action", choices=("select", "prepare", "stop", "status", "activity", "watch-stop", "retry",
+                                           "mcp-status", "mcp-enable", "mcp-disable", "mcp-rotate", "mcp-revoke"))
     parser.add_argument("--config", type=Path)
     parser.add_argument("--epoch")
     parser.add_argument("--job")
@@ -37,6 +38,10 @@ def main():
             elif args.action == "activity":
                 state = runtime.desktop_activity(settings, args.epoch)
                 emit(**state)
+            elif args.action.startswith("mcp-"):
+                action = args.action.removeprefix("mcp-")
+                info = runtime.desktop_mcp(settings, args.epoch, None if action == "status" else action)
+                emit("MCP", mcp=info)
             elif args.action == "retry":
                 job = str(UUID(args.job or ""))
                 if not args.epoch:

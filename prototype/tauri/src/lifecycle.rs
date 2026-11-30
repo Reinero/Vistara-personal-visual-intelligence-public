@@ -90,6 +90,12 @@ pub async fn runtime_action(
             });
             Ok(Value::Null)
         }
+        "mcp-status" | "mcp-enable" | "mcp-disable" | "mcp-rotate" | "mcp-revoke"
+            if !exit_in_progress(&app) => {
+            tauri::async_runtime::spawn_blocking(move || project.activity(&action, None))
+                .await
+                .map_err(|_| "MCP 控制未完成。".to_owned())?
+        }
         "activity" | "retry" if !lifecycle.stopping.load(Ordering::Acquire) => {
             let app_handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {

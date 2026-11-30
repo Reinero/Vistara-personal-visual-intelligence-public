@@ -167,7 +167,7 @@ try {
         Write-Host 'Installing the PVI Python runtime...'
         Invoke-Checked $uv @('python', 'install', $pythonVersion, '--no-bin', '--no-registry')
         Invoke-Checked $uv @('sync', '--locked', '--python', $pythonVersion, '--managed-python',
-            '--no-dev', '--extra', 'tagger', '--inexact')
+            '--no-dev', '--extra', 'tagger', '--extra', 'agent', '--inexact')
         $python = Join-Path $environment 'Scripts/python.exe'
         Write-SetupEvent stage "校验 Python 运行环境"
         Confirm-OnnxRuntime $python
