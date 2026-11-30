@@ -7,14 +7,14 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机打标和整理。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.3"><strong>⬇ 下载 0.2.3 Early Access · Windows 11 x64</strong></a>
+  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.6"><strong>⬇ 下载 0.2.6 Early Access · Windows 11 x64</strong></a>
 </p>
 
 ## 快速上手
 
 1. 在发行页的 **Assets** 下载 Setup。首次安装需联网准备 Python、WebView2 和模型。
 2. 从开始菜单打开 **Vistara-pvi** 桌面版，或选择 **Vistara-pvi Web** 在浏览器里使用同一个图库。
-3. 在左栏 **合集** 添加本机图片目录，开始浏览。需要自动标签或人物推荐时，再到 **标签** 或 **人物** 发起扫描。
+3. 在左栏 **合集** 添加本机图片目录，开始浏览。合集页可以分别开启新图片的自动打标和人脸扫描，也可以手动发起补扫。
 
 安装版新建图库默认将数据保存在安装根目录下的 `library-data`。已有图库继续使用原配置。开始菜单的 **Vistara-pvi 安装维护** 提供回退和卸载。
 
@@ -28,7 +28,7 @@
 | **人物**         | 扫描动漫插画中的人脸，在原图、人脸和聚类分布之间切换。多选原图可拖入已保存人物组，也可以移出。打开 **整理新人** 比对候选，复核后批量确认归组，支持整批撤销。 |
 | **空间占用**     | 在 **合集 → 已配置合集 → 空间占用** 查看原图、缩略图、预览缓存和标签结果。可按单个或所有合集清理标签预测、人脸数据、预览缓存与缺失图片。清理标签后更新搜索索引，重新打标由用户发起。                   |
 
-「系统日志」显示正在执行的后台步骤和清理结果。
+合集在后台运行时自动同步目录变化。系统日志显示后台任务、索引状态和清理结果，支持筛选及导出已加载的结果。GIF 可在详情和全屏播放。
 
 ## PSD 交互预览
 

@@ -49,6 +49,11 @@ class SQLJobs:
             if assets:
                 self.submit_people(tx, {"assets": assets, "batch": batch_id})
 
+    def submit_collection_followup(self, tx, payload):
+        from pvi_core.workflows.collection_automation import FOLLOWUP
+
+        return self._submit_kind(tx, FOLLOWUP, payload)
+
     def submit_people(self, tx, payload):
         return self._submit_kind(tx, "people.scan", payload)
 

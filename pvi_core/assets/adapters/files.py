@@ -69,7 +69,7 @@ class LocalImageFiles:
         check_case_sensitive(p)
         return p
 
-    def walk(self, root: Path):
+    def walk(self, root: Path, *, with_stat=False):
         self.validate_root(str(root))
         errors = []
         for base, dirs, files in os.walk(root, followlinks=False, onerror=errors.append):
@@ -88,8 +88,8 @@ class LocalImageFiles:
                 p = Path(base) / name
                 try:
                     file_stat = p.lstat()
-                    if not p.is_symlink() and not (getattr(file_stat, "st_file_attributes", 0) & 0x400):
-                        yield p
+                    if not stat.S_ISLNK(file_stat.st_mode) and not (getattr(file_stat, "st_file_attributes", 0) & 0x400):
+                        yield (p, file_stat) if with_stat else p
                 except OSError as exc:
                     errors.append(exc)
         if errors:
@@ -299,7 +299,7 @@ class LocalImageFiles:
                         with directory_guard(self.data_dir / "thumbnails"):
                             destination.parent.mkdir(exist_ok=True)
                         with directory_guard(destination.parent):
-                            if repair_thumbnail and has_link(destination):
+                            if has_link(destination):
                                 raise PVIError("CACHE_STORAGE_INVALID", "缩略图路径异常。", 409)
                             if not destination.exists() or repair_thumbnail:
                                 temporary = destination.with_suffix(f".{uid()}.tmp")
@@ -311,7 +311,15 @@ class LocalImageFiles:
                                             thumb.save(stream, format="PNG", compress_level=1)
                                         else:
                                             stream.write(encoded)
-                                    os.replace(temporary, destination)
+                                    if os.name == "nt" and not repair_thumbnail:
+                                        try:
+                                            os.rename(temporary, destination)
+                                        except (FileExistsError, PermissionError):
+                                            # Another scanner published the same digest first.
+                                            if has_link(destination) or not destination.is_file():
+                                                raise
+                                    else:
+                                        os.replace(temporary, destination)
                                 finally:
                                     if created:
                                         temporary.unlink(missing_ok=True)

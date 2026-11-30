@@ -1516,3 +1516,301 @@ body.darktheme
         color: var(--status-danger, #d35454)
     .pvi-system-log-list li[data-level=WARNING] .pvi-system-level
         color: var(--status-warning, #c18726)
+
+.pvi-collections.vistara-management
+    max-width: min(1120px, 100%)
+    display: grid
+    grid-template-columns: minmax(0, 1fr)
+    gap: 17px
+    > *
+        min-width: 0
+
+    .collection-page-heading, .collection-card-heading, .collection-history > header, .collection-add-body > header
+        display: flex
+        justify-content: space-between
+        align-items: center
+        gap: 10px 16px
+        flex-wrap: wrap
+        margin: 0
+        padding: 0
+        border: 0
+    .collection-page-heading
+        align-items: end
+        > div:first-child
+            flex: 1 1 25rem
+        h1, p
+            margin: 0
+        p
+            margin-top: 5px
+            color: var(--text-secondary)
+    .collection-page-heading .collection-actions
+        margin: 0
+        padding: 0
+        border: 0
+        background: none
+        max-width: 100%
+        > small
+            white-space: normal
+    .collection-overview, .collection-maintenance-grid, .pvi-collection-coverage
+        display: grid
+        grid-template-columns: repeat(2, minmax(0, 1fr))
+        gap: 12px
+    .collection-overview
+        grid-template-columns: repeat(4, minmax(0, 1fr))
+    .collection-overview > section, .collection-history, .collection-maintenance-group
+        background: var(--bg-surface)
+        border: 1px solid var(--border-subtle)
+        border-radius: var(--radius-md)
+    .collection-overview > section
+        display: grid
+        align-content: start
+        gap: 5px
+        padding: 13px
+        min-width: 0
+        strong
+            font-size: 21px
+            line-height: 1.15
+            font-variant-numeric: tabular-nums
+        small
+            color: var(--text-secondary)
+        [data-online="true"]
+            color: var(--accent)
+    .collection-overview-meter
+        display: grid
+        gap: 8px
+        grid-template-columns: 6rem minmax(0, 1fr)
+        align-items: center
+        progress
+            width: 100%
+            height: 6px
+            accent-color: var(--accent)
+            &.faces
+                accent-color: #4da784
+    .vistara-add-collection
+        padding: 0
+        overflow: hidden
+        margin: 0
+        .collection-add-body
+            padding: 15px
+        h2
+            margin: 0
+        .collection-actions
+            margin: 8px 0 0
+            padding: 0
+            border: 0
+            background: none
+        .collection-options
+            display: flex
+            flex-wrap: wrap
+            justify-content: space-between
+            align-items: center
+            gap: 10px
+            border-top: 1px solid var(--border-subtle)
+            background: var(--bg-hover)
+            padding: 10px 15px
+    .collection-section-title, .collection-name, .collection-card-actions, .collection-path
+        display: flex
+        align-items: center
+        gap: 6px 10px
+    .collection-section-title, .collection-name, .collection-card-actions
+        flex-wrap: wrap
+        > h2, > h3
+            margin: 0
+    .collection-badge:not(:empty)
+        border-radius: 1rem
+        background: var(--bg-hover)
+        color: var(--text-secondary)
+        padding: 2px 8px
+        font-variant-numeric: tabular-nums
+    .collection-configured
+        display: grid
+        grid-template-columns: minmax(0, 1fr)
+        gap: 0
+        padding: 0
+        margin: 0 0 12px
+        overflow: hidden
+    .collection-card-heading
+        padding: 15px
+        align-items: start
+        .collection-actions
+            padding: 0
+            margin: 0
+            border: 0
+            background: transparent
+            button
+                margin: 0
+    .collection-identity
+        flex: 1 1 15rem
+        min-width: 0
+        h3
+            overflow-wrap: anywhere
+        i
+            color: var(--accent)
+            background: var(--bg-hover)
+            padding: 7px
+            border-radius: 7px
+    .collection-path > span
+        min-width: 0
+        white-space: nowrap
+        overflow: hidden
+        text-overflow: ellipsis
+    .collection-path button
+        flex: 0 0 auto
+        font-size: .78rem
+    .collection-scan-details
+        min-width: 0
+        padding: 0 15px 13px
+    .collection-metric
+        display: grid
+        align-content: start
+        gap: 7px
+        min-width: 0
+        padding: 12px
+        border: 1px solid var(--border-subtle)
+        border-radius: var(--radius-md)
+        background: var(--bg-hover)
+        > div
+            display: flex
+            align-items: center
+            flex-wrap: wrap
+            gap: 6px 9px
+            span
+                margin-inline-start: auto
+        progress
+            width: 100%
+            height: 8px
+            accent-color: var(--accent)
+        &.faces progress
+            accent-color: #4da784
+        small
+            color: var(--text-secondary)
+            overflow-wrap: anywhere
+        button
+            justify-self: end
+    .collection-sync
+        display: block
+        margin-top: .55rem
+        color: var(--text-secondary)
+    .collection-automation
+        display: flex
+        flex-wrap: wrap
+        gap: .5rem .85rem
+        label
+            display: flex
+            flex-direction: row-reverse
+            align-items: center
+            gap: .35rem
+            cursor: pointer
+        input[type=checkbox]
+            appearance: none
+            display: inline-grid
+            align-items: center
+            position: static
+            opacity: 1
+            box-sizing: border-box
+            width: 29px
+            height: 16px
+            min-height: 0
+            border: 1px solid var(--border-default)
+            border-radius: 20px
+            margin: 0
+            padding: 2px
+            background: var(--bg-hover)
+            &::before
+                content: ""
+                width: 10px
+                height: 10px
+                border-radius: 50%
+                background: var(--text-secondary)
+            &:checked
+                background: var(--accent)
+                border-color: var(--accent)
+                &::before
+                    justify-self: end
+                    background: var(--text-on-accent)
+            &:focus-visible
+                outline: 2px solid var(--accent)
+                outline-offset: 2px
+    .collection-storage
+        border-top: 1px solid var(--border-subtle)
+        background: var(--bg-hover)
+        padding: 10px 15px
+        summary small
+            float: inline-end
+            color: var(--text-secondary)
+        .collection-storage-bar
+            display: flex
+            height: 7px
+            border-radius: 8px
+            overflow: hidden
+            span.original_bytes
+                background: var(--text-secondary)
+            span.thumbnail_bytes
+                background: #4da784
+            span.preview_bytes
+                background: var(--accent)
+            span.tag_result_bytes
+                background: #b783c7
+    .collection-maintenance-group
+        padding: 13px
+        display: grid
+        gap: 7px
+        &.reset
+            border-color: #c8565666
+        h3
+            margin: 0 0 3px
+    button.collection-maintenance-action
+        display: flex
+        justify-content: space-between
+        align-items: center
+        text-align: start
+        gap: 8px
+        margin: 0
+        padding: 9px
+        span
+            display: grid
+            gap: 3px
+        small
+            color: var(--text-secondary)
+    .reset button.collection-maintenance-action
+        border-color: #c8565666
+    .collection-history > header
+        padding: 12px 15px
+    .collection-history-filters
+        display: flex
+        flex-wrap: wrap
+        button[aria-pressed="true"]
+            border-color: var(--accent)
+    .collection-timeline-entry
+        display: flex
+        flex-wrap: wrap
+        gap: 8px
+        align-items: center
+        padding: 10px 15px
+        border-top: 1px solid var(--border-subtle)
+        > div
+            flex: 1 1 12rem
+            min-width: 0
+        p
+            margin: 4px 0
+            color: var(--text-secondary)
+    .collection-timeline-heading
+        display: flex
+        flex-wrap: wrap
+        gap: 5px 14px
+    .collection-empty
+        padding: 12px
+        color: var(--text-secondary)
+
+@media (max-width: 930px)
+    .pvi-collections.vistara-management .collection-overview
+        grid-template-columns: repeat(2, minmax(0, 1fr))
+
+@media (max-width: 570px)
+    .pvi-collections.vistara-management
+        .collection-maintenance-grid, .pvi-collection-coverage
+            grid-template-columns: minmax(0, 1fr)
+        .collection-overview-meter
+            grid-template-columns: 1fr
+        .collection-card-actions
+            width: 100%

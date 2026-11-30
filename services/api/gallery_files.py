@@ -1,12 +1,15 @@
 import hashlib
 import os
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import Request
 from pydantic import Field
 from sqlalchemy import text
 
 from pvi_core.assets.adapters.files import path_key
+from pvi_core.assets.adapters.scope_files import final_path
 from pvi_core.assets.scope_types import relative_path
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
@@ -14,11 +17,18 @@ from pvi_core.platform.config import StrictModel
 from pvi_core.platform.file_safety import directory_guard, has_link
 
 
-class Rename(StrictModel):
+class FileSelection(StrictModel):
     file_id: str
     revision: int = Field(ge=1)
     identity: str
+
+
+class Rename(FileSelection):
     name: str = Field(min_length=1, max_length=255)
+
+
+class Delete(FileSelection):
+    permanent: Literal[True]
 
 
 def identity(path):
@@ -49,8 +59,9 @@ def rename_handle(api, handle, target):
         raise PVIError("RENAME_FAILED", "重命名失败，请检查同名项目、占用或目录权限。", 409)
 
 
-def checked_rename(source, destination, expected, digest):
-    """Hash and rename the same Windows file handle, with concurrent writes/deletes denied."""
+@contextmanager
+def checked_file(source, expected, digest):
+    """Hold the verified Windows file open against concurrent writes and deletes."""
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -71,8 +82,18 @@ def checked_rename(source, destination, expected, digest):
     if handle == wintypes.HANDLE(-1).value:
         raise PVIError("FILE_BUSY", "文件正在使用或不可访问。", 409)
     with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), "rb") as stream:
-        require(not has_link(source) and identity(source) == expected, "FILE_CHANGED")
+        info = os.fstat(stream.fileno())
+        require(
+            not has_link(source) and path_key(final_path(stream)) == path_key(source)
+            and f"{info.st_dev}:{info.st_ino}" == expected and identity(source) == expected,
+            "FILE_CHANGED",
+        )
         require(hashlib.file_digest(stream, "sha256").hexdigest() == digest, "FILE_CHANGED")
+        yield api, handle
+
+
+def checked_rename(source, destination, expected, digest):
+    with checked_file(source, expected, digest) as (api, handle):
         if source == destination:
             return
         rename_handle(api, handle, destination)
@@ -81,7 +102,54 @@ def checked_rename(source, destination, expected, digest):
             raise PVIError("RENAME_FAILED", "目标文件身份核验失败，已还原文件名。", 409)
 
 
+def checked_delete(source, expected, digest):
+    import ctypes
+    from ctypes import wintypes
+
+    with checked_file(source, expected, digest) as (api, handle):
+        change = api.SetFileInformationByHandle
+        change.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        delete = ctypes.c_ubyte(1)
+        if not change(handle, 4, ctypes.byref(delete), ctypes.sizeof(delete)):
+            raise PVIError("DELETE_FAILED", "无法删除原文件，请检查文件占用或目录权限。", 409)
+
+
+def selected_file(c, tx, aid, body):
+    asset = c.assets.detail(tx, aid)
+    row = next(
+        (f for f in asset["files"] if f["file_id"] == body.file_id and f["enabled"] and f["status"] == "AVAILABLE"),
+        None,
+    )
+    require(not asset["hidden"] and row and row["revision"] == body.revision, "FILE_REVISION_CONFLICT")
+    return asset, row
+
+
 def register_gallery_files(app, c, mutate):
+    @app.post("/api/assets/{aid}/delete-file")
+    def delete(aid: str, body: Delete, request: Request):
+        require(os.name == "nt", "WINDOWS_REQUIRED")
+
+        def write(tx):
+            asset, row = selected_file(c, tx, aid, body)
+            require(not c.jobs.busy(tx, row["library_id"]), "LIBRARY_BUSY", "请等待此合集扫描结束后再删除。")
+            source = Path(row["normalized_path"])
+            root = c.assets.validate_root(row["root"])
+            require(source.is_relative_to(root) and source != root, "ROOT_POLICY_VIOLATION")
+            with directory_guard(source.parent):
+                require(not has_link(source), "ROOT_POLICY_VIOLATION")
+                checked_delete(source, body.identity, asset["sha256"])
+            tx.connection.execute(
+                text("UPDATE asset_files SET status='MISSING',error_code=NULL,revision=revision+1 WHERE file_id=:id"),
+                {"id": body.file_id},
+            )
+            c.store.bump(tx, "catalog")
+            c.store.audit(tx, "assets.delete_file", aid, {"file_id": body.file_id})
+            available = any(f["file_id"] != body.file_id and f["enabled"] and f["status"] == "AVAILABLE"
+                            for f in asset["files"])
+            return 200, {"asset_id": aid, "file_id": body.file_id, "available": available}
+
+        return mutate(request, write)
+
     @app.get("/api/assets/{aid}/file-actions")
     def locations(aid: str):
         with c.store.read() as tx:
@@ -112,16 +180,7 @@ def register_gallery_files(app, c, mutate):
         moved = []
 
         def write(tx):
-            data = c.assets.detail(tx, aid)
-            row = next(
-                (
-                    r
-                    for r in data["files"]
-                    if r["file_id"] == body.file_id and r["enabled"] and r["status"] == "AVAILABLE"
-                ),
-                None,
-            )
-            require(not data["hidden"] and row and row["revision"] == body.revision, "FILE_REVISION_CONFLICT")
+            data, row = selected_file(c, tx, aid, body)
             old = Path(row["normalized_path"])
             new = old.with_name(name)
             require(

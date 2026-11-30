@@ -114,11 +114,14 @@ class BrowseNavigation:
         return result | {"items": selected}
 
     @staticmethod
-    def describe(raw):
+    def describe(raw, *, allow_gif=False):
         try:
             with Image.open(io.BytesIO(raw)) as image:
                 require(
-                    image.format in MIME and getattr(image, "n_frames", 1) == 1, "MEDIA_DESCRIPTION_INVALID"
+                    image.format in MIME and (
+                        (allow_gif and image.format == "GIF") or getattr(image, "n_frames", 1) == 1
+                    ),
+                    "MEDIA_DESCRIPTION_INVALID",
                 )
                 require(image.width * image.height * 4 <= MEDIA_BUDGET, "MEDIA_RESOURCE_LIMIT")
                 result = {"width": image.width, "height": image.height, "format": image.format}
@@ -410,8 +413,11 @@ class BrowseNavigation:
                 require(
                     item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES, "MEDIA_RESOURCE_LIMIT"
                 )
+            play_gif = (variant == "detail" and item["format"] == "GIF"
+                        and item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES
+                        and binding["size"] <= ORIGINAL_SUPPORTED_BYTES)
             # Verify precisely this source copy even for a cached thumbnail. No invalidation writes.
-            if variant == "original":
+            if variant == "original" or play_gif:
                 raw = self.assets.navigation_content(binding)
             elif variant == "psd-composite":
                 raw = self._psd_composite(binding, value["sha256"])
@@ -420,8 +426,9 @@ class BrowseNavigation:
             if variant == "preview":
                 raw = self.preview_content(item["asset_id"])
                 require(hashlib.sha256(raw).hexdigest() == value["preview_sha256"], "NAVIGATION_STALE")
-            if variant == "detail" and value["renditions"]["fit1600"]["state"] == "READY":
+            if variant == "detail" and not play_gif:
                 raw = None
+            if variant == "detail" and not play_gif and value["renditions"]["fit1600"]["state"] == "READY":
                 try:
                     cached, current = self.assets.rendition_content(value["sha256"], "fit1600")
                     if checksum(current) == value["renditions"]["fit1600"]["meta_hash"]:
@@ -430,8 +437,6 @@ class BrowseNavigation:
                 except (OSError, PVIError) as exc:
                     if isinstance(exc, PVIError) and exc.code not in {"RENDITION_NOT_READY", "RENDITION_CORRUPT"}:
                         raise
-            elif variant == "detail":
-                raw = None
             if variant == "detail" and raw is None:
                 try:
                     with (
@@ -459,7 +464,7 @@ class BrowseNavigation:
                 raw, current = self.assets.rendition_content(value["sha256"], variant)
                 require(checksum(current) == meta["meta_hash"], "NAVIGATION_STALE")
             require(len(raw) <= 32 * 1024**2, "MEDIA_RESOURCE_LIMIT")
-            description = self.describe(raw)
+            description = self.describe(raw, allow_gif=play_gif or variant == "original")
             expected = (
                 current
                 if variant in {"fit1600", "fit2560"}

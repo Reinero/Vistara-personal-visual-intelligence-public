@@ -327,12 +327,14 @@ class SQLAssets:
             self.store.bump(tx, catalog_append=old is None)
         return asset_id
 
-    def failed_file(self, tx, library_id, path, code, scan_id):
+    def failed_file(self, tx, library_id, path, code, scan_id, *, stamp=(None, None)):
         tx.connection.execute(
-            text("""INSERT INTO asset_files(file_id,library_id,normalized_path,last_seen_scan,status,error_code)
-            VALUES(:id,:lib,:p,:scan,'UNREADABLE',:err) ON CONFLICT(library_id,normalized_path)
-            DO UPDATE SET status='UNREADABLE',error_code=:err,last_seen_scan=:scan,revision=asset_files.revision+1"""),
-            {"id": uid(), "lib": library_id, "p": path_key(path), "scan": scan_id, "err": code},
+            text("""INSERT INTO asset_files(file_id,library_id,normalized_path,last_seen_scan,status,error_code,size,mtime_ns)
+            VALUES(:id,:lib,:p,:scan,'UNREADABLE',:err,:size,:mtime) ON CONFLICT(library_id,normalized_path)
+            DO UPDATE SET status='UNREADABLE',error_code=:err,last_seen_scan=:scan,revision=asset_files.revision+1,
+                          size=excluded.size,mtime_ns=excluded.mtime_ns"""),
+            {"id": uid(), "lib": library_id, "p": path_key(path), "scan": scan_id, "err": code,
+             "size": stamp[0], "mtime": stamp[1]},
         )
         self.store.bump(tx)
 

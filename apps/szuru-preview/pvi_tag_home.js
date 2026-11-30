@@ -27,7 +27,11 @@ function storageDetails(libraryId, openLoaders, readCoverage){
     const details=element("details","",{class:"collection-storage"});
     const status=element("p","",{role:"status"});
     const values=element("dl");
-    details.append(element("summary","空间占用"),status,values);
+    const footprint=element("small","");
+    const summary=element("summary","空间占用");
+    summary.append(footprint);
+    const distribution=element("div","",{class:"collection-storage-bar","aria-hidden":"true"});
+    details.append(summary,status,distribution,values);
     const fields=[
         ["原图","original_bytes"],["缩略图","thumbnail_bytes"],
         ["预览缓存","preview_bytes"],["标签结果","tag_result_bytes"],
@@ -40,6 +44,13 @@ function storageDetails(libraryId, openLoaders, readCoverage){
         status.textContent="正在统计…";
         try{
             const storage=await call("collection_storage",libraryId);
+            const total=fields.reduce((sum,[,key])=>sum+storage[key],0);
+            footprint.textContent="总计 "+format(total);
+            distribution.replaceChildren(...fields.filter(([,key])=>storage[key]>0).map(([label,key])=>{
+                const segment=element("span","",{class:key,title:label+" "+format(storage[key])});
+                segment.style.flexGrow=storage[key];
+                return segment;
+            }));
             for(const [label,key] of fields){
                 const entry=element("div");
                 entry.append(element("dt",label),element("dd",format(storage[key])));
@@ -131,11 +142,31 @@ function cleanupActions(libraryId,status,onSuccess){
         }
         d.addEventListener("close",()=>{if(opener.isConnected)opener.focus();});
     }
-    const actions=element("div","",{class:"collection-actions"});
+    const actions=element("div","",{class:all?"collection-maintenance-grid":"collection-actions"});
+    const groups={};
+    if(all)for(const [key,title] of [["routine","常规清理"],["reset","重置识别数据"]]){
+        const group=element("section","",{class:"collection-maintenance-group "+key});
+        group.append(element("h3",title));
+        groups[key]=group;
+        actions.append(group);
+    }
+    const explanations={
+        previews:"详情预览可在再次浏览时重建。",
+        missing:"移除磁盘上已不存在的图片登记。",
+        tags:"清除当前标签预测，后续可重新打标。",
+        people:"清除人脸扫描结果并更新相关分组。",
+    };
     for(const [kind,title] of [["tags","清理标签预测"],["people","清理人脸数据"],["previews","清理预览缓存"],["missing","清理缺失图片"]]){
         const label=all?title+"（所有合集）":title;
         const opener=safe(label,()=>confirmCleanup(kind,label,opener),status);
-        actions.append(opener);
+        if(all){
+            opener.className="collection-maintenance-action";
+            opener.setAttribute("aria-label",label);
+            const copy=element("span");
+            copy.append(element("strong",title),element("small",explanations[kind]));
+            opener.replaceChildren(copy,element("span",["tags","people"].includes(kind)?"重置":"清理"));
+            groups[["tags","people"].includes(kind)?"reset":"routine"].append(opener);
+        }else actions.append(opener);
     }
     return actions;
 }
@@ -144,51 +175,129 @@ function setting(){
     nav.activate("tags");nav.setTitle("本地合集");
     const page=element("main","",{class:"pvi-collections vistara-management"}),list=element("div"),status=element("p","",{role:"status"});
     status.className="collection-status";
-    const history=element("section","",{"aria-label":"最近合集操作"});
+    const history=element("section","",{class:"collection-history","aria-label":"最近合集操作"});
+    const historyBody=element("div","",{class:"collection-timeline"});
+    const historyCount=element("span","0",{class:"collection-badge"});
+    const historyTitle=element("div","",{class:"collection-section-title"});
+    historyTitle.append(element("h2","最近合集操作"),historyCount);
+    const filters=element("div","",{class:"collection-history-filters",role:"group","aria-label":"操作类型"});
+    let historyFilter="all";
+    for(const [value,label] of [["all","全部"],["add","添加合集"],["rescan","重新扫描"]]){
+        const filter=button(label,()=>{
+            historyFilter=value;
+            for(const item of filters.children)item.setAttribute("aria-pressed",String(item===filter));
+            void readReceipts().catch(error=>{status.textContent=error.message;});
+        });
+        filter.setAttribute("aria-pressed",String(value==="all"));
+        filters.append(filter);
+    }
+    const historyHeader=element("header");
+    historyHeader.append(historyTitle,filters);
+    history.append(historyHeader,historyBody);
     const bulk=element("section","",{"aria-labelledby":"pvi-all-cleanup"});
     const bulkStatus=element("p","",{role:"status"});
+    const count=element("strong","—"), imageCount=element("strong","—");
+    const faceValue=element("small","人脸 —"), tagValue=element("small","标签 —");
+    const faceBar=element("progress","",{max:1,value:0,class:"faces","aria-label":"全库人脸覆盖率"});
+    const tagBar=element("progress","",{max:1,value:0,class:"tags","aria-label":"全库标签覆盖率"});
+    const faceOverview=element("div","",{class:"collection-overview-meter"});
+    faceOverview.append(faceValue,faceBar);
+    const tagOverview=element("div","",{class:"collection-overview-meter"});
+    tagOverview.append(tagValue,tagBar);
+    const storageValue=element("strong","—"), workerState=element("small","等待后台");
+    const totalBadge=element("span","0",{class:"collection-badge"});
+    const overviewCards=element("div","",{class:"collection-overview","aria-label":"图库概览"});
+    for(const [label,values] of [
+        ["已配置合集",[count,workerState]],["去重入库图片",[imageCount]],
+        ["扫描覆盖率",[faceOverview,tagOverview]],["缓存与索引占用",[storageValue,element("small","缩略图、预览和标签")]],
+    ]){
+        const card=element("section");
+        card.append(element("small",label),...values);
+        overviewCards.append(card);
+    }
+    let storageRequest=0;
+    async function updateStorage(){
+        const request=++storageRequest;
+        storageValue.textContent="统计中…";
+        try{
+            const data=await call("collection_storage_overview");
+            if(request===storageRequest)storageValue.textContent=format(data.thumbnail_bytes+data.preview_bytes+data.tag_result_bytes);
+        }catch(_){
+            if(request===storageRequest)storageValue.textContent="暂不可用";
+        }
+    }
     const openLoaders=[];
-    const coverageCards=new Map();
+    const coverageCards=new Map(), syncRows=new Map();
+    let syncRevision="";
     const coverageStatus=element("small","",{role:"status"}), coverageProgress=element("progress","",{
         hidden:"","aria-label":"正在核对扫描完成度",
     });
-    const coverageRefresh=safe("检查扫描完成度",readCoverage,coverageStatus);
+    const coverageRefresh=safe("检查扫描完成度",()=>Promise.all([readCoverage(),updateStorage()]),coverageStatus);
     const coverageControls=element("div","",{class:"collection-actions"});
     coverageControls.append(coverageRefresh,coverageProgress,coverageStatus);
     let coverageRequest=0;
     async function readCoverage(){
-        if(!coverageCards.size)return;
         const request=++coverageRequest;
         coverageProgress.hidden=false;
         coverageStatus.textContent="正在核对已入库图片…";
         try{
-            const {items}=await call("collection_scan_coverage");
+            const {items,overview}=await call("collection_scan_coverage");
             if(request!==coverageRequest||!page.isConnected)return;
+            const rate=(complete,total)=>total?Math.round(100*complete/total)+"%":"—";
+            imageCount.textContent=number.format(overview.total);
+            faceValue.textContent="人脸 "+rate(overview.people_completed,overview.total);
+            tagValue.textContent="标签 "+(overview.tags_available?rate(overview.tags_completed,overview.total):"未启用模型");
+            faceBar.max=tagBar.max=overview.total||1;
+            faceBar.value=overview.people_completed;
+            tagBar.value=overview.tags_completed;
             for(const entry of items){
-                const card=coverageCards.get(entry.library_id);
-                if(!card)continue;
+                const controls=coverageCards.get(entry.library_id);
+                if(!controls)continue;
+                const {card,badge,library,status:actionStatus}=controls;
+                badge.textContent=number.format(entry.total)+" 张";
                 const total=entry.total;
                 const status=(count)=>total===0?"暂无已入库图片":count===total?"已完成":count===0?"未完成":"部分完成";
-                const line=(label,count)=>{
-                    const row=element("div");
-                    row.append(element("span",label+" · "+status(count)+" · "+number.format(count)+" / "+number.format(total)));
-                    if(total)row.append(element("progress","",{max:total,value:count,"aria-label":label+"完成度"}));
+                const metric=(label,done,kind,enabled,details=[])=>{
+                    const row=element("section","",{class:"collection-metric "+kind});
+                    const line=element("div");
+                    line.append(element("strong",label),element("small",enabled?status(done):"未启用模型"));
+                    if(enabled)line.append(element("span",number.format(done)+" / "+number.format(total)));
+                    row.append(line);
+                    if(enabled&&total)row.append(element("progress","",{max:total,value:done,"aria-label":label+"完成度"}));
+                    for(const detail of details)row.append(element("small",detail));
+                    if(enabled && library.enabled && done<total)row.append(safe(kind==="faces"?"补扫人脸":"补扫标签",
+                        ()=>startScan(library,kind,actionStatus),actionStatus));
                     return row;
                 };
-                card.replaceChildren(line("人脸扫描",entry.people_completed));
-                if(entry.models.length){
-                    card.append(line("标签预测（当前模型）",entry.tags_completed));
-                    if(entry.models.length>1)for(const model of entry.models)
-                        card.append(element("small",model.name+" "+number.format(model.completed)+" / "+number.format(total)));
-                }else card.append(element("span","标签预测 · 尚未发布模型"));
+                card.replaceChildren(
+                    metric("人脸扫描",entry.people_completed,"faces",true),
+                    metric("标签预测",entry.tags_completed,"tags",Boolean(entry.models.length),
+                        entry.models.map(model=>model.name+" "+number.format(model.completed)+" / "+number.format(total))),
+                );
             }
             coverageStatus.textContent="按已入库的去重图片统计。扫过但无人脸的图片也计入完成。";
         }catch(error){
             if(request===coverageRequest&&page.isConnected)coverageStatus.textContent="无法核对扫描完成度："+error.message;
         }finally{if(request===coverageRequest)coverageProgress.hidden=true;}
     }
-    bulk.append(element("h2","清理所有合集",{id:"pvi-all-cleanup"}),
-        cleanupActions("all",bulkStatus,()=>Promise.all([readCoverage(),...openLoaders.map(load=>load())])),bulkStatus);
+    bulk.append(element("h2","维护与清理",{id:"pvi-all-cleanup"}),
+        cleanupActions("all",bulkStatus,()=>Promise.all([readCoverage(),updateStorage(),...openLoaders.map(load=>load())])),bulkStatus);
+    async function startScan(library,kind,status){
+        if(kind==="faces"){
+            await call("people_scan",null,{library:library.library_id});
+        }else{
+            const {source_context}=await call("options");
+            if(!source_context||source_context.mode!=="SOURCE_SET")throw new Error("请先在标签页启用模型来源集合。");
+            const review_sources=source_context.members.map(m=>m.source_id).sort();
+            await call("scan_request",null,{
+                scopes:[{library_id:library.library_id,expected_library_revision:library.revision,
+                    selection:{include:[{kind:"DIRECTORY",relative_path:"",recursive:true}]}}],
+                expected_source_context:Object.assign({},source_context,{review_sources}),
+            });
+            window.dispatchEvent(new Event("pvi-collection-scan"));
+        }
+        status.textContent="任务已受理，可在系统日志查看进度。";
+    }
     function showSystem(filter, severity) {
         router.show("/system?" + new URLSearchParams({module: filter, level: severity}));
     }
@@ -196,6 +305,23 @@ function setting(){
     const pendingName="pvi-pending-collection";
     const titles={remove:"移除合集",takeover:"接管子合集",add:"添加合集",restore:"重新启用合集",
         inside:"属于现有合集",exists:"目录已登记",rescan:"重新扫描合集"};
+    const automationLabels=[["auto_tags","标签预测"],["auto_people","人脸扫描"]];
+    function automationFields(values){
+        const box=element("div","",{class:"collection-automation",role:"group","aria-label":"入库后自动处理"});
+        const inputs={};
+        for(const [key,title] of automationLabels){
+            const label=element("label");
+            const check=element("input","",{type:"checkbox"});
+            check.checked=Boolean(values[key]);
+            label.append(check,document.createTextNode(" "+title));
+            box.append(label);
+            inputs[key]=check;
+        }
+        return {
+            box,inputs,
+            read:()=>Object.fromEntries(automationLabels.map(([key])=>[key,inputs[key].checked])),
+        };
+    }
     const states={QUEUED:"排队中",RUNNING:"进行中",SUCCEEDED:"已完成",PARTIAL:"部分成功",FAILED:"失败",CANCELLED:"已取消"};
     let busy=false,lastReceipts="";
 
@@ -203,36 +329,111 @@ function setting(){
         const libs=(await call("libraries")).items;
         openLoaders.length=0;
         coverageCards.clear();
-        bulk.hidden=coverageControls.hidden=!libs.length;
+        syncRows.clear();
+        syncRevision="";
+        bulk.hidden=!libs.length;
+        totalBadge.textContent=count.textContent=number.format(libs.length);
         list.replaceChildren(...libs.map(l=>{
             const rowStatus=element("p","",{role:"status",class:"collection-status"});
-            const line=element("div","",{class:"collection-row"});
+            const line=element("div","",{class:"collection-row collection-configured"});
+            const identity=element("div","",{class:"collection-identity"});
+            const badge=element("span","",{class:"collection-badge"});
+            const name=element("div","",{class:"collection-name"});
+            name.append(element("i","",{class:"fa fa-folder-open-o","aria-hidden":"true"}),
+                element("h3",l.display_name+(l.enabled?"":"（已停用）")),badge);
+            const path=element("div","",{class:"collection-path"});
+            const copy=safe("复制路径",async()=>{
+                await navigator.clipboard.writeText(l.root);
+                rowStatus.textContent="已复制路径。";
+            },rowStatus);
+            path.append(element("span",l.root,{title:l.root}),copy);
+            identity.append(name,path);
+            const sync=element("small","",{class:"collection-sync",role:"status"});
+            syncRows.set(l.library_id,sync);
             const controls=element("div","",{class:"collection-actions"});
             if(!l.enabled)controls.append(safe("重新启用",()=>showPreview({action:"add",root:l.root}),status));
             else controls.append(safe("重新扫描",()=>showPreview({action:"rescan",library_id:l.library_id}),status));
             controls.append(safe("移除",()=>showPreview({action:"remove",library_id:l.library_id}),rowStatus));
             const coverage=element("div","",{class:"pvi-collection-coverage","aria-label":"扫描完成度"});
-            coverageCards.set(l.library_id,coverage);
-            line.append(element("strong",l.display_name+(l.enabled?"":"（已停用）")),element("span",l.root),controls,
-                coverage,storageDetails(l.library_id,openLoaders,readCoverage));
+            coverageCards.set(l.library_id,{card:coverage,badge,library:l,status:rowStatus});
+            const {box,inputs,read}=automationFields(l);
+            let revision=l.revision;
+            box.addEventListener("change",async()=>{
+                for(const input of Object.values(inputs))input.disabled=true;
+                try{
+                    const saved=await call("collection_automation",l.library_id,Object.assign({expected_revision:revision},read()));
+                    revision=saved.revision;
+                    Object.assign(l,saved);
+                    rowStatus.textContent="已保存自动处理设置。";
+                }catch(error){
+                    for(const [key,input] of Object.entries(inputs))input.checked=Boolean(l[key]);
+                    rowStatus.textContent=error.message;
+                    if(error.status===409) await refresh().catch(()=>{});
+                }finally{
+                    for(const input of Object.values(inputs))input.disabled=false;
+                }
+            });
+            const tools=element("div","",{class:"collection-card-actions"});
+            tools.append(box,controls);
+            const heading=element("header","",{class:"collection-card-heading"});
+            heading.append(identity,tools);
+            const details=element("div","",{class:"collection-scan-details"});
+            details.append(coverage,sync,rowStatus);
+            line.append(heading,details,storageDetails(l.library_id,openLoaders,readCoverage));
             return line;
         }));
-        if(!libs.length)list.append(element("p","尚未添加本地合集。"));
-        else void readCoverage();
+        if(!libs.length){
+            list.append(element("p","尚未添加本地合集。",{class:"collection-empty"}));
+            void readCoverage();
+        }
+        void updateStorage();
+    }
+    async function readSync(){
+        const snapshot=await call("collection_sync_status");
+        if(!page.isConnected)return;
+        workerState.textContent=snapshot.worker_online?"自动同步运行中":"后台未运行";
+        workerState.dataset.online=String(snapshot.worker_online);
+        for(const row of snapshot.items){
+            const line=syncRows.get(row.library_id);
+            if(!line)continue;
+            let message;
+            if(!row.enabled)message="自动同步 · 已停用";
+            else if(!snapshot.worker_online)message="自动同步 · 等待后台启动";
+            else if(!row.state)message="自动同步 · 等待目录变化";
+            else if(["QUEUED","RUNNING"].includes(row.state))message="自动同步 · "+states[row.state];
+            else {
+                const when=new Date(row.updated_at).toLocaleString();
+                const counts=[];
+                if(row.succeeded)counts.push("入库 "+number.format(row.succeeded));
+                if(row.missing)counts.push("缺失 "+number.format(row.missing));
+                if(row.failed)counts.push("失败 "+number.format(row.failed));
+                message=["上次自动同步",states[row.state],when].concat(counts).join(" · ");
+            }
+            if(line.textContent!==message)line.textContent=message;
+        }
+        const revision=[snapshot.catalog_revision,snapshot.prediction_revision,snapshot.people_revision].join("/");
+        if(revision!==syncRevision)void readCoverage();
+        syncRevision=revision;
     }
     async function readReceipts(){
         const {items}=await call("collection_receipts");
         if(!page.isConnected)return false;
         const active=items.some(r=>[r.scan,r.projection].some(job=>job&&["QUEUED","RUNNING"].includes(job.state)));
-        const view=JSON.stringify(items);
+        const view=JSON.stringify([historyFilter,items]);
         if(view===lastReceipts)return active;
         lastReceipts=view;
-        history.replaceChildren();
-        if(items.length)history.append(element("h2","最近合集操作"));
-        for(const r of items){
-            const line=element("div","",{class:"collection-row"});
+        historyBody.replaceChildren();
+        const filtered=items.filter(r=>historyFilter==="all" || r.kind===historyFilter ||
+            historyFilter==="add" && ["takeover","restore"].includes(r.kind));
+        historyCount.textContent=number.format(filtered.length);
+        if(!filtered.length)historyBody.append(element("p","暂无相关操作。",{class:"collection-empty"}));
+        for(const r of filtered){
+            const line=element("article","",{class:"collection-timeline-entry"});
             const detail=element("div");
-            detail.append(element("strong",titles[r.kind]+"已提交"),element("p",r.root));
+            const heading=element("div","",{class:"collection-timeline-heading"});
+            heading.append(element("strong",titles[r.kind]+"已提交"));
+            if(r.created_at)heading.append(element("time",new Date(r.created_at).toLocaleString(),{datetime:r.created_at}));
+            detail.append(heading,element("p",r.root));
             if(r.scan){
                 const checkpoint=r.scan.checkpoint;
                 detail.append(element("p","入库"+states[r.scan.state]+" · 成功 "+(checkpoint.succeeded||0)+
@@ -262,7 +463,7 @@ function setting(){
                     line.append(safe("重试标签索引更新",()=>call("collection_retry",r.operation_id,{job_id:r.projection_job}),status));
                 }
             }
-            line.prepend(detail);history.append(line);
+            line.prepend(detail);historyBody.append(line);
         }
         return active;
     }
@@ -300,8 +501,8 @@ function setting(){
                 for(const [key,n] of details)effects.append(element("li",key+" "+n+" 条"));
                 d.append(effects,element("p","如需扩大范围，可取消后直接添加父目录，保留原来的标签和人物整理。"));
             }
-            if(p.kind==="takeover")d.append(element("p","子根并入父合集，已停用的内容经重新核验后纳入。保留已有资产、标签和人物关系，只执行目录入库。"));
-            if(p.kind==="rescan")d.append(element("p","按内容识别新位置，完整扫描后更新缺失路径。只执行入库。"));
+            if(p.kind==="takeover")d.append(element("p","子根并入父合集，保留已有资产、标签和人物关系。父合集的自动处理选项可单独设置。"));
+            if(p.kind==="rescan")d.append(element("p","按内容识别新位置，更新缺失路径，并按本合集设置执行自动处理。"));
             for(const issue of p.blockers)d.append(element("p",issue));
             const actions=element("div","",{class:"collection-actions"});
             actions.append(cancel);
@@ -351,13 +552,31 @@ function setting(){
     }
     const add=safe("添加合集",async()=>{
         const root=input.value.trim()||(await call("pick_folder")).folder;
-        if(root)await showPreview({action:"add",root});
+        if(root)await showPreview(Object.assign({action:"add",root},initialAutomation.read()));
     },status);
-    const actions=element("div","",{class:"collection-actions vistara-add-collection"});
+    const actions=element("div","",{class:"collection-actions"});
+    const initialAutomation=automationFields({});
+    const addPanel=element("section","",{class:"vistara-add-collection"});
+    const addBody=element("div","",{class:"collection-add-body"});
+    const pick=safe("选择文件夹",async()=>{
+        const {folder}=await call("pick_folder");
+        if(folder){input.value=folder;input.focus();}
+    },status);
+    const addHeading=element("header");
+    addHeading.append(element("h2","添加本地合集"),pick);
     actions.append(input,add,status);
-    const header=element("header");
-    header.append(element("h1","本地合集"),element("p","登记本地图片目录，查看入库进度和最近操作。"));
-    page.append(header,element("h2","添加本地合集"),actions,element("h2","已配置合集"),coverageControls,list,bulk,history);
+    input.addEventListener("keydown",event=>{if(event.key==="Enter"&&!event.isComposing)add.click();});
+    addBody.append(addHeading,actions);
+    const initialOptions=element("div","",{class:"collection-options"});
+    initialOptions.append(element("small","入库后自动处理"),initialAutomation.box);
+    addPanel.append(addBody,initialOptions);
+    const header=element("header","",{class:"collection-page-heading"});
+    const intro=element("div");
+    intro.append(element("h1","本地合集"),element("p","后台运行时自动同步目录变化。开启自动处理后，新入库图片将进入对应扫描队列。"));
+    header.append(intro,coverageControls);
+    const listHeading=element("div","",{class:"collection-section-title"});
+    listHeading.append(element("h2","已配置合集"),totalBadge);
+    page.append(header,overviewCards,addPanel,listHeading,list,bulk,history);
     document.getElementById("content-holder").replaceChildren(page);
     (async()=>{
         const pending=JSON.parse(localStorage.getItem(pendingName)||"null");
@@ -376,7 +595,10 @@ function setting(){
     (async()=>{
         while(page.isConnected){
             let active=false;
-            try{active=await readReceipts();}catch(e){status.textContent=e.message;}
+            try{
+                active=await readReceipts();
+                await readSync();
+            }catch(e){status.textContent=e.message;}
             await wait(active?800:2500);
         }
     })();

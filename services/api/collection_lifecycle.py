@@ -11,9 +11,10 @@ from fastapi import Request
 from pydantic import Field, model_validator
 from sqlalchemy import text
 
-from pvi_core.kernel.tag_types import canonical
+from pvi_core.kernel.tag_types import canonical, require
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.config import StrictModel
+from pvi_core.workflows.collection_automation import OPTIONS, set_options
 from pvi_core.workflows.collection_lifecycle import CollectionLifecycle
 from pvi_core.workflows.collection_missing_cleanup import apply_missing, finish_missing, plan_missing
 from pvi_core.workflows.collection_scan_cleanup import apply_cleanup, plan_cleanup, reclaim_loose_predictions
@@ -25,10 +26,14 @@ class Selection(StrictModel):
     root: str = Field(default="", max_length=4096)
     display_name: str = Field(default="", max_length=255)
     library_id: str = Field(default="", max_length=64)
+    auto_tags: bool = False
+    auto_people: bool = False
 
     @model_validator(mode="after")
     def check_target(self):
-        if self.action in {"remove", "rescan"} and (not self.library_id or self.root or self.display_name):
+        if self.action in {"remove", "rescan"} and (
+            not self.library_id or self.root or self.display_name or self.auto_tags or self.auto_people
+        ):
             raise ValueError("Choose a registered collection")
         if self.action == "add" and (not self.root or self.library_id):
             raise ValueError("Choose a local folder")
@@ -37,6 +42,12 @@ class Selection(StrictModel):
 
 class Confirmation(Selection):
     preview: str = Field(pattern=r"^[0-9]+\.[a-f0-9]{64}\.[a-f0-9]{64}$")
+
+
+class Automation(StrictModel):
+    expected_revision: int = Field(ge=1)
+    auto_tags: bool
+    auto_people: bool
 
 
 class Retry(StrictModel):
@@ -58,9 +69,48 @@ class CleanupConfirmation(CleanupSelection):
 def register_collection_lifecycle(app, c, mutate, token):
     owner = CollectionLifecycle(c)
 
+    @app.post("/api/collections/{library_id}/automation")
+    def automation(library_id: UUID, body: Automation, request: Request):
+        def action(tx):
+            library = c.assets.library(tx, str(library_id))
+            require(library["revision"] == body.expected_revision, "REVISION_CONFLICT",
+                    "合集设置已变化，请刷新后重试。")
+            return 200, set_options(c, tx, library, body.model_dump(include=set(OPTIONS)))
+
+        return mutate(request, action)
+
+    @app.get("/api/collections/sync-status")
+    def sync_status():
+        with c.store.read() as tx:
+            rows = tx.connection.execute(text("""
+                SELECT l.library_id,l.enabled,j.state,j.updated_at,j.checkpoint_json
+                FROM libraries l LEFT JOIN jobs j ON j.rowid=(
+                    SELECT q.rowid FROM jobs q
+                    WHERE q.library_id=l.library_id AND q.kind='workflows.library_ingest'
+                      AND json_type(q.payload_json,'$.changes')='object'
+                    ORDER BY q.rowid DESC LIMIT 1
+                )
+                WHERE l.retired_at IS NULL
+            """)).mappings()
+            items = []
+            for row in rows:
+                counts = json.loads(row["checkpoint_json"] or "{}")
+                items.append({key: row[key] for key in ("library_id","enabled","state","updated_at")} | {
+                    key: counts.get(key, 0) for key in ("succeeded","missing","failed")
+                })
+            return {"items": items, "catalog_revision": c.store.revision(tx),
+                    "prediction_revision": c.store.revision(tx, "prediction"),
+                    "people_revision": tx.connection.execute(text("SELECT revision FROM people_index")).scalar_one(),
+                    "worker_online": c.store.worker_online()}
+
     @app.get("/api/collections/scan-coverage")
     def scan_coverage():
         return collection_scan_coverage(c)
+
+    @app.get("/api/collections/storage-overview")
+    def storage_overview():
+        storage = collection_storage(c)
+        return {key: value for key, value in storage.items() if key != "original_bytes"}
 
     @app.get("/api/collections/{library_id}/storage")
     def storage(library_id: UUID):
@@ -127,7 +177,7 @@ def register_collection_lifecycle(app, c, mutate, token):
         data = canonical([selection.model_dump(include=set(Selection.model_fields)), expiry, fingerprint])
         return hmac.new(token.encode(), data.encode(), hashlib.sha256).hexdigest()
 
-    def lookup(tx, identity):
+    def lookup(tx, identity, *, include_time=False):
         raw = tx.connection.execute(
             text("SELECT result_json FROM collection_lifecycle WHERE operation_id=:i"),
             {"i": identity},
@@ -144,6 +194,10 @@ def register_collection_lifecycle(app, c, mutate, token):
                         "SELECT error_code,count(*) FROM job_items WHERE job_id=:id "
                         "AND state='FAILED' AND error_code IS NOT NULL GROUP BY error_code"
                     ), {"id": job["job_id"]}).all())
+        if include_time:
+            result["created_at"] = tx.connection.execute(
+                text("SELECT created_at FROM collection_lifecycle WHERE operation_id=:id"), {"id": identity}
+            ).scalar()
         return result
 
     @app.post("/api/collections/lifecycle/preview")
@@ -175,7 +229,7 @@ def register_collection_lifecycle(app, c, mutate, token):
                 .scalars()
                 .all()
             )
-            return {"items": [lookup(tx, i) for i in ids]}
+            return {"items": [lookup(tx, i, include_time=True) for i in ids]}
 
     @app.get("/api/collections/lifecycle/{operation}")
     def receipt(operation: str):

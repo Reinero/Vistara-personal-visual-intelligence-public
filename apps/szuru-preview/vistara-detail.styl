@@ -421,7 +421,7 @@ body[data-mode] #content-holder > .vistara-detail
     color: var(--text-primary)
     padding: 6px 7px
 
-.vistara-detail-face-link, .vistara-detail-face-summary, .vistara-detail-face-row form:not([hidden])
+.vistara-detail-face-link, .vistara-detail-face-summary
     display: flex
     gap: 8px
     align-items: center
@@ -440,12 +440,10 @@ body[data-mode] #content-holder > .vistara-detail
 .vistara-detail-face-link:hover
     border-color: var(--border-accent)
 
-.vistara-detail-face-row form:not([hidden])
-    margin-top: 6px
-    flex-wrap: wrap
 
 .vistara-people-name-matches:not([hidden])
-    flex: 1 0 100%
+    grid-column: 1 / -1
+    min-width: 0
     display: grid
     gap: 3px
     max-height: 9rem
@@ -906,3 +904,30 @@ body[data-mode] #content-holder > .vistara-detail
 
 .pvi-psd-canvas img[hidden]
     display: none
+
+.vistara-detail .vistara-detail-face-row form.vistara-face-name-editor
+    box-sizing: border-box
+    width: auto
+    min-width: 0
+    max-width: 100%
+    margin: 6px 0 0
+    &:not([hidden])
+        display: grid
+        grid-template-columns: minmax(0, 1fr)
+        gap: 6px
+    input.vistara-face-name-input
+        display: block
+        box-sizing: border-box
+        width: 100%
+        min-width: 0
+        max-width: 100%
+        margin: 0
+        padding: 6px 8px
+        font: inherit
+        color: var(--text-primary)
+        background: var(--bg-input)
+        border: 1px solid var(--detail-edge)
+        border-radius: 6px
+    > button
+        justify-self: start
+        max-width: 100%

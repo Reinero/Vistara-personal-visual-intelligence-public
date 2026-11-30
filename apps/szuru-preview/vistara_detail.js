@@ -85,8 +85,8 @@ function peopleInfo(assetId) {
                 return link;
             }
             const row = element("div", "", {class:"vistara-detail-face-row"});
-            const form = element("form", "", {hidden:""});
-            const input = element("input", "", {type:"text", maxlength:"120", placeholder:"输入人物名称",
+            const form = element("form", "", {class:"vistara-face-name-editor", hidden:""});
+            const input = element("input", "", {type:"text", class:"vistara-face-name-input", maxlength:"120", placeholder:"输入人物名称",
                 "aria-label":"输入第 "+(index+1)+" 张人脸的人物名称", autocomplete:"off"});
             const submit = element("button", "保存", {type:"submit", disabled:""});
             const matches = element("div", "", {class:"vistara-people-name-matches", hidden:"",

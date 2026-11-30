@@ -11,7 +11,8 @@ from sqlalchemy import text
 
 from pvi_core.assets.raster import EXTENSIONS
 from pvi_core.kernel.types import PVIError
-
+from pvi_core.workflows.collection_automation import finish_catalog
+from pvi_core.workflows.collection_changes import collection_path, file_stamp, mark_missing
 
 IMAGE_EXTENSIONS = {"." + extension for extension in EXTENSIONS}
 
@@ -36,7 +37,7 @@ class LibraryWorkflows:
         self.store, self.assets, self.jobs = store, assets, jobs
         self.indexing = indexing
 
-    def queue(self, tx, library_id, force_verify=False, retry_of=None, *, catalog_only=False):
+    def queue(self, tx, library_id, force_verify=False, retry_of=None, *, catalog_only=False, changes=None):
         library = self.assets.library(tx, library_id)
         if not library["enabled"]:
             raise PVIError("LIBRARY_DISABLED", "Enable the library before scanning", 409)
@@ -47,6 +48,8 @@ class LibraryWorkflows:
             "plan_visual": self.indexing is not None and not catalog_only,
         }
         parent = None
+        if changes is not None:
+            payload["changes"] = changes
         if catalog_only:
             payload.update(catalog_only=True, scan_path_keys=True)
             if retry_of:
@@ -59,6 +62,7 @@ class LibraryWorkflows:
                     scan_path_keys=parent["payload"].get("scan_path_keys", False),
                     retry_only_failed=complete,
                     retry_compaction=previous.get("stage") == "COMPACT_THUMBNAILS",
+                    **({"changes": parent["payload"]["changes"]} if "changes" in parent["payload"] else {}),
                 )
         job = self.jobs.submit(tx, library_id, payload, retry_of)
         if parent and job["retry_of"] == retry_of and not job["checkpoint"]:
@@ -101,14 +105,15 @@ class LibraryWorkflows:
             counts["thumbnail_cleanup_pending"] = result["cleanup_pending"]
             counts["stage"] = "COMPLETE"
             self.jobs.checkpoint(tx, identity, token, counts)
-            self.jobs.finish(tx, identity, token, "CANCELLED" if cancelled else counts["scan_outcome"])
+            finish_catalog(self.jobs, tx, job, "CANCELLED" if cancelled else counts["scan_outcome"], counts)
 
     def run(self, job, stopping):
         identity, token = job["job_id"], job["lease_token"]
         with self.store.read() as tx:
             library = self.assets.library(tx, job["library_id"])
             catalog_only = job["payload"].get("catalog_only", False)
-            initial = catalog_only and not job["retry_of"] and not tx.connection.execute(
+            changes = job["payload"].get("changes")
+            initial = catalog_only and not job["retry_of"] and changes is None and not tx.connection.execute(
                 text("SELECT EXISTS(SELECT 1 FROM asset_files WHERE library_id=:library)"),
                 {"library": job["library_id"]},
             ).scalar_one()
@@ -128,7 +133,10 @@ class LibraryWorkflows:
                 return
             if not library["enabled"]:
                 raise PVIError("LIBRARY_DISABLED", "Library is disabled", 409)
-            if retry_only_failed:
+            if changes is not None and not retry_only_failed:
+                self.assets.validate_root(str(root))
+                paths = (collection_path(root, name) for name in changes["upsert"])
+            elif retry_only_failed:
                 with self.store.read() as tx:
                     failed_keys = self.jobs.failed_scan_keys(tx, identity)
                 if path_keys:
@@ -190,7 +198,7 @@ class LibraryWorkflows:
                     return
 
                 if catalog_only and old_state in {"SUCCEEDED", "SKIPPED"}:
-                    if not retry_only_failed and old_state == "SUCCEEDED":
+                    if changes is None and not retry_only_failed and old_state == "SUCCEEDED":
                         with self.store.write() as tx:
                             self.jobs.guard(tx, identity, token)
                             self.assets.seen(tx, job["library_id"], path, token)
@@ -206,10 +214,15 @@ class LibraryWorkflows:
                         counts["processed"] += 1
                     counts[mapping[new_state]] += 1
 
-                if path.suffix.lower() not in IMAGE_EXTENSIONS:
+                stamp = file_stamp(path) if changes is not None else None
+                if path.suffix.lower() not in IMAGE_EXTENSIONS or (
+                    changes is not None and not retry_only_failed and
+                    list(stamp) != changes["upsert"][path.relative_to(root).as_posix()]
+                ):
                     count_result("SKIPPED")
                     with self.store.write() as tx:
-                        self.jobs.item(tx, identity, token, key, "SKIPPED", "UNSUPPORTED_FORMAT")
+                        self.jobs.item(tx, identity, token, key, "SKIPPED",
+                                       "FILE_CHANGED" if changes is not None else "UNSUPPORTED_FORMAT")
                         self.jobs.checkpoint(tx, identity, token, counts)
                     continue
                 try:
@@ -243,7 +256,8 @@ class LibraryWorkflows:
                     count_result("FAILED")
                     with self.store.write() as tx:
                         self.jobs.guard(tx, identity, token)
-                        self.assets.failed_file(tx, job["library_id"], path, exc.code, token)
+                        self.assets.failed_file(tx, job["library_id"], path, exc.code, token,
+                                                stamp=stamp if stamp is not None else file_stamp(path))
                         self.jobs.item(tx, identity, token, key, "FAILED", exc.code)
                         self.jobs.checkpoint(tx, identity, token, counts)
             with self.store.write() as tx:
@@ -252,7 +266,13 @@ class LibraryWorkflows:
                     self.jobs.finish(tx, identity, token, "CANCELLED")
                     return
                 if not retry_only_failed:
-                    self.assets.finish_scan(tx, job["library_id"], token)
+                    if changes is None:
+                        self.assets.finish_scan(tx, job["library_id"], token)
+                    else:
+                        counts["missing"] = mark_missing(
+                            self.assets, self.store, tx, job["library_id"], root, changes["missing"]
+                        )
+                        self.jobs.checkpoint(tx, identity, token, counts)
                 final = (
                     "PARTIAL"
                     if counts["failed"] and counts["succeeded"]

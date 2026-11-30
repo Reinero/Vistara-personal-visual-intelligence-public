@@ -188,8 +188,8 @@ class Assets:
     def validate_root(self, root):
         return self.files.validate_root(root)
 
-    def walk(self, root):
-        return self.files.walk(root)
+    def walk(self, root, *, with_stat=False):
+        return self.files.walk(root, with_stat=with_stat) if with_stat else self.files.walk(root)
 
     def detail(self, tx, asset_id):
         return self.repository.detail(tx, asset_id)
@@ -206,8 +206,8 @@ class Assets:
     def record(self, tx, *args):
         return self.repository.record(tx, *args)
 
-    def failed_file(self, tx, *args):
-        return self.repository.failed_file(tx, *args)
+    def failed_file(self, tx, *args, **kwargs):
+        return self.repository.failed_file(tx, *args, **kwargs)
 
     def finish_scan(self, tx, *args):
         return self.repository.finish_scan(tx, *args)

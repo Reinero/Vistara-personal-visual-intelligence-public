@@ -252,8 +252,25 @@ function register() {
         });
         add("重命名", () => choose(true));
         add("从文件管理器打开", () => choose(false));
+        add("删除图片文件", () => {
+            menu.close();
+            require("./pvi_file_delete.js").confirmDelete(args[0], document.activeElement);
+        });
         add("取消", () => menu.close());
         menu.append(status);
+        function outside(event) {
+            const rect = menu.getBoundingClientRect();
+            return event.target === menu && (event.clientX < rect.left || event.clientX >= rect.right
+                || event.clientY < rect.top || event.clientY >= rect.bottom);
+        }
+        let startedOutside = false;
+        menu.addEventListener("pointerdown", event => {
+            startedOutside = event.button === 0 && outside(event);
+        });
+        menu.addEventListener("click", event => {
+            if (startedOutside && outside(event)) menu.close();
+            startedOutside = false;
+        });
         menu.addEventListener("close", () => menu.remove(), { once: true });
         document.body.append(menu);
         menu.showModal();

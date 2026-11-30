@@ -50,6 +50,7 @@ function install() {
     const palette = element("div", "", {class: "vistara-palettes", role: "group", "aria-label": "视觉主题"});
     let preference = settings.get().vistaraTheme;
     let dark = preference ? settings.get().darkTheme : true;
+    let managementPage = false;
 
     function themeOption(label, change) {
         const control = button(label, () => {
@@ -64,21 +65,25 @@ function install() {
     }
 
     function save(change) {
-        settings.save(Object.assign({vistaraTheme: preference || "darkroom", darkTheme: dark}, change));
+        settings.save(Object.assign({
+            vistaraTheme: document.body.dataset.theme, darkTheme: document.body.dataset.mode === "dark",
+        }, change));
         preference = settings.get().vistaraTheme;
         dark = settings.get().darkTheme;
         paint();
     }
     function paint() {
         dark = Boolean(dark);
-        document.body.dataset.theme = Object.hasOwn(themes, preference) ? preference : "darkroom";
-        document.body.dataset.mode = dark ? "dark" : "light";
-        document.body.classList.toggle("darktheme", dark);
+        const fallback = managementPage ? "glass" : "darkroom";
+        const activeDark = preference ? dark : !managementPage;
+        document.body.dataset.theme = Object.hasOwn(themes, preference) ? preference : fallback;
+        document.body.dataset.mode = activeDark ? "dark" : "light";
+        document.body.classList.toggle("darktheme", activeDark);
         for (const item of palette.children) {
             item.setAttribute("aria-pressed", String(item.dataset.palette === document.body.dataset.theme));
         }
-        darkMode.setAttribute("aria-pressed", String(dark));
-        lightMode.setAttribute("aria-pressed", String(!dark));
+        darkMode.setAttribute("aria-pressed", String(activeDark));
+        lightMode.setAttribute("aria-pressed", String(!activeDark));
     }
     for (const [key, label] of Object.entries(themes)) {
         const control = themeOption(label, {vistaraTheme: key});
@@ -149,6 +154,10 @@ function install() {
 
     return (section, home) => {
         if (home) currentHome = home;
+        managementPage = section === "setting" || section === "system";
+        if (managementPage) document.body.dataset.managementPage = section;
+        else delete document.body.dataset.managementPage;
+        paint();
         for (const item of rail.querySelectorAll("[data-section]")) {
             item.setAttribute("aria-current", item.dataset.section === section ? "page" : "false");
         }

@@ -1016,13 +1016,15 @@ class SourceSetWorkflows:
             members.append({**member, "run_id": result["run_id"], "job_id": result["job_id"]})
         return self.save_group(tx, sid, sel, members, context)
 
-    def create_scoped_group(self, tx, hid, context, assets):
+    def create_scoped_group(self, tx, hid, context, assets, *, library_ids=None):
         from pvi_core.kernel.ingest_handoff import requested_members
 
         self.tagging.available(True)
         self.create(tx, self.tags.sources.definition(tx, context["source_set_id"]), False)
         revision = self.store.revision(tx)
-        selection = dict(required=assets, include_hidden=False, library_ids=[], scope_handoff_id=hid)
+        selection = dict(required=assets, include_hidden=False, library_ids=library_ids or [])
+        if hid:
+            selection["scope_handoff_id"] = hid
         publication = {
             "source_set_id": context["source_set_id"],
             "activation_revision": context["activation_revision"],
@@ -1035,7 +1037,7 @@ class SourceSetWorkflows:
                 catalog_revision=revision,
                 assets=assets,
                 include_hidden=False,
-                library_ids=[],
+                library_ids=selection["library_ids"],
                 scope_handoff_id=hid,
             )
             run = self.tagging.queue_frozen_selection(

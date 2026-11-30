@@ -85,23 +85,24 @@ def _prediction_bytes(root, references):
     return count
 
 
-def collection_storage(container, library_id):
+def collection_storage(container, library_id=None):
     """Read a catalog snapshot, then inspect its managed artifacts outside the transaction."""
     with container.store.read() as tx:
         connection = tx.connection
         params = {"library_id": library_id}
-        if not connection.execute(text("""
+        if library_id is not None and not connection.execute(text("""
             SELECT 1 FROM libraries WHERE library_id=:library_id AND retired_at IS NULL
         """), params).scalar():
             raise PVIError("LIBRARY_NOT_FOUND", "找不到此合集。", 404)
         original_bytes = connection.execute(text("""
             SELECT coalesce(sum(size), 0) FROM asset_files
-            WHERE library_id=:library_id AND (
+            WHERE (:library_id IS NULL OR library_id=:library_id) AND (
                 status='AVAILABLE' OR (status='DISABLED' AND status_before_disable='AVAILABLE')
             )
         """), params).scalar_one()
-        asset_ids = """SELECT DISTINCT asset_id FROM asset_files
-            WHERE library_id=:library_id AND asset_id IS NOT NULL AND error_code IS NOT 'COLLECTION_MISSING_CLEANED'
+        asset_ids = """SELECT DISTINCT f.asset_id FROM asset_files f JOIN libraries l USING(library_id)
+            WHERE l.retired_at IS NULL AND (:library_id IS NULL OR f.library_id=:library_id)
+              AND f.asset_id IS NOT NULL AND f.error_code IS NOT 'COLLECTION_MISSING_CLEANED'
         """
         assets = connection.execute(text(f"""
             SELECT sha256, thumbnail_ref FROM assets
@@ -166,15 +167,29 @@ def collection_scan_coverage(container):
             ), all_models AS (
                 SELECT library_id,asset_id FROM completed GROUP BY library_id,asset_id HAVING min(ready)=1
             )
+, visible_assets AS (
+                SELECT DISTINCT r.asset_id FROM registered r JOIN libraries l USING(library_id) WHERE l.enabled=1
+            ), visible_tags AS (
+                SELECT DISTINCT m.asset_id FROM all_models m JOIN libraries l USING(library_id) WHERE l.enabled=1
+            )
             SELECT l.library_id, count(r.asset_id) AS total, count(s.asset_id) AS people_completed,
                    (SELECT count(*) FROM all_models m WHERE m.library_id=l.library_id) AS tags_completed,
+                   (SELECT count(*) FROM visible_assets) AS overview_total,
+                   (SELECT count(*) FROM visible_assets JOIN people_scans USING(asset_id)) AS overview_people,
+                   (SELECT count(*) FROM visible_tags) AS overview_tags,
                    (SELECT json_group_object(profile_id,completed) FROM model_counts m
                     WHERE m.library_id=l.library_id) AS model_counts
             FROM libraries l LEFT JOIN registered r USING(library_id)
             LEFT JOIN people_scans s USING(asset_id)
             WHERE l.retired_at IS NULL GROUP BY l.library_id
         """), {"sources": json.dumps(sources)}).mappings().all()
-    return {"items": [
+    overview = coverage[0] if coverage else {}
+    return {"overview": {
+        "total": overview.get("overview_total", 0),
+        "people_completed": overview.get("overview_people", 0),
+        "tags_completed": overview.get("overview_tags", 0),
+        "tags_available": bool(sources),
+    }, "items": [
         {key: row[key] for key in ("library_id", "total", "people_completed", "tags_completed")} |
         {"models": [
             {"source_id": model["source_id"], "name": model["name"],

@@ -97,6 +97,13 @@ def run(c, job, stopping):
     jid, token = job["job_id"], job["lease_token"]
     with c.store.read() as tx:
         selected = job["payload"]["assets"]
+        auto_library = job["payload"].get("auto_library_id")
+        if auto_library:
+            enabled = c.assets.library(tx, auto_library)["enabled"]
+            available = set(tx.connection.execute(text(VISIBLE + """
+                AND f.library_id=:lib AND f.asset_id IN (SELECT value FROM json_each(:ids))
+            """), {"lib": auto_library, "ids": json.dumps(selected)}).scalars()) if enabled else set()
+            selected = [asset for asset in selected if asset in available]
         seen = set(tx.connection.execute(
             text("SELECT asset_id FROM people_scans WHERE asset_id IN (SELECT value FROM json_each(:ids))"),
             {"ids": json.dumps(selected)},

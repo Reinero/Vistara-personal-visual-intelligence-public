@@ -11,6 +11,7 @@ from pvi_core.kernel.tag_types import checksum
 from pvi_core.kernel.types import PVIError, now
 from pvi_core.people.catalog import current
 from pvi_core.people.retirement import cluster_python, remove_observations
+from pvi_core.workflows.collection_automation import OPTIONS, set_options
 
 # These owners lack a collection-level operation that can detach current
 # references while preserving all immutable provenance.
@@ -302,6 +303,7 @@ class CollectionLifecycle:
                 library = view["libraries"][0]
             else:
                 library = c.assets.register(tx, str(root), request.display_name or root.name or str(root))
+                library = set_options(c, tx, library, {key: getattr(request, key, False) for key in OPTIONS})
             lid = library["library_id"]
             if kind == "takeover":
                 db.execute(

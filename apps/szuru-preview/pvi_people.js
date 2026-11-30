@@ -315,6 +315,7 @@ function render(layout,panel,expand,ctx,galleryState){
         const actionButton=(label,action)=>button(label,()=>{close(true);action();});
         for(const [label,action] of actions)popup.append(actionButton(label,action));
         if(asset){
+            popup.append(actionButton("删除图片文件",()=>require("./pvi_file_delete.js").confirmDelete(asset,opener)));
             const offer=()=>{
                 if(!menu||!popup.isConnected)return;
                 popup.firstElementChild.after(actionButton("PSD 交互式预览",()=>require("./pvi_psd_preview.js").open(asset,opener)));

@@ -37,7 +37,10 @@ function prepare(id, original = false, psd = false) {
         if (!response.ok && psd) response = await fetch(regular, {signal: abort.signal});
         if (!response.ok) throw new Error("目标图片暂不可读");
         const blob = await response.blob();
-        if (!original && blob.size > (psd ? 32 * 1024 * 1024 : maxEncodedBytes)) throw new Error("详情预览超出大小限制");
+        const largePreview = psd || blob.type === "image/gif";
+        if (!original && blob.size > (largePreview ? 32 * 1024 * 1024 : maxEncodedBytes)) {
+            throw new Error("详情预览超出大小限制");
+        }
         const image = new Image();
         image.src = URL.createObjectURL(blob);
         try {
@@ -122,7 +125,7 @@ function psdCompositeUrl(id) {
 
 function originalSupported(post) {
     const budget = 32 * 1024 * 1024;
-    const browserFormats = ["image/jpeg", "image/png", "image/webp", "image/bmp", "image/x-icon", "image/avif"];
+    const browserFormats = ["image/jpeg", "image/png", "image/webp", "image/bmp", "image/gif", "image/x-icon", "image/avif"];
     return browserFormats.includes(post.mimeType) && post.canvasWidth * post.canvasHeight * 4 <= budget && post.fileSize <= budget;
 }
 

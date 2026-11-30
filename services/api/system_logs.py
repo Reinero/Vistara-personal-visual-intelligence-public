@@ -6,6 +6,7 @@ from typing import Literal
 from fastapi import Query
 from sqlalchemy import text
 
+from pvi_core.workflows.collection_automation import FOLLOWUP
 from pvi_core.workflows.collection_missing_cleanup import ACTION as MISSING_CLEANUP
 
 REASONS = {
@@ -19,6 +20,8 @@ REASONS = {
     "PATH_OUTSIDE_LIBRARY": "文件已不在登记目录中，请检查移动、重命名或链接。",
     "DISK_FULL": "磁盘余量不足，请释放空间后继续。",
     "TASK_FAILED": "后台步骤未完成，请查看错误码和关联任务。",
+    "SOURCE_SET_NOT_ACTIVE": "当前未启用标签预测模型，无法为入库图片自动打标。",
+    "PEOPLE_RUNTIME_UNAVAILABLE": "本机人脸扫描运行环境不可用。",
     "SOURCE_PUBLICATION_CAPACITY_EXCEEDED": "标签索引更新所需资源不足，请释放资源后重试。",
     "SUPERSEDED": "建立任务时的索引版本已变化，本次更新已作废。搜索继续使用当前已发布的索引。",
     "SELECTION_STALE": "任务开始后图片或合集有变动。本次结果没有发布，请重新选择范围。",
@@ -28,6 +31,7 @@ REASONS = {
 }
 ACTIONS = {
     "workflows.library_ingest": "扫描入库",
+    FOLLOWUP: "安排入库后的自动处理",
     "workflows.scoped_ingest": "按范围入库",
     "workflows.tags.predict": "模型打标",
     "workflows.tags.source_set_build": "更新标签搜索索引",
@@ -49,6 +53,8 @@ ACTIONS = {
     "libraries.rename": "重命名合集",
     MISSING_CLEANUP: "清理缺失图片",
     "assets.rename": "重命名原图",
+    "assets.delete_file": "删除原文件",
+    "libraries.automation": "更新合集自动处理设置",
     "assets.organization": "更新图片收藏、评分或备注",
     "assets.root_relocation": "更新图库登记路径",
     "tags.concept.create": "添加标签概念",
@@ -99,6 +105,7 @@ TAG_INDEX_KINDS = {SOURCE_BUILD, "workflows.tags.project"}
 COUNTS = (
     ("discovered", "已发现"), ("succeeded", "成功"), ("failed", "失败"), ("reused", "复用"),
     ("skipped", "跳过"), ("new", "新增"), ("faces", "人脸"), ("chunks", "已整理批次"),
+    ("missing", "标记缺失"), ("tags_queued", "已安排标签预测"), ("people_queued", "已安排人脸扫描"),
 )
 ACTIVE_LIMIT = 24
 MODULES = {
@@ -107,7 +114,7 @@ MODULES = {
 }
 FILTERS = """
   CASE
-    WHEN action in ('workflows.library_ingest','workflows.scoped_ingest') OR action LIKE 'collection%' OR action LIKE 'ingest%' OR action LIKE 'libraries.%' THEN 'library'
+    WHEN action in ('workflows.library_ingest','workflows.scoped_ingest','workflows.collection_followup') OR action LIKE 'collection%' OR action LIKE 'ingest%' OR action LIKE 'libraries.%' THEN 'library'
     WHEN action LIKE 'workflows.tags.%' OR action LIKE 'tags.%' OR action LIKE 'tagger.%' OR action='workflows.rebuild_visual' THEN 'tags'
     WHEN action LIKE 'people.%' THEN 'people'
     WHEN action LIKE 'asset%' OR action LIKE 'organization%' THEN 'assets'
@@ -187,7 +194,10 @@ def register_system_logs(app, container):
                 WITH selected AS (
                     SELECT j.job_id,j.kind,
                            CASE WHEN j.state='QUEUED' AND h.name IS NOT NULL THEN 'PAUSED' ELSE j.state END AS live_state,
-                           j.created_at,j.updated_at,j.checkpoint_json,j.library_id,
+                           j.created_at,j.updated_at,j.checkpoint_json,
+                           COALESCE(j.library_id,json_extract(j.payload_json,'$.library_id'),
+                                    json_extract(j.payload_json,'$.auto_library_id')) AS library_id,
+                           json_type(j.payload_json,'$.changes')='object' AS automatic_sync,
                            json_extract(j.payload_json,'$.purpose')='collection_tag_cleanup' AS cleanup_index,
                            CASE WHEN j.kind='people.scan' AND json_valid(j.payload_json)
                                 THEN json_array_length(j.payload_json,'$.assets') END AS people_total
@@ -211,7 +221,9 @@ def register_system_logs(app, container):
             """)).scalar()
         items = [{
             "id": row["job_id"], "action": row["kind"],
-            "title": ("清理标签后的索引更新" if row["cleanup_index"] else ACTIONS.get(row["kind"], "后台任务")), "state": row["live_state"],
+            "title": ("清理标签后的索引更新" if row["cleanup_index"] else
+                      "自动同步合集" if row["automatic_sync"] else ACTIONS.get(row["kind"], "后台任务")),
+            "state": row["live_state"],
             "status": STATES[row["live_state"]], "collection": row["collection"],
             "created_at": row["created_at"], "updated_at": row["updated_at"],
             **_work_summary(row["kind"], row["live_state"], _checkpoint(row["checkpoint_json"]),
@@ -279,8 +291,10 @@ def register_system_logs(app, container):
             job_ids = json.dumps(list({row["entity_id"] for row in rows[:limit]}))
             jobs = {row.job_id: row for row in tx.connection.execute(text("""
                 SELECT j.job_id,j.state,j.checkpoint_json,l.display_name AS collection,
+                       json_type(j.payload_json,'$.changes')='object' AS automatic_sync,
                        json_extract(j.payload_json,'$.purpose')='collection_tag_cleanup' AS cleanup_index
-                FROM jobs j LEFT JOIN libraries l USING(library_id)
+                FROM jobs j LEFT JOIN libraries l ON l.library_id=COALESCE(
+                    j.library_id,json_extract(j.payload_json,'$.library_id'),json_extract(j.payload_json,'$.auto_library_id'))
                 WHERE j.job_id IN (SELECT value FROM json_each(:ids))
             """), {"ids": job_ids})}
             items = []
@@ -300,6 +314,8 @@ def register_system_logs(app, container):
                 action = ACTIONS.get(r["action"], "后台任务" if job else MODULES[r["module"]] + "操作")
                 if job and job.cleanup_index:
                     action = "清理标签后的索引更新"
+                elif job and job.automatic_sync:
+                    action = "自动同步合集"
                 status = "已被替代" if r["error_code"] == "SUPERSEDED" else STATES.get(r["status"])
                 title = f"{action} · {status}" if status else action
                 work = _work_summary(r["action"], r["status"], _checkpoint(job.checkpoint_json),
@@ -332,7 +348,7 @@ def register_system_logs(app, container):
                                       if result["pending_cache_files"] else ""),
                         "released_bytes": result["released_bytes"],
                     }
-                items.append({"at": r["at"], "module": r["module"], "level": r["severity"], "title": title,
+                items.append({"key": r["key"], "at": r["at"], "module": r["module"], "level": r["severity"], "title": title,
                               "action": r["action"], "id": r["entity_id"], "errors": errors,
                               "collection": collection, **work})
         return {"items": items, "modules": MODULES, "next": rows[limit-1]["cursor"] if len(rows)>limit else None}

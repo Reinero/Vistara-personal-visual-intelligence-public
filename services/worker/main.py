@@ -6,6 +6,8 @@ import time
 from filelock import FileLock
 
 from pvi_core.kernel.types import PVIError, uid
+from pvi_core.workflows.collection_automation import FOLLOWUP
+from services.worker.collection_automation import run_followup, watch_collections
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +39,10 @@ def run_worker(container, stopping=None, once=False, on_acquired=None):
     epoch = container.store.epoch()
     last_tag_reconcile = 0.0
     # OS-held lock prevents recovery while a stalled worker still owns CPU/GPU resources.
-    with FileLock(str(container.settings.data_dir / "runtime" / "worker.lock"), timeout=0):
+    with (
+        FileLock(str(container.settings.data_dir / "runtime" / "worker.lock"), timeout=0),
+        watch_collections(container, stopping, epoch, once),
+    ):
         if on_acquired is not None:
             on_acquired()
         while not stopping.is_set():
@@ -79,6 +84,7 @@ def run_worker(container, stopping=None, once=False, on_acquired=None):
             try:
                 if job["kind"] not in {
                     "people.scan",
+                    FOLLOWUP,
                     "assets.rendition_prepare",
                     "assets.scope_prepare",
                     "assets.selection_prepare",
@@ -104,6 +110,8 @@ def run_worker(container, stopping=None, once=False, on_acquired=None):
                 if job["kind"] == "people.scan":
                     from services.worker.people_scan import run
                     run(container, job, stopping)
+                elif job["kind"] == FOLLOWUP:
+                    run_followup(container, job, stopping)
                 elif job["kind"] == "assets.rendition_prepare":
                     container.renditions.run(job, stopping)
                 elif job["kind"] == "collections.manual_members":

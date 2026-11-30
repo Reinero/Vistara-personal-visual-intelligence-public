@@ -1097,3 +1097,347 @@ body[data-mode=dark] .vistara-order-arrow
     .vistara-order-menu
         inset-inline-start: 0
         max-width: 100%
+
+.vistara-logs.vistara-management
+    display: grid
+    grid-template-columns: minmax(0, 1fr)
+    gap: 16px
+    max-width: min(1180px, 100%)
+    --log-columns: minmax(7.7rem, 1fr) minmax(3.8rem, .48fr) minmax(5.6rem, .76fr) minmax(0, 3.1fr) auto
+
+    > *
+        min-width: 0
+    .log-page-heading
+        display: flex
+        align-items: end
+        justify-content: space-between
+        flex-wrap: wrap
+        gap: 10px
+        margin: 0
+        padding: 0
+        border: 0
+        h1, p
+            margin: 0
+        p
+            color: var(--text-secondary)
+    .log-page-actions, .log-level-filters, .log-tools, .log-density
+        display: flex
+        align-items: center
+        flex-wrap: wrap
+        gap: 6px
+    .log-page-actions label, .log-tools label
+        display: flex
+        align-items: center
+        gap: 6px
+        input[type=checkbox]
+            appearance: auto
+            position: static
+            opacity: 1
+            display: inline-block
+            width: 1rem
+            height: 1rem
+            padding: 0
+            accent-color: var(--accent)
+    .log-overview
+        display: grid
+        grid-template-columns: minmax(0, 2fr) minmax(0, 1fr)
+        gap: 12px
+        align-items: stretch
+    .log-index, .log-workbench
+        min-width: 0
+        border: 1px solid var(--border-subtle)
+        border-radius: var(--radius-md)
+        background: var(--bg-surface)
+    .log-index
+        padding: 14px
+        h3
+            margin: 12px 0 6px
+            padding-top: 10px
+            border-top: 1px solid var(--border-subtle)
+        .log-quick-filters
+            display: grid
+            grid-template-columns: repeat(3, minmax(0, 1fr))
+            gap: 5px
+            button
+                display: grid
+                text-align: left
+                gap: 5px
+                margin: 0
+                padding: 6px
+            strong
+                font-variant-numeric: tabular-nums
+    [data-level=WARNING]
+        --log-level-color: #bc7b20
+    [data-level=ERROR]
+        --log-level-color: #e26278
+    [data-level=INFO]
+        --log-level-color: var(--accent)
+    [data-level]
+        .pvi-system-level, > strong
+            color: var(--log-level-color)
+    .pvi-system-activity[data-queue=idle] > [role=status]
+        background: var(--bg-hover)
+        border: 1px dashed var(--border-default)
+        padding: 10px
+        border-radius: 8px
+    .log-workbench
+        overflow: hidden
+        > h2
+            margin: 0
+            padding: 13px 15px 6px
+    .pvi-system-log-filters, .log-tools
+        max-width: none
+        padding: 9px 15px
+        margin: 0
+        border: 0
+        border-bottom: 1px solid var(--border-subtle)
+        border-radius: 0
+    .log-workbench form.pvi-system-log-filters
+        box-sizing: border-box
+        display: flex
+        width: 100%
+        flex-wrap: wrap
+        align-items: center
+        gap: 6px
+        background: none
+        box-shadow: none
+        border-radius: 0
+        > label
+            display: flex
+            align-items: center
+            gap: 5px
+            white-space: nowrap
+        select
+            width: auto
+            max-width: 100%
+    .log-workbench .pvi-system-log-filters input[type=search]
+        box-sizing: border-box
+        min-width: 8rem
+        max-width: 100%
+        flex: 1 1 12rem
+    .log-tools
+        background: var(--bg-hover)
+        > span
+            margin-inline-end: auto
+        button
+            padding: 4px 7px
+    button[aria-pressed=true]
+        border-color: var(--accent)
+    .log-columns, .pvi-system-log-list li
+        display: grid
+        grid-template-columns: var(--log-columns)
+        gap: 9px
+        align-items: start
+        min-width: 0
+        margin: 0
+        border: 0
+        border-bottom: 1px solid var(--border-subtle)
+        border-radius: 0
+        padding: 10px 15px
+    .log-columns
+        color: var(--text-secondary)
+        background: var(--bg-hover)
+        font-size: .8rem
+    .pvi-system-log-list
+        margin: 0
+        ol
+            padding: 0
+            li
+                grid-template-columns: minmax(0,1fr)
+                padding: 6px
+        li[data-level=WARNING], li[data-level=ERROR]
+            box-shadow: inset 3px 0 var(--log-level-color)
+        li > time
+            white-space: normal
+        li > button
+            margin: 0
+        .log-event
+            min-width: 0
+            overflow-wrap: anywhere
+            p
+                margin: 4px 0
+    .log-workbench[data-density=compact] .pvi-system-log-list li
+        padding-block: 5px
+        gap: 5px 9px
+    .log-footer
+        display: flex
+        justify-content: space-between
+        gap: 6px
+        padding: 8px 15px
+        background: var(--bg-hover)
+        p
+            margin: 0
+@media (max-width: 780px)
+    .vistara-logs.vistara-management
+        .log-overview
+            grid-template-columns: minmax(0, 1fr)
+        .log-columns
+            display: none
+        .pvi-system-log-list li
+            grid-template-columns: repeat(3, minmax(0, 1fr))
+        .log-event
+            grid-column: 1 / -1
+
+body[data-management-page]
+    --vistara-top: 48px
+    --vistara-rail: 54px
+    .vistara-topbar
+        background: var(--bg-header)
+    .vistara-rail
+        background: var(--bg-rail)
+        border-inline-end: 1px solid var(--border-subtle)
+    .pvi-collections.vistara-management
+        max-width: min(1120px, 100%)
+        padding: 23px clamp(12px, 3vw, 24px)
+        gap: 16px
+        > header
+            padding: 0
+            margin: 0
+            border: 0
+            h1
+                font-size: 22px
+                font-weight: 700
+                letter-spacing: -.025em
+            p
+                margin: 4px 0 0
+                line-height: 1.5
+        h2
+            font-size: 14.5px
+            font-weight: 650
+            letter-spacing: -.012em
+        button:not(:disabled):hover
+            border-color: var(--border-strong)
+        button[aria-pressed=true]
+            color: var(--accent)
+            border-color: var(--border-accent)
+            background: var(--accent-soft)
+        :is(input[type=text], input[type=search]):focus-visible
+            outline: 0
+            border-color: var(--border-accent)
+            box-shadow: 0 0 0 3px var(--accent-soft)
+        .collection-overview > section,
+        .collection-configured,
+        .collection-history,
+        .collection-maintenance-group,
+        .vistara-add-collection,
+        .pvi-system-activity,
+        .log-index,
+        .log-workbench
+            border: 1px solid var(--border-subtle)
+            border-radius: var(--radius-lg)
+            background: var(--bg-surface)
+            box-shadow: var(--shadow-card)
+            backdrop-filter: var(--backdrop-blur)
+        .collection-overview > section
+            padding: 14px 16px
+            gap: 8px
+            strong
+                font-size: 22px
+        .collection-card-heading
+            padding: 18px 20px 14px
+        .collection-scan-details
+            padding: 0 20px 16px
+        .collection-page-heading .collection-actions,
+        .collection-add-body .collection-actions,
+        .collection-card-heading .collection-actions
+            box-shadow: none
+            background: transparent
+            border: 0
+        :is(.collection-metric, .collection-overview-meter) progress
+            appearance: none
+            display: block
+            width: 100%
+            height: 7px
+            border: 0
+            border-radius: 999px
+            overflow: hidden
+            &::-webkit-progress-bar
+                background: var(--bg-active)
+                border-radius: 999px
+            &::-webkit-progress-value
+                background: var(--tag-color)
+                border-radius: 999px
+        .collection-metric.faces progress::-webkit-progress-value,
+        .collection-overview-meter progress.faces::-webkit-progress-value
+            background: var(--face-color)
+        .collection-metric
+            background: var(--bg-surface-sub)
+            padding: 14px
+            border-radius: 12px
+            progress
+                accent-color: var(--tag-color)
+            &.faces progress
+                accent-color: var(--face-color)
+        .collection-overview-meter
+            progress.tags
+                accent-color: var(--tag-color)
+            progress.faces
+                accent-color: var(--face-color)
+        .collection-storage, .vistara-add-collection .collection-options
+            background: var(--bg-surface-sub)
+        .collection-storage
+            padding: 11px 20px
+        .vistara-add-collection
+            .collection-add-body
+                padding: 17px 20px
+            .collection-add-body > header button
+                color: var(--accent)
+                background: transparent
+                border-color: transparent
+            .collection-options
+                padding: 11px 20px
+        .collection-history > header, .collection-timeline-entry
+            padding-inline: 20px
+        .collection-maintenance-group.reset, .reset button.collection-maintenance-action
+            border-color: var(--danger-border)
+        .reset button.collection-maintenance-action
+            background: var(--danger-bg)
+            strong
+                color: var(--danger)
+
+body[data-management-page=system] .vistara-logs.vistara-management
+    max-width: min(1180px, 100%)
+    .log-overview
+        gap: 16px
+    .log-index, .pvi-system-activity
+        padding: 16px 19px
+    .log-tools, .log-footer, .log-columns
+        background: var(--bg-surface-sub)
+    .log-index .log-quick-filters button
+        background: var(--bg-surface-sub)
+        &[data-level=WARNING]
+            background: var(--warn-row)
+            border-color: var(--warn-border)
+        &[data-level=ERROR]
+            background: var(--danger-row)
+            border-color: var(--danger-border)
+    [data-level=INFO]
+        --log-level-color: var(--info)
+    [data-level=WARNING]
+        --log-level-color: var(--warn)
+    [data-level=ERROR]
+        --log-level-color: var(--danger)
+    .pvi-system-log-list li
+        margin: 0
+        border-radius: 0
+        border: 0
+        border-bottom: 1px solid var(--border-subtle)
+        background: transparent
+        &[data-level=WARNING]
+            background: var(--warn-row)
+        &[data-level=ERROR]
+            background: var(--danger-row)
+        details code
+            display: block
+            overflow-wrap: anywhere
+            background: var(--bg-code)
+            border-radius: var(--radius-sm)
+            padding: 6px 8px
+
+@media (max-width: 570px)
+    body[data-management-page]
+        --vistara-rail: 48px
+        .collection-card-heading, .collection-history > header, .collection-timeline-entry, .collection-storage
+            padding-inline: 12px
+        .collection-scan-details
+            padding-inline: 12px

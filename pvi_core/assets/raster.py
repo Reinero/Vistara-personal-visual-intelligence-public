@@ -26,7 +26,7 @@ MIME = {
     "HEIC": "image/heic", "JPEG2000": "image/jp2",
     "PSD": "image/vnd.adobe.photoshop", "PSB": "image/vnd.adobe.photoshop",
 }
-BROWSER_ORIGINAL_FORMATS = frozenset({"JPEG", "PNG", "WEBP", "BMP", "ICO", "AVIF"})
+BROWSER_ORIGINAL_FORMATS = frozenset({"JPEG", "PNG", "WEBP", "BMP", "GIF", "ICO", "AVIF"})
 EXTENSIONS = frozenset({"jpg", "jpeg", "jpe", "jfif", "png", "webp", "tif", "tiff", "bmp", "dib", "gif", "ico",
                         "psd", "psb", "avif", "heic", "heif", "jp2", "j2k", "jpc", "jpf", "jpx"})
 MODEL_EDGE = 3072

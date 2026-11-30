@@ -3,8 +3,8 @@ import hashlib
 import hmac
 import json
 import re
-from pathlib import Path
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, Query, Request
@@ -17,6 +17,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from pvi_core.kernel.types import PVIError, uid
 from pvi_core.platform.config import StrictModel
+from pvi_core.workflows.collection_automation import with_options
 
 
 class LibraryDisplayName(StrictModel):
@@ -533,7 +534,7 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
     @app.get("/api/libraries")
     def libraries():
         with c.store.read() as tx:
-            return {"items": c.assets.libraries(tx), "next_cursor": None}
+            return {"items": with_options(tx, c.assets.libraries(tx)), "next_cursor": None}
 
     @app.post("/api/libraries")
     def register(body: LibraryCreate, request: Request):

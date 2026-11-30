@@ -32,18 +32,18 @@ function metrics(row) {
     return result;
 }
 
-function currentActivity(openHistory) {
+function currentActivity(openHistory, published) {
     const section = element("section", "", {class: "pvi-system-activity", "aria-labelledby": "pvi-activity-heading"});
     const header = element("header", "", {class: "pvi-system-activity-header"});
     const heading = element("h2", "后台任务", {id: "pvi-activity-heading"});
     const summary = element("p", "正在读取后台任务…", {role: "status"});
-    const published = element("p", "", {class: "pvi-system-published"});
+
     const items = element("ul", "", {class: "pvi-system-active-list"});
     const overflow = element("p");
     const refresh = button("刷新任务", () => load());
-    let timer, loading = false, signature = null;
+    let loading = false, signature = null;
     header.append(heading, refresh);
-    section.append(header, summary, published, items, overflow);
+    section.append(header, summary, items, overflow);
 
     function task(row) {
         const entry = element("li", "", {"data-state": row.state});
@@ -58,6 +58,28 @@ function currentActivity(openHistory) {
         const bottom = element("div", "", {class: "pvi-system-task-bottom"});
         bottom.append(element("time", "更新于 " + localTime(row.updated_at), {datetime: row.updated_at}),
             button("查看任务日志", () => openHistory(row.id), "查看任务日志 " + row.title));
+        if(["workflows.library_ingest","people.scan","assets.rendition_prepare"].includes(row.action)){
+            bottom.append(button("取消任务",()=>{
+                const dialog=element("dialog","",{class:"pvi-tag-dialog","aria-label":"取消后台任务"});
+                const feedback=element("p","",{role:"status"});
+                const close=button("返回",()=>dialog.close());
+                const stop=button("确认取消",async()=>{
+                    close.disabled=stop.disabled=true;
+                    try{
+                        await call("job_cancel",row.id);
+                        dialog.close();
+                        void load();
+                    }catch(error){
+                        feedback.textContent=error.message;
+                        close.disabled=stop.disabled=false;
+                    }
+                });
+                dialog.append(element("h2","取消后台任务"),element("p",row.title),feedback,close,stop);
+                dialog.addEventListener("cancel",event=>{if(stop.disabled)event.preventDefault();});
+                dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+                document.body.append(dialog);dialog.showModal();close.focus();
+            }));
+        }
         entry.append(bottom);
         return entry;
     }
@@ -72,6 +94,7 @@ function currentActivity(openHistory) {
             !data.worker_online && "后台执行器未就绪",
         ].filter(Boolean).join(" · ") :
             data.worker_online ? "当前没有后台任务。" : "当前没有排队任务，后台执行器未就绪。";
+        section.dataset.queue=total?"active":data.worker_online?"idle":"offline";
         const stamp = data.tag_index.published_at;
         published.textContent = stamp ? "标签搜索正在使用 " + localTime(stamp) + " 发布的索引。"
             : "暂无已发布的标签搜索索引。";
@@ -85,7 +108,6 @@ function currentActivity(openHistory) {
 
     async function load() {
         if (!section.isConnected || document.hidden || loading) return;
-        clearTimeout(timer);
         loading = true;
         refresh.disabled = true;
         try {
@@ -96,92 +118,223 @@ function currentActivity(openHistory) {
         } finally {
             loading = false;
             refresh.disabled = false;
-            if (section.isConnected && !document.hidden) timer = setTimeout(load, 3500);
+
         }
     }
 
-    function visibility() {
-        if (document.hidden) clearTimeout(timer);
-        else load();
-    }
-    document.addEventListener("visibilitychange", visibility);
-    monitorNodeRemoval(section, () => {
-        clearTimeout(timer);
-        document.removeEventListener("visibilitychange", visibility);
-    });
     return {section, load};
 }
 
 function systemLogs() {
-    const panel = element("section", "", {"aria-labelledby": "pvi-history-heading"});
+    const panel = element("section", "", {class:"log-workbench","aria-labelledby":"pvi-history-heading"});
     const list = element("ol", "", {class: "pvi-system-log-list"});
     const status = element("p", "", {role: "status"});
     const module = select("模块", Object.assign({all: "全部模块"}, modules), "all");
-    const level = select("等级", Object.assign({all: "全部"}, levels), "all");
+    let severity = "all";
+    let rows = [], queryKey="", searchTimer;
+    const openDetails=new Set();
+    const levelChoices=element("div","",{class:"log-level-filters",role:"group","aria-label":"日志等级筛选"});
+    const quick=element("div","",{class:"log-quick-filters"});
+    const quickValues={};
+    function filterLevel(value){
+        severity=value;
+        for(const b of [...levelChoices.children,...quick.children]){
+            b.setAttribute("aria-pressed",String(b.dataset.level===value));
+        }
+        void load();
+    }
+    for(const [value,label] of Object.entries(Object.assign({all:"全部"},levels))){
+        const choice=button(label,()=>filterLevel(value));
+        choice.dataset.level=value;
+        levelChoices.append(choice);
+        if(value!=="all"){
+            const badge=button(label,()=>filterLevel(value));
+            badge.dataset.level=value;
+            const quantity=element("strong","—");
+            badge.append(quantity);
+            quickValues[value]=quantity;
+            quick.append(badge);
+        }
+    }
     const phrase = element("input", "", {type: "search", placeholder: "搜索任务、状态或任务 ID",
         "aria-label": "日志关键词", maxlength: "120"});
     let cursor = null, generation = 0;
     const next = button("加载更早的日志", () => load(true));
+    const exportButton=button("导出日志",exportLogs,"导出当前筛选中已加载的日志");
+    exportButton.disabled=true;
+    const filtersKey=()=>JSON.stringify(currentFilters());
+
+    function currentFilters(){
+        return {module:module.input.value,level:severity,q:phrase.value.trim()};
+    }
+
+    function updateExport(){
+        exportButton.disabled=!rows.length||queryKey!==filtersKey();
+    }
     next.hidden = true;
     const refresh = button("刷新记录", () => load());
+    const dedupe=element("input","",{type:"checkbox",checked:""});
+    const duplicates=element("label");
+    duplicates.append(dedupe,"折叠连续重复项");
+    const density=element("div","",{class:"log-density",role:"group","aria-label":"显示密度"});
+    for(const [mode,label] of [["comfortable","舒适"],["compact","紧凑"]]){
+        const choice=button(label,()=>{
+            panel.dataset.density=mode;
+            for(const option of density.children)option.setAttribute("aria-pressed",String(option===choice));
+        });
+        choice.setAttribute("aria-pressed",String(mode==="comfortable"));
+        density.append(choice);
+    }
+    const utility=element("div","",{class:"log-tools"});
+    const matched=element("span","");
+    const setExpansion=open=>{
+        list.querySelectorAll("details").forEach(detail=>{detail.open=open;});
+    };
+    utility.append(matched,duplicates,button("全部展开",()=>setExpansion(true)),
+        button("全部收起",()=>setExpansion(false)),density);
+    dedupe.addEventListener("change",()=>paint());
     const filters = element("form", "", {class: "pvi-system-log-filters"});
 
     function render(row) {
         const item = element("li", "", {"data-level": row.level});
+        const body=element("div","",{class:"log-event"});
+        const key=row.key||row.at+"-"+row.action+"-"+row.id;
         const heading = element("div", "", {class: "pvi-system-log-title"});
-        heading.append(element("strong", row.title), element("span", levels[row.level], {class: "pvi-system-level"}));
-        item.append(heading, element("time", localTime(row.at), {datetime: row.at}),
-            element("span", modules[row.module] || row.module));
-        if (row.collection) item.append(element("span", row.collection));
+        heading.append(element("strong", row.title));
+        item.append(element("time",localTime(row.at),{datetime:row.at}),
+            element("span",levels[row.level]||row.level,{class:"pvi-system-level"}),
+            element("span",modules[row.module]||row.module,{class:"log-module"}),body);
+        body.append(heading);
+        if (row.collection) body.append(element("small",row.collection));
         const numbers = metrics(row);
-        if (numbers.childElementCount) item.append(numbers);
-        if (row.outcome) item.append(element("p", row.outcome));
+        if (numbers.childElementCount) body.append(numbers);
+        if (row.outcome) body.append(element("p",row.outcome));
         for (const error of row.errors) {
-            item.append(element("p", (error.count ? number.format(error.count) + " 项 · " : "") + error.message));
+            body.append(element("p", (error.count ? number.format(error.count) + " 项 · " : "") + error.message));
         }
         if (row.id) {
             const details = element("details");
             details.append(element("summary", "技术详情"), element("code", row.action + " · " + row.id));
             for (const error of row.errors) details.append(element("div", error.code));
-            item.append(details);
+            details.open=openDetails.has(key);
+            details.addEventListener("toggle",()=>{if(details.open)openDetails.add(key);else openDetails.delete(key);});
+            body.append(details);
         }
+        item.append(button("复制",async()=>{
+            try{
+                await navigator.clipboard.writeText([localTime(row.at),row.title,row.action,row.id,
+                    ...row.errors.map(error=>error.code+" "+error.message)].filter(Boolean).join(" · "));
+                status.textContent="已复制日志。";
+            }catch(error){status.textContent=error.message;}
+        },"复制 "+row.title));
         return item;
     }
 
-    async function load(append = false) {
-        const revision = ++generation;
-        next.disabled = true;
-        status.textContent = "正在读取日志…";
-        try {
-            const query = {module: module.input.value, level: level.input.value, q: phrase.value.trim()};
-            if (append && cursor) query.before = cursor;
-            const data = await call("system_logs", null, {}, query);
-            if (!panel.isConnected || revision !== generation) return;
-            if (!append) list.replaceChildren();
-            list.append(...data.items.map(render));
-            cursor = data.next;
-            status.textContent = list.childElementCount ? "" : "此筛选条件下没有日志。";
-            next.hidden = !cursor;
-        } catch (error) {
-            if (revision === generation) status.textContent = error.message;
-        } finally {
-            if (revision === generation) next.disabled = false;
+    function paint(){
+        const groups=[];
+        for(const row of rows){
+            const key=JSON.stringify([row.level,row.module,row.title,row.action,row.collection,row.outcome,row.errors]);
+            const tail=groups[groups.length-1];
+            if(dedupe.checked&&tail&&tail.key===key)tail.entries.push(row);
+            else groups.push({key,entries:[row]});
+        }
+        list.replaceChildren(...groups.map(({entries})=>{
+            const item=render(entries[0]);
+            if(entries.length>1){
+                const repetitions=element("details");
+                repetitions.append(element("summary","另有 "+(entries.length-1)+" 条连续同类记录"));
+                const children=element("ol");
+                children.append(...entries.slice(1).map(render));
+                repetitions.append(children);
+                item.querySelector(".log-event").append(repetitions);
+            }
+            return item;
+        }));
+        matched.textContent="已加载 "+number.format(rows.length)+" 条"+(groups.length<rows.length?" · 显示 "+groups.length+" 组":"");
+    }
+
+    async function load(append=false, quietly=false){
+        const query=currentFilters();
+        const key=JSON.stringify(query);
+        if(append&&(!cursor||key!==queryKey))return;
+        if(quietly&&(next.disabled||list.contains(document.activeElement)||key!==queryKey))return;
+        const revision=++generation;
+        next.disabled=true;
+        updateExport();
+        if(!quietly)status.textContent="正在读取日志…";
+        try{
+            if(append&&cursor)query.before=cursor;
+            const data=await call("system_logs",null,{},query);
+            if(!panel.isConnected||revision!==generation||key!==filtersKey())return;
+            const previous=quietly?JSON.stringify(rows):"";
+            if(append){
+                rows=rows.concat(data.items);
+                cursor=data.next;
+            }else{
+                const last=data.items[data.items.length-1];
+                const overlap=quietly&&last?rows.findIndex(row=>row.key===last.key):-1;
+                // An older cursor is valid only when it follows the refreshed rows.
+                if(data.next&&overlap>=0){
+                    const keys=new Set(data.items.map(row=>row.key));
+                    rows=data.items.concat(rows.slice(overlap+1).filter(row=>!keys.has(row.key)));
+                }else{
+                    rows=data.items;
+                    cursor=data.next;
+                }
+            }
+            queryKey=key;
+            updateExport();
+            if(!quietly||previous!==JSON.stringify(rows))paint();
+            status.textContent=rows.length?"":"此筛选条件下没有日志。";
+            next.hidden=!cursor;
+        }catch(error){
+            if(revision===generation)status.textContent=error.message;
+        }finally{
+            if(revision===generation)next.disabled=false;
         }
     }
 
-    module.input.onchange = level.input.onchange = () => load();
-    filters.addEventListener("submit", event => {event.preventDefault(); load();});
-    filters.append(module.wrapper, level.wrapper, phrase, element("button", "搜索", {type: "submit"}), refresh);
-    panel.append(element("h2", "运行记录", {id: "pvi-history-heading"}), filters, status, list, next);
+    async function readQuick(){
+        try{
+            const {items}=await call("system_logs",null,{},{limit:100});
+            if(!panel.isConnected)return;
+            const count={INFO:0,WARNING:0,ERROR:0};
+            for(const row of items)count[row.level]++;
+            for(const [level,value] of Object.entries(quickValues))value.textContent=number.format(count[level]);
+        }catch(_){}
+    }
+    function exportLogs(){
+        if(queryKey!==filtersKey())return;
+        if(!rows.length){status.textContent="当前没有可导出的日志。";return;}
+        const url=URL.createObjectURL(new Blob([JSON.stringify(rows,null,2)],{type:"application/json"}));
+        const filename="pvi-logs-"+new Date().toISOString().slice(0,10)+".json";
+        const link=element("a","",{href:url,download:filename});
+        panel.append(link);link.click();link.remove();
+        setTimeout(()=>URL.revokeObjectURL(url),30000);
+        status.textContent="已导出当前筛选中加载的 "+number.format(rows.length)+" 条日志。";
+    }
+    module.input.onchange=()=>load();
+    phrase.addEventListener("input",()=>{
+        updateExport();
+        clearTimeout(searchTimer);
+        searchTimer=setTimeout(()=>load(),240);
+    });
+    filters.addEventListener("submit",event=>{event.preventDefault();clearTimeout(searchTimer);load();});
+    const clear=button("清空",()=>{phrase.value="";clearTimeout(searchTimer);load();phrase.focus();});
+    filters.append(phrase,clear,module.wrapper,levelChoices,element("button","搜索",{type:"submit"}),refresh);
+    const columns=element("div","",{class:"log-columns","aria-hidden":"true"});
+    for(const label of ["时间","等级","模块","事件与摘要","操作"])columns.append(element("span",label));
+    const footer=element("footer","",{class:"log-footer"});
+    footer.append(status,next);
+    panel.append(element("h2","运行记录",{id:"pvi-history-heading"}),filters,utility,columns,list,footer);
+    monitorNodeRemoval(panel,()=>clearTimeout(searchTimer));
     return {
-        panel,
+        panel,quick,readQuick,exportButton,load,
         open(filter = "all", severity = "all", keyword = "") {
             module.input.value = filter;
             if (!module.input.value) module.input.value = "all";
-            level.input.value = severity;
-            if (!level.input.value) level.input.value = "all";
-            phrase.value = keyword;
-            load();
+            phrase.value=keyword;
+            filterLevel(Object.prototype.hasOwnProperty.call(levels,severity)?severity:"all");
         },
         forTask(id) {
             this.open("all", "all", id);
@@ -194,13 +347,37 @@ function render(ctx) {
     activate("system");
     nav.setTitle("系统日志");
     const history = systemLogs();
-    const activity = currentActivity(id => history.forTask(id));
-    const page = element("main", "", {class: "pvi-collections vistara-management vistara-logs"});
-    page.append(element("h1", "系统日志"), activity.section, history.panel);
+    const published=element("p","",{class:"pvi-system-published"});
+    const activity=currentActivity(id=>history.forTask(id),published);
+    const index=element("section","",{class:"log-index"});
+    index.append(element("h2","标签搜索索引"),published,element("h3","近期日志速览 · 最近 100 条"),history.quick);
+    const overview=element("div","",{class:"log-overview"});
+    overview.append(activity.section,index);
+    const page=element("main","",{class:"pvi-collections vistara-management vistara-logs"});
+    const title=element("div");
+    title.append(element("h1","系统日志"),element("p","查看后台任务、搜索索引和模块运行记录。"));
+    const commands=element("div","",{class:"log-page-actions"});
+    const auto=element("input","",{type:"checkbox",checked:""});
+    const interval=element("label");
+    interval.append(auto,"自动刷新（5 秒）");
+    const update=()=>Promise.all([activity.load(),history.load(),history.readQuick()]);
+    const refreshAll=button("刷新",()=>update());
+    commands.append(interval,history.exportButton,refreshAll);
+    const header=element("header","",{class:"log-page-heading"});
+    header.append(title,commands);
+    page.append(header,overview,history.panel);
     document.getElementById("content-holder").replaceChildren(page);
-    const query = new URLSearchParams(ctx.path.split("?")[1]);
-    activity.load();
-    history.open(query.get("module") || "all", query.get("level") || "all", query.get("q") || "");
+    const query=new URLSearchParams(ctx.path.split("?")[1]);
+    void activity.load();
+    void history.readQuick();
+    history.open(query.get("module")||"all",query.get("level")||"all",query.get("q")||"");
+    const timer=setInterval(()=>{
+        if(!auto.checked||document.hidden||!page.isConnected)return;
+        void activity.load();
+        void history.load(false,true);
+        void history.readQuick();
+    },5000);
+    monitorNodeRemoval(page,()=>clearInterval(timer));
 }
 
 module.exports = {render};

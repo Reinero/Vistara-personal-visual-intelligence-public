@@ -46,6 +46,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_browse.js') -Destination (J
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_library.js') -Destination (Join-Path $client 'js/pvi_library.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_home_search.js') -Destination (Join-Path $client 'js/pvi_home_search.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_fullscreen.js') -Destination (Join-Path $client 'js/pvi_fullscreen.js')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_file_delete.js') -Destination (Join-Path $client 'js/pvi_file_delete.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi-m1.styl') -Destination (Join-Path $client 'css/pvi-m1.styl')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi-library.styl') -Destination (Join-Path $client 'css/pvi-library.styl')
 foreach ($source in @('vistara_shell.js', 'vistara_logs.js', 'vistara_tag_workspace.js', 'vistara_mine.js', 'vistara_gallery_controls.js', 'vistara_detail.js')) {
