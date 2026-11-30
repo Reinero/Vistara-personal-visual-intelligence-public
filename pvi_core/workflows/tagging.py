@@ -10,6 +10,8 @@ import secrets
 import time
 from traceback import extract_tb
 
+from sqlalchemy import text
+
 from pvi_core.assets.raster import source_digest
 from pvi_core.kernel.execution_recipes import CPU_FALLBACK_MAX_IMAGES, FALLBACK_ERRORS, validate_device_state
 from pvi_core.kernel.tag_types import canonical, checked, checksum, require
@@ -18,6 +20,7 @@ from pvi_core.kernel.types import PVIError, now, uid
 PREDICT = "workflows.tags.predict"
 IMPORT = "workflows.tags.legacy_import"
 BUILD = "tagging-a-v1"
+COLLECTION_RESET_PREFIX = "tag-cleanup:"
 
 
 class TaggingWorkflows:
@@ -242,8 +245,18 @@ class TaggingWorkflows:
             )
         if frozen.get("scope_handoff_id"):
             inputs["scope_handoff_id"] = frozen["scope_handoff_id"]
-        if kind == PREDICT and data.get("cache_only"):
-            inputs["cache_only"] = True
+        if kind == PREDICT:
+            if data.get("cache_only"):
+                inputs["cache_only"] = True
+            # A cleanup invalidates the earlier completed run receipt, even when the
+            # exact same assets, model and recipe are selected a second time.
+            ids = json.dumps([asset["asset_id"] for asset in inputs["assets"]])
+            resets = tx.connection.execute(text("""
+                SELECT name,value FROM app_state
+                WHERE name IN (SELECT :prefix||value FROM json_each(:ids)) ORDER BY name
+            """), {"prefix": COLLECTION_RESET_PREFIX, "ids": ids}).all()
+            if resets:
+                inputs["collection_cleanup_stamp"] = checksum([list(row) for row in resets])
         if device_plan and "recipes" in device_plan:
             if device_plan["policy"] == "AUTO" and device_plan["selected_device"] == "cpu":
                 require(

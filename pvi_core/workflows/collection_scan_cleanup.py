@@ -1,15 +1,20 @@
 """Clear selected scan results while preserving shared assets and frozen provenance."""
 
+import hashlib
 import json
+import os
+from collections import defaultdict
 from pathlib import Path
 
 from sqlalchemy import text
 
 from pvi_core.kernel.tag_types import checksum
-from pvi_core.kernel.types import PVIError
+from pvi_core.kernel.types import PVIError, uid
 from pvi_core.people.retirement import remove_observations
 from pvi_core.platform.file_safety import directory_guard, has_link
-from pvi_core.workflows.collection_storage import _PREDICTION
+from pvi_core.vision.prediction_storage import MAX_RECORD_BYTES, encode_output, read_frame
+from pvi_core.workflows.collection_storage import _PREDICTION, _size
+from pvi_core.workflows.tagging import COLLECTION_RESET_PREFIX
 
 
 def _busy(connection, kind):
@@ -18,8 +23,27 @@ def _busy(connection, kind):
         if kind == "tags" else "kind LIKE 'people.%'"
     )
     return connection.execute(text(f"""
-        SELECT job_id, state FROM jobs WHERE ({predicate}) AND state IN ('QUEUED','RUNNING') ORDER BY job_id
+        SELECT j.job_id, j.state FROM jobs j
+        WHERE ({predicate}) AND j.state IN ('QUEUED','RUNNING')
+          AND NOT EXISTS(SELECT 1 FROM app_state WHERE name='tag-scan-held:'||j.job_id)
+        ORDER BY j.job_id
     """)).all()
+
+
+def _legacy_copies(root, retained, candidates):
+    # Each pair is canonical and belongs exclusively to this cleanup scope.
+    # An already converted row may still have a redundant loose file from a retry.
+    planned = {}
+    for row in retained:
+        loose = f"tag-predictions/{row.checksum}.json"
+        if not _PREDICTION.fullmatch(loose) or loose not in candidates:
+            continue
+        if row.output_ref not in {loose, loose + ".zst"}:
+            continue
+        size = _size(root / loose)
+        if 8192 <= size <= MAX_RECORD_BYTES:
+            planned[loose] = size
+    return planned
 
 
 def plan_cleanup(c, tx, library_id, kind):
@@ -69,7 +93,7 @@ def plan_cleanup(c, tx, library_id, kind):
         records = db.execute(text("""
             SELECT p.prediction_id,p.asset_id,p.fingerprint,p.output_ref,p.execution_recipe_id,
                 EXISTS(SELECT 1 FROM tag_run_prediction_refs r WHERE r.prediction_id=p.prediction_id),
-                EXISTS(SELECT 1 FROM tag_raw_observations r WHERE r.prediction_id=p.prediction_id)
+                EXISTS(SELECT 1 FROM tag_raw_observations r WHERE r.prediction_id=p.prediction_id),p.checksum
             FROM tag_prediction_artifacts p
             WHERE p.asset_id IN (SELECT value FROM json_each(:ids)) ORDER BY p.prediction_id
         """), args).all()
@@ -81,7 +105,16 @@ def plan_cleanup(c, tx, library_id, kind):
                 retained.append(row)
             else:
                 removable.append(row)
-        view = {"tagged_assets": len(affected), "retained_results": len(retained), "removable_results": len(removable)}
+        seeds = {row.checksum for row in retained}
+        shared_checksums = set(db.execute(text("""
+            SELECT DISTINCT p.checksum FROM tag_prediction_artifacts p
+            WHERE p.checksum IN (SELECT value FROM json_each(:checksums))
+              AND p.asset_id NOT IN (SELECT value FROM json_each(:ids))
+        """), args | {"checksums": json.dumps(sorted(seeds))}).scalars())
+        candidates = {f"tag-predictions/{digest}.json" for digest in seeds - shared_checksums}
+        legacy = _legacy_copies(Path(c.settings.data_dir), retained, candidates)
+        view = {"tagged_assets": len(affected), "retained_results": len(retained), "removable_results": len(removable),
+                "legacy_files": len(legacy), "legacy_bytes": sum(legacy.values())}
     view.update(
         library=library.display_name,
         shared_assets=sum(row.shared for row in ownership),
@@ -89,13 +122,73 @@ def plan_cleanup(c, tx, library_id, kind):
     )
     stamp = checksum([
         c.store.epoch(tx), library_id, kind, list(library), view, [list(r) for r in records],
-        [list(r) for r in busy], revision,
+        [list(r) for r in busy], revision, legacy if kind == "tags" else None,
     ])
-    return view, stamp, affected, records, removable
+    return view, stamp, affected, records, removable, legacy if kind == "tags" else {}
+
+
+def _compact_legacy_predictions(c, tx, records, legacy):
+    """Write and verify replacements before retargeting stored prediction rows."""
+    if not legacy:
+        return {}, 0
+    folder = Path(c.settings.data_dir) / "tag-predictions"
+    by_ref = defaultdict(list)
+    for row in records:
+        if row.output_ref in legacy:
+            by_ref[row.output_ref].append(row.prediction_id)
+    candidates = {}
+    saved_bytes = 0
+    with directory_guard(folder):
+        for ref, size in legacy.items():
+            old = folder / Path(ref).name
+            dest = old.with_suffix(".json.zst")
+            digest = old.stem
+            if has_link(old) or has_link(dest):
+                continue
+            added = False
+            try:
+                with old.open("rb") as stream:
+                    raw = stream.read(MAX_RECORD_BYTES + 1)
+                if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
+                    continue
+                if dest.exists():
+                    if read_frame(dest, digest) != raw:
+                        continue
+                else:
+                    encoded, suffix = encode_output(raw)
+                    if suffix != ".json.zst":
+                        continue
+                    pending = folder / (digest + "." + uid() + ".tmp")
+                    try:
+                        with pending.open("xb") as stream:
+                            stream.write(encoded)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        os.replace(pending, dest)
+                    finally:
+                        pending.unlink(missing_ok=True)
+                    if read_frame(dest, digest) != raw:
+                        continue
+                    added = True
+                compressed_size = dest.stat().st_size
+                if compressed_size >= size:
+                    continue
+            except (OSError, ValueError, ImportError):
+                continue
+            if by_ref[ref]:
+                tx.connection.execute(text("""
+                    UPDATE tag_prediction_artifacts SET output_ref=:new
+                    WHERE output_ref=:old AND checksum=:digest
+                      AND prediction_id IN (SELECT value FROM json_each(:ids))
+                """), {"old": ref, "new": ref + ".zst", "digest": digest, "ids": json.dumps(by_ref[ref])})
+            candidates[ref] = size
+            if added:
+                saved_bytes += compressed_size
+    return candidates, saved_bytes
 
 
 def apply_cleanup(c, tx, library_id, kind, expected):
-    view, stamp, affected, records, removable = plan_cleanup(c, tx, library_id, kind)
+    view, stamp, affected, records, removable, legacy = plan_cleanup(c, tx, library_id, kind)
     if stamp != expected:
         raise PVIError("COLLECTION_PREVIEW_STALE", "合集数据已变化，请重新预览。", 409)
     if view["blocked"]:
@@ -105,6 +198,9 @@ def apply_cleanup(c, tx, library_id, kind, expected):
         return dict(view, released_bytes=released)
     projection_job = None
     files = []
+    reclaim_sizes = {}
+    added_compressed_bytes = 0
+    compacted_files = 0
     if affected and kind == "people":
         remove_observations(tx, set(affected))
     elif affected:
@@ -120,13 +216,25 @@ def apply_cleanup(c, tx, library_id, kind, expected):
                 DELETE FROM tag_prediction_artifacts WHERE prediction_id IN (SELECT value FROM json_each(:ids))
             """), {"ids": json.dumps([r.prediction_id for r in removable])})
             files = sorted({r.output_ref for r in removable})
-        c.store.bump(tx, "prediction")
+            root = Path(c.settings.data_dir)
+            reclaim_sizes.update({ref: _size(root / ref) for ref in files})
+        compacted, added_compressed_bytes = _compact_legacy_predictions(c, tx, records, legacy)
+        compacted_files = len(compacted)
+        files.extend(ref for ref in compacted if ref not in reclaim_sizes)
+        reclaim_sizes.update(compacted)
+        revision = c.store.bump(tx, "prediction")
+        db.execute(text("""
+            INSERT INTO app_state(name,value)
+            SELECT :prefix||value, :revision FROM json_each(:assets) WHERE value IS NOT NULL
+            ON CONFLICT(name) DO UPDATE SET value=excluded.value
+        """), {"prefix": COLLECTION_RESET_PREFIX, "revision": str(revision), "assets": json.dumps(affected)})
         if c.tag_governance.active(tx)["projection_id"]:
             projection_job = c.tag_projection.rebuild(tx)["job_id"]
-    return dict(view, projection_job=projection_job, reclaim_files=files)
+    return dict(view, projection_job=projection_job, reclaim_files=files, reclaim_sizes=reclaim_sizes,
+                compacted_files=compacted_files, added_compressed_bytes=added_compressed_bytes)
 
 
-def reclaim_loose_predictions(c, references):
+def reclaim_loose_predictions(c, references, expected_sizes=None):
     """After commit, remove files only while unreferenced and no tag task can recreate them."""
     if not references:
         return 0
@@ -150,8 +258,12 @@ def reclaim_loose_predictions(c, references):
                 try:
                     if not has_link(path):
                         size = path.stat().st_size
+                        if expected_sizes is not None and size != expected_sizes.get(reference, size):
+                            continue
                         path.unlink()
                         released += size
+                except FileNotFoundError:
+                    released += (expected_sizes or {}).get(reference, 0)
                 except OSError:
                     continue
     return released

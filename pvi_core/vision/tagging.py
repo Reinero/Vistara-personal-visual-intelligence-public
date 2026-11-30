@@ -341,7 +341,19 @@ class TaggerRegistry:
             else:
                 path = (self.root / ref).resolve()
                 require(path.is_relative_to((self.root / "tag-predictions").resolve()), "TAG_ARTIFACT_INVALID")
-                raw = read_frame(path, row["checksum"]).decode("utf-8") if path.suffix == ".zst" else path.read_text(encoding="utf-8")
+                if path.suffix == ".zst":
+                    raw = read_frame(path, row["checksum"]).decode("utf-8")
+                else:
+                    try:
+                        raw = path.read_text(encoding="utf-8")
+                    except FileNotFoundError:
+                        # An in-flight reader can hold the previous reference while
+                        # collection cleanup replaces its loose copy losslessly.
+                        if ref != f"tag-predictions/{row['checksum']}.json":
+                            raise
+                        frame = path.with_suffix(".json.zst")
+                        require(frame.resolve() == frame, "TAG_ARTIFACT_INVALID")
+                        raw = read_frame(frame, row["checksum"]).decode("utf-8")
             output = checked(raw, row["checksum"])
             require(
                 output.get("asset_sha256") == row["asset_sha256"]

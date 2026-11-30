@@ -91,11 +91,14 @@ def register_collection_lifecycle(app, c, mutate, token):
         if body.kind == "previews":
             return result
         files = result.pop("reclaim_files")
+        sizes = result.pop("reclaim_sizes", None)
+        added = result.pop("added_compressed_bytes", 0)
         try:
-            released = reclaim_loose_predictions(c, files)
+            released = reclaim_loose_predictions(c, files, sizes)
         except (OSError, PVIError):
             released = 0
-        return dict(result, released_bytes=released)
+        return dict(result, released_bytes=max(0, released - added),
+                    pending_reclaim_bytes=max(0, sum((sizes or {}).values()) - released))
 
     def signature(selection, expiry, fingerprint):
         data = canonical([selection.model_dump(include=set(Selection.model_fields)), expiry, fingerprint])

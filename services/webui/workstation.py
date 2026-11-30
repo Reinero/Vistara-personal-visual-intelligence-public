@@ -172,7 +172,10 @@ def register_workstation(app, pvi, host, error):
             path,
             None if method == "GET" else command.body,
             operation=key,
-            timeout=180 if command.action in {"estimate", "queue", "review", "publish", "retry", "installed_models", "people_move_confirm"} else 30,
+            timeout=180 if command.action in {
+                "estimate", "queue", "review", "publish", "retry", "installed_models", "people_move_confirm",
+                "collection_cleanup_confirm",
+            } else 30,
         )
         return result
 

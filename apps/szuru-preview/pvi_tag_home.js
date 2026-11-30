@@ -55,8 +55,10 @@ function storageDetails(libraryId){
         d.setAttribute("aria-label",title);
         body.append(element("strong",selection.library));
         if(kind==="tags"){
-            body.append(element("p","涉及 "+selection.tagged_assets+" 张独占图片。保留有历史引用或共享存储的预测 "+
-                selection.retained_results+" 条，可移除的预测 "+selection.removable_results+" 条。"));
+            body.append(element("p","涉及 "+selection.tagged_assets+" 张独占图片。可移除预测 "+
+                selection.removable_results+" 条，带历史引用或共享存储的预测保留。"));
+            if(selection.legacy_files)body.append(element("p","现有 "+selection.legacy_files+" 个旧版明文预测文件，占 "+
+                format(selection.legacy_bytes)+"。清理时会无损压缩其中需要保留的历史预测。"));
         }else if(kind==="previews"){
             body.append(element("p","可清理 "+selection.preview_entries+" 项预览，共 "+format(selection.preview_bytes)+"。"));
         }else{
@@ -74,6 +76,7 @@ function storageDetails(libraryId){
             const close=d.lastElementChild;
             const confirm=safe("确认"+title,async()=>{
                 close.disabled=true;
+                if(kind==="tags")message.textContent="正在清理标签预测和压缩旧文件…";
                 try{
                     const result=await call("collection_cleanup_confirm",libraryId,{kind,preview:selection.preview},{},key);
                     confirm.remove();
@@ -82,8 +85,12 @@ function storageDetails(libraryId){
                         ?"已清理预览缓存，释放 "+format(result.released_bytes)+"。"
                         :kind==="people"
                         ?"已清理人脸记录。已释放的数据库页可供图库复用。"
-                        :"已清理当前预测。已释放文件 "+format(result.released_bytes)+
-                        (result.projection_job?"，标签索引正在更新。":"。");
+                        :"已清理当前预测，净释放 "+format(result.released_bytes)+"。"+
+                        (result.compacted_files?"已压缩 "+result.compacted_files+" 个旧文件。":"")+
+                        (result.legacy_files>result.compacted_files
+                            ?"保留未能安全压缩的 "+(result.legacy_files-result.compacted_files)+" 个旧文件。":"")+
+                        (result.pending_reclaim_bytes?"仍有 "+format(result.pending_reclaim_bytes)+" 等待释放，请稍后重试清理。":"")+
+                        (result.projection_job?"正在更新标签索引，完成后可重新扫描。":"");
                 }finally{close.disabled=false;}
             },message);
             d.addEventListener("cancel",e=>{if(close.disabled)e.preventDefault();});
