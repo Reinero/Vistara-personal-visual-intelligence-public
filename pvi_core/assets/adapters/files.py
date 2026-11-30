@@ -347,9 +347,15 @@ class LocalImageFiles:
         return data
 
     def thumbnail(self, ref):
-        root = (self.data_dir / "thumbnails").resolve()
-        path = (root / ref).resolve()
-        if not path.is_relative_to(root):
+        root = self.data_dir / "thumbnails"
+        path = root / ref
+        if not path.is_relative_to(root) or ".." in path.parts:
+            raise PVIError("THUMBNAIL_NOT_READY", "Thumbnail unavailable", 404)
+        try:
+            safe = root.resolve() == root and path.resolve() == path
+        except (OSError, RuntimeError):
+            safe = False
+        if not safe:
             raise PVIError("THUMBNAIL_NOT_READY", "Thumbnail unavailable", 404)
         try:
             return path.read_bytes()

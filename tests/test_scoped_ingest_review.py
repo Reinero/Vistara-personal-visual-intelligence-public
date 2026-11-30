@@ -197,16 +197,23 @@ def test_cache_failure_does_not_invalidate_unchanged_registered_source(
         "accept",
     ).json()
 
-    def cache_error(*args):
-        raise PVIError("ROOT_POLICY_VIOLATION", "synthetic unsafe thumbnail cache", 409)
-
+    thumbnails = container.settings.data_dir / "thumbnails"
+    with container.store.read() as tx:
+        ref = tx.connection.execute(text("SELECT thumbnail_ref FROM assets")).scalar_one()
+    (thumbnails / ref).unlink()  # Force the unchanged image to repair its generated thumbnail.
     if failure == "unsafe_path":
-        monkeypatch.setattr(container.assets.files, "inspect_bytes", cache_error)
+        from pvi_core.assets.adapters import scope_files
+
+        original_guard = scope_files.directory_guard
+
+        def cache_guard(path):
+            if path == thumbnails:
+                raise PVIError("ROOT_POLICY_VIOLATION", "synthetic unsafe thumbnail directory", 409)
+            return original_guard(path)
+
+        monkeypatch.setattr(scope_files, "directory_guard", cache_guard)
     else:
         from PIL import Image
-
-        for cached in (container.settings.data_dir / "thumbnails").rglob("*.png"):
-            cached.unlink()  # Generated thumbnail fixture only.
 
         def denied(*args, **kwargs):
             raise PermissionError(13, "synthetic cache permission failure")

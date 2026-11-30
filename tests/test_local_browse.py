@@ -488,3 +488,21 @@ def test_review_runtime_watermark_corruption_cannot_accept_new_user_facts(
     with pytest.raises(PVIError) as exc:
         maintenance().backup(container.store, container.settings.data_dir, tmp_path / "bad-watermark-backup")
     assert exc.value.code == "BACKUP_CORRUPT"
+
+
+
+def test_thumbnail_rejects_redirected_cache_root(container, tmp_path, monkeypatch):
+    root = container.settings.data_dir / "thumbnails"
+    outside = tmp_path / "other-cache"
+    outside.mkdir()
+    (outside / "fixture.png").write_bytes(b"another cache")
+    resolve = Path.resolve
+
+    def linked(path, *args, **kwargs):
+        if path == root:
+            return outside
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", linked)
+    with pytest.raises(PVIError, match="Thumbnail unavailable"):
+        container.assets.files.thumbnail("fixture.png")
