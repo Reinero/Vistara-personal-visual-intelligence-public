@@ -449,6 +449,10 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
     def people_asset(aid: UUID):
         return pvi.read(f"/api/people/asset/{aid}")
 
+    @app.get("/api/pvi/people-group-names")
+    def people_group_names(q: str = Query(min_length=1, max_length=120)):
+        return pvi.read("/api/people/group-names?" + urlencode({"q":q}))
+
     @app.get("/api/pvi/people-preflight/{identity}")
     def people_preflight(identity: UUID):
         return pvi.read(f"/api/people/preflight/{identity}")

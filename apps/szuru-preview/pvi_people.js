@@ -54,6 +54,11 @@ function render(layout,panel,expand,ctx,galleryState){
     hoverCard.append(hoverMedia,hoverForm);
     const orbits=element("div","",{class:"people-orbits",tabindex:"0","aria-label":"全部人脸的聚类分布"});
     const header=element("header"), heading=element("h1","人物图库"), status=element("p","",{role:"status"});
+    const saveSelected=button("命名并保存",()=>{
+        const group=state&&state.groups.find(item=>item.key===selected);
+        if(group)nameGroup(group);
+    });
+    saveSelected.hidden=true;
     const tree=element("div","",{class:"people-tree"});
     const branch=text=>{
         const d=element("details"),label=element("summary",text),list=element("div");
@@ -556,14 +561,15 @@ function render(layout,panel,expand,ctx,galleryState){
         }else status.textContent=data.faces.length?"":"从「新图入组」选择原图，或扫描已入库图片。";
         batchButton.disabled=Boolean(importing||running)||!data.pending.length;
     }
-    function drawOrbits(){
-        const key=state.version+"/"+appliedMode;
+    function drawOrbits(selectedGroup){
+        const key=JSON.stringify([state.version,appliedMode,selectedGroup&&selectedGroup.key]);
         if(key===orbitKey)return;
         const fragment=document.createDocumentFragment();
-        for(const g of state.groups){
+        for(const g of selectedGroup?[selectedGroup]:state.groups){
             const plot=require("./pvi_people_orbits.js").pack(g);
             const card=element("section","",{class:"people-cluster","aria-label":title(g)});
-            const label=button(title(g)+" · "+g.items.length,()=>pick(g));
+            const label=button(title(g)+" · "+g.items.length,()=>pick(selected===g.key?null:g));
+            label.setAttribute("aria-pressed",String(selected===g.key));
             const viewport=element("div","",{class:"orbit-viewport"});
             const plane=element("div","",{class:"orbit-plane"});
             plane.style.width=plot.side+"px";
@@ -585,7 +591,7 @@ function render(layout,panel,expand,ctx,galleryState){
             }
             viewport.append(plane);card.append(label,viewport);fragment.append(card);
         }
-        orbits.replaceChildren(fragment);orbitKey=key;orbits.dataset.mode=appliedMode;
+        orbits.replaceChildren(fragment);orbits.scrollTop=0;orbitKey=key;orbits.dataset.mode=appliedMode;
     }
     function browseState(){
         return {view,mode:appliedMode,group:selected,
@@ -655,7 +661,6 @@ function render(layout,panel,expand,ctx,galleryState){
             sentinel.hidden=!more;
         }
         sentinel.onclick=()=>load(next);
-        if(g)photoWall.append(button(g.saved?"修改组名":"命名并保存",()=>nameGroup(g)));
         if(g&&state.indexed_page)photoWall.prepend(button("返回全部人物",()=>{
             selected=null;
             pageHistory.length=0;
@@ -730,13 +735,18 @@ function render(layout,panel,expand,ctx,galleryState){
         showFaces.setAttribute("aria-pressed",String(view==="faces"));
         display.setAttribute("aria-pressed",String(distribution));
         display.hidden=Boolean(state.indexed_page);
-        if(distribution)drawOrbits();
+        if(distribution)drawOrbits(g);
+        saveSelected.hidden=!g;
+        const saveLabel=g&&g.saved?"修改组名":"命名并保存";
+        saveSelected.textContent=saveLabel;
+        saveSelected.setAttribute("aria-label",saveLabel);
+        saveSelected.title=saveLabel;
         if(!hoverCard.hidden&&(!hoverAnchor||!hoverAnchor.isConnected||hoverAnchor.hidden
             ||(orbits.contains(hoverAnchor)?orbits.hidden:wall.hidden)))hideHover(true);
         const counts=assetCounts(g?g.items:assets.keys());
         heading.textContent=browsing
             ? (g?title(g):"人物图库")+" · "+counts.size+" 张原图"
-            : distribution ? "聚类分布 · "+state.faces.length
+            : distribution ? (g?title(g)+" · ":"")+"聚类分布 · "+(g?g.items.length:state.faces.length)+" 张人脸"
                 : (faceScope?title(g):"人脸视图")+" · "+(faceScope?faceScope.size:state.faces.length)+" 张人脸";
         if(browsing&&ordered()){
             orderedOriginals(g,counts);
@@ -753,7 +763,6 @@ function render(layout,panel,expand,ctx,galleryState){
                 const entries=Array.from(counts);
                 const resumeIndex=returnAsset?entries.findIndex(([asset])=>asset===returnAsset):-1;
                 let loaded=0;
-                if(g)photoWall.append(button(g.saved?"修改组名":"命名并保存",()=>nameGroup(g)));
                 if(g&&state.indexed_page)photoWall.prepend(button("返回全部人物",()=>{
                     selected=null;
                     pageHistory.length=0;
@@ -788,8 +797,7 @@ function render(layout,panel,expand,ctx,galleryState){
             right.append(element("p","选择左栏的人物组，查看成员原图。"));
             return;
         }
-        right.append(element("p",g.items.length+" 个人物 · "+counts.size+" 张原图"),
-            button(g.saved?"修改组名":"命名并保存",()=>nameGroup(g)));
+        right.append(element("p",g.items.length+" 个人物 · "+counts.size+" 张原图"));
         const photos=element("div","",{class:"people-originals"});
         for(const [asset,count] of counts)photos.append(originalLink(asset,count));
         right.append(photos);
@@ -842,17 +850,34 @@ function render(layout,panel,expand,ctx,galleryState){
             dialog.showModal();cancel.focus();
             return;
         }
+        const search=element("input","",{type:"search",placeholder:"输入人物组名称中的关键字",
+            "aria-label":"搜索已保存人物组",maxlength:"120"});
+        const selection=element("div","",{class:"people-merge-targets"});
         const choice=element("select","",{"aria-label":"目标人物组"});
-        choice.add(new Option("选择目标人物组","",true,true));
-        for(const group of targets)choice.add(new Option(title(group)+" · "+group.items.length+" 张人脸",group.key));
+        const empty=element("p","没有匹配的人物组。",{role:"status",hidden:""});
         const confirm=button("确认并入",()=>{
-            confirm.disabled=cancel.disabled=choice.disabled=true;
+            confirm.disabled=cancel.disabled=choice.disabled=search.disabled=true;
             edit("merge-group",{group:candidate.key,target_group:choice.value,mode:sourceMode},version).catch(dialogError);
         });
         confirm.disabled=true;
         choice.onchange=()=>confirm.disabled=!choice.value;
-        dialog.append(element("p","将此候选组的 "+candidate.items.length+" 张人脸并入所选人物组。"),choice,confirm,cancel);
-        dialog.showModal();choice.focus();
+        function filter(){
+            const q=search.value.trim().toLowerCase();
+            const previous=choice.value;
+            const matches=targets.filter(group=>title(group).toLowerCase().includes(q));
+            choice.replaceChildren(new Option("选择目标人物组","",true,true),...matches.map(
+                group=>new Option(title(group)+" · "+group.items.length+" 张人脸",group.key)));
+            choice.value=matches.some(group=>group.key===previous)?previous:"";
+            choice.size=q?Math.min(matches.length+1,6):1;
+            choice.hidden=!matches.length;
+            empty.hidden=Boolean(matches.length);
+            confirm.disabled=!choice.value;
+        }
+        search.oninput=filter;
+        selection.append(search,choice,empty);
+        dialog.append(element("p","将此候选组的 "+candidate.items.length+" 张人脸并入所选人物组。"),selection,confirm,cancel);
+        filter();
+        dialog.showModal();search.focus();
     }
     function dialogError(e){
         if(dialog.open)dialog.append(element("p",e.message,{role:"alert"}));else msg(e);
@@ -1045,7 +1070,7 @@ function render(layout,panel,expand,ctx,galleryState){
     scanPanel.append(element("summary","扫描人脸"),scopeTab,configTab,albums.host,config,scan);
     albums.load().catch(msg);
     controls.append(algo.wrapper,grain,scanPanel);panel.append(tree,controls);
-    header.append(expand,heading,showPhotos,showFaces,display,photoControls,add,batchButton,undo);center.append(header,status,pager,photoWall,wall,orbits);
+    header.append(expand,heading,showPhotos,showFaces,display,saveSelected,photoControls,add,batchButton,undo);center.append(header,status,pager,photoWall,wall,orbits);
     layout.append(panel,center,right,dialog,hoverCard,groupSuggestions);
     document.getElementById("content-holder").replaceChildren(layout);
     installOrder();

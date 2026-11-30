@@ -87,23 +87,55 @@ function peopleInfo(assetId) {
             const row = element("div", "", {class:"vistara-detail-face-row"});
             const form = element("form", "", {hidden:""});
             const input = element("input", "", {type:"text", maxlength:"120", placeholder:"输入人物名称",
-                "aria-label":"输入第 "+(index+1)+" 张人脸的人物名称"});
+                "aria-label":"输入第 "+(index+1)+" 张人脸的人物名称", autocomplete:"off"});
             const submit = element("button", "保存", {type:"submit", disabled:""});
+            const matches = element("div", "", {class:"vistara-people-name-matches", hidden:"",
+                role:"group", "aria-label":"已保存人物组候选"});
+            let lookup = 0, timer;
+            function clearMatches() {
+                clearTimeout(timer);
+                lookup++;
+                matches.replaceChildren();
+                matches.hidden = true;
+            }
             const toggle = button("标记", () => {
                 form.hidden = !form.hidden;
                 toggle.setAttribute("aria-expanded", String(!form.hidden));
                 if (!form.hidden) input.focus();
+                else clearMatches();
             }, "标记 " + title);
             toggle.setAttribute("aria-expanded", "false");
             const summary = element("div", "", {class:"vistara-detail-face-summary"});
             summary.append(picture, labels, toggle);
-            form.append(input, submit);
+            form.append(input, submit, matches);
             row.append(summary, form);
-            input.addEventListener("input", () => { submit.disabled = !input.value.trim(); });
+            input.addEventListener("input", () => {
+                const q = input.value.trim();
+                submit.disabled = !q;
+                clearMatches();
+                if (!q) return;
+                const request = lookup;
+                timer = setTimeout(async () => {
+                    try {
+                        const {items} = await get("pvi/people-group-names", {q});
+                        if (request !== lookup || !form.isConnected || form.hidden) return;
+                        matches.replaceChildren(...items.map(name => button(name, () => {
+                            input.value = name;
+                            submit.disabled = false;
+                            clearMatches();
+                            input.focus();
+                        })));
+                        matches.hidden = !items.length;
+                    } catch (_) {
+                        // Name suggestions are optional. The draft can still be saved.
+                    }
+                }, 140);
+            });
             form.addEventListener("submit", async event => {
                 event.preventDefault();
                 const name = input.value.trim();
                 if (busy || !name) return;
+                clearMatches();
                 busy = input.disabled = submit.disabled = true;
                 status.textContent = "正在保存…";
                 try {

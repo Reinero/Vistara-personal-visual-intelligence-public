@@ -189,6 +189,17 @@ def edit_indexed_people(tx, req, version):
 def register_people(app, c, mutate):
     candidates = PeopleCandidates(c.settings.data_dir)
 
+    @app.get("/api/people/group-names")
+    def group_names(q: str = Query(min_length=1, max_length=120)):
+        query = q.strip().casefold()
+        if not query:
+            return {"items": []}
+        with c.store.read() as tx:
+            _, state, _ = current(tx)
+            names = {item["name"] for item in state["groups"].values()
+                     if item["name"] and query in item["name"].casefold()}
+        return {"items": sorted(names, key=lambda name: (not name.casefold().startswith(query), name.casefold()))[:20]}
+
     @app.get("/api/people/neighbors")
     def neighbors(face: str = Query(min_length=1, max_length=256), limit: int = Query(32, ge=1, le=100)):
         with c.store.read() as tx:
