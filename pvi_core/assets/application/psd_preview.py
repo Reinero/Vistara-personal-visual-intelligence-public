@@ -177,7 +177,7 @@ class PsdPreview:
             tree = self._exchange(session, {"action": "open", "path": picked["normalized_path"], "root": picked["root"],
                                             "sha256": asset["sha256"], "data": str(self.container.settings.data_dir),
                                             "limit": limit}, 35)
-            self._binding(asset_id)
+            self._validate_current(session)
             return tree | {"name": asset["display_name"]}
         except BaseException:
             self.close(identity)
@@ -186,6 +186,9 @@ class PsdPreview:
             session.requests.release()
 
     def _validate_current(self, session):
+        with self.lock:
+            if self.current is not session:
+                raise PVIError("PSD_PREVIEW_EXPIRED", "预览会话已关闭。可从右键菜单重新打开。", 410)
         try:
             self._binding(session.asset_id)
         except PVIError:

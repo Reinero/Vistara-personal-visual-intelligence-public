@@ -127,7 +127,7 @@ function viewport() {
 function pictures(request, view, status) {
     const cache = new Map();
     const budget = 32 * 1024 * 1024;
-    let size = 0, desired, busy = false, ended = false, displayed, timer;
+    let size = 0, desired, busy = false, ended = false, displayed, timer, failedKey;
     function prune() {
         for (const [key, entry] of cache) {
             if (size <= budget && cache.size <= 7) break;
@@ -164,7 +164,10 @@ function pictures(request, view, status) {
             if (desired.key === candidate.key) show(cache.get(candidate.key));
             else prune();
         } catch (error) {
-            if (!ended && desired.key === candidate.key) status(error.message);
+            if (!ended && desired.key === candidate.key) {
+                failedKey = candidate.key;
+                status(error.message);
+            }
         } finally {
             if (url) URL.revokeObjectURL(url);
             busy = false;
@@ -173,7 +176,9 @@ function pictures(request, view, status) {
     }
     return {
         load(next, delay = 0) {
-            if (desired && desired.key === next.key && desired.label === next.label) return;
+            if (desired && desired.key === next.key && desired.label === next.label
+                    && (delay || failedKey !== next.key)) return;
+            failedKey = null;
             clearTimeout(timer);
             timer = null;
             desired = next;

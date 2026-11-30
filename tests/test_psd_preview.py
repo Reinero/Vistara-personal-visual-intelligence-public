@@ -12,7 +12,7 @@ from pvi_core.assets.public import ImageInfo
 from pvi_core.kernel.types import PVIError
 
 
-def test_psd_layer_preview_is_on_demand_single_session_and_read_only(container, client, source):
+def test_psd_layer_preview_is_on_demand_single_session_and_read_only(container, client, source, monkeypatch):
     photo = source / "layers.psd"
     psd = PSDImage.new("RGB", (40, 28), color=(1.0, 0.0, 0.0))
     psd.create_pixel_layer(Image.new("RGBA", psd.size, "red"), name="Base")
@@ -69,6 +69,18 @@ def test_psd_layer_preview_is_on_demand_single_session_and_read_only(container, 
     assert alpha[0] in {127, 128} and alpha[2] in {127, 128} and alpha[3] == 255
     assert pixels({}).getpixel((2, 2)) == (255, 0, 0, 255)
 
+    # Simulate close just after the decoder has returned the frame.
+    exchange = PsdPreview._exchange
+
+    def close_before_response(owner, session, payload, timeout):
+        result = exchange(owner, session, payload, timeout)
+        if payload["action"] == "render":
+            owner.close(session.identity)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PsdPreview, "_exchange", close_before_response)
+        assert action(sid, "render").status_code == 410
     assert action(sid, "close").status_code == 200
     assert action(sid, "render").status_code == 410
     assert action(other, "open", {"asset_id": aid}).status_code == 200
