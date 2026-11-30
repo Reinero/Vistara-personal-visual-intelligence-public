@@ -136,6 +136,8 @@ function fullScreen(dialog) {
     function paint(value) {
         expanded = value;
         dialog.classList.toggle("pvi-psd-expanded", value);
+        if (value) document.body.dataset.pviViewerFullscreen = "true";
+        else delete document.body.dataset.pviViewerFullscreen;
         toggle.textContent = value ? "退出全屏" : "全屏";
         toggle.setAttribute("aria-label", toggle.textContent);
         toggle.title = toggle.textContent;

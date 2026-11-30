@@ -177,8 +177,13 @@ fn run() -> Result<(), String> {
                         if let Ok(mut current) = state.0.lock() {
                             *current = (*fullscreen == "full", (*palette).into(), (*mode).into());
                         }
-                        let _ = layout(&view.window(), *fullscreen == "full");
-                        paint(&view.window());
+                        let window = view.window();
+                        let full = *fullscreen == "full";
+                        if window.is_fullscreen().is_ok_and(|current| current != full) {
+                            let _ = window.set_fullscreen(full);
+                        }
+                        let _ = layout(&window, full);
+                        paint(&window);
                     }
                 });
             let size = window.inner_size()?;

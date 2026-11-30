@@ -47,6 +47,7 @@ function register() {
                 document.removeEventListener("fullscreenchange", changed);
                 if (pendingImage) pendingImage.removeAttribute("src");
                 image.removeAttribute("src");
+                delete document.body.dataset.pviViewerFullscreen;
                 if (ownsFullscreen && document.fullscreenElement)
                     document.exitFullscreen().catch(() => {});
                 dialog.remove();
@@ -125,6 +126,7 @@ function register() {
         viewer = { dialog, previous, next };
         // Fullscreen API disallows dialog elements; use the page as the fullscreen root.
         dialog.showModal();
+        document.body.dataset.pviViewerFullscreen = "true";
         close.focus();
         if (
             !document.fullscreenElement &&
