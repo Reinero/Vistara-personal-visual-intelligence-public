@@ -52,6 +52,8 @@ ROUTES = {
     "collection_storage": ("GET", "/api/collections/{id}/storage"),
     "collection_cleanup_preview": ("POST", "/api/collections/{id}/storage/cleanup/preview"),
     "collection_cleanup_confirm": ("WRITE", "/api/collections/{id}/storage/cleanup/confirm"),
+    "collection_cleanup_all_preview": ("POST", "/api/collections/all/storage/cleanup/preview"),
+    "collection_cleanup_all_confirm": ("WRITE", "/api/collections/all/storage/cleanup/confirm"),
     "personal_albums": ("GET", "/api/manual-albums"),
     "personal_album_create": ("WRITE", "/api/manual-albums"),
     "personal_album_members": ("GET", "/api/manual-albums/{id}/members"),
@@ -175,6 +177,7 @@ def register_workstation(app, pvi, host, error):
             timeout=180 if command.action in {
                 "estimate", "queue", "review", "publish", "retry", "installed_models", "people_move_confirm",
                 "collection_cleanup_preview", "collection_cleanup_confirm",
+                "collection_cleanup_all_preview", "collection_cleanup_all_confirm",
             } else 30,
         )
         return result

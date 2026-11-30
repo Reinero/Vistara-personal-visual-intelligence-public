@@ -56,10 +56,12 @@ function storageDetails(libraryId, openLoaders){
 }
 function cleanupActions(libraryId,status,onSuccess){
     const all=libraryId==="all";
+    const identity=all?null:libraryId;
+    const action=all?"collection_cleanup_all_":"collection_cleanup_";
     async function confirmCleanup(kind,title,opener){
         status.textContent="正在核对清理范围…";
         let selection;
-        try{selection=await call("collection_cleanup_preview",libraryId,{kind});}
+        try{selection=await call(action+"preview",identity,{kind});}
         finally{status.textContent="";}
         const {d,body,status:message}=popup(title);
         d.setAttribute("aria-label",title);
@@ -104,7 +106,7 @@ function cleanupActions(libraryId,status,onSuccess){
                 if(kind==="tags")message.textContent="正在清理标签预测和压缩旧文件…";
                 if(kind==="missing")message.textContent="正在复核缺失路径并清理缓存…";
                 try{
-                    const result=await call("collection_cleanup_confirm",libraryId,{kind,preview:selection.preview},{},key);
+                    const result=await call(action+"confirm",identity,{kind,preview:selection.preview},{},key);
                     confirm.remove();
                     await onSuccess();
                     message.textContent=kind==="previews"
