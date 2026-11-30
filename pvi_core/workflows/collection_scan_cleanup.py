@@ -30,7 +30,7 @@ def plan_cleanup(c, tx, library_id, kind):
     if library is None:
         raise PVIError("LIBRARY_NOT_FOUND", "找不到此合集。", 404)
     ownership = db.execute(text("""
-        SELECT a.asset_id, EXISTS (
+        SELECT a.asset_id, a.sha256, EXISTS (
             SELECT 1 FROM asset_files other JOIN libraries l USING(library_id)
             WHERE other.asset_id=a.asset_id AND l.retired_at IS NULL AND other.library_id<>:id
         ) AS shared
@@ -38,10 +38,16 @@ def plan_cleanup(c, tx, library_id, kind):
             SELECT asset_id FROM asset_files WHERE library_id=:id
         ) ORDER BY a.asset_id
     """), {"id": library_id}).all()
-    exclusive = [asset for asset, shared in ownership if not shared]
+    exclusive = [row.asset_id for row in ownership if not row.shared]
     args = {"ids": json.dumps(exclusive)}
-    busy = _busy(db, kind)
-    if kind == "people":
+    busy = [] if kind == "previews" else _busy(db, kind)
+    if kind == "previews":
+        affected = sorted({row.sha256 for row in ownership if not row.shared})
+        records = c.assets.files.renditions.cache_pairs(set(affected))
+        view = {"preview_entries": len(records), "preview_bytes": sum(row[3] + row[4] for row in records)}
+        revision = c.store.revision(tx)
+        removable = []
+    elif kind == "people":
         records = db.execute(text("""
             SELECT s.asset_id, s.job_id, count(p.id) FROM people_scans s
             LEFT JOIN people_faces p USING(asset_id)
@@ -78,7 +84,7 @@ def plan_cleanup(c, tx, library_id, kind):
         view = {"tagged_assets": len(affected), "retained_results": len(retained), "removable_results": len(removable)}
     view.update(
         library=library.display_name,
-        shared_assets=sum(shared for _, shared in ownership),
+        shared_assets=sum(row.shared for row in ownership),
         blocked=bool(busy),
     )
     stamp = checksum([
@@ -94,6 +100,9 @@ def apply_cleanup(c, tx, library_id, kind, expected):
         raise PVIError("COLLECTION_PREVIEW_STALE", "合集数据已变化，请重新预览。", 409)
     if view["blocked"]:
         raise PVIError("COLLECTION_SCAN_BUSY", "相关扫描或索引任务仍在排队或运行。请等任务结束。", 409)
+    if kind == "previews":
+        released = c.assets.files.renditions.clear_pairs(set(affected), records) if records else 0
+        return dict(view, released_bytes=released)
     projection_job = None
     files = []
     if affected and kind == "people":

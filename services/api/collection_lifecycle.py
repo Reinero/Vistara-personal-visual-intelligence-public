@@ -47,7 +47,7 @@ class DesktopRetry(Retry):
 
 
 class CleanupSelection(StrictModel):
-    kind: Literal["tags", "people"]
+    kind: Literal["tags", "people", "previews"]
 
 
 class CleanupConfirmation(CleanupSelection):
@@ -88,6 +88,8 @@ def register_collection_lifecycle(app, c, mutate, token):
             request.method, request.url.path, request.headers.get("idempotency-key", ""),
             request.state.payload, action,
         )
+        if body.kind == "previews":
+            return result
         files = result.pop("reclaim_files")
         try:
             released = reclaim_loose_predictions(c, files)

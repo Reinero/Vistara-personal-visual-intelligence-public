@@ -57,14 +57,18 @@ function storageDetails(libraryId){
         if(kind==="tags"){
             body.append(element("p","涉及 "+selection.tagged_assets+" 张独占图片。保留有历史引用或共享存储的预测 "+
                 selection.retained_results+" 条，可移除的预测 "+selection.removable_results+" 条。"));
+        }else if(kind==="previews"){
+            body.append(element("p","可清理 "+selection.preview_entries+" 项预览，共 "+format(selection.preview_bytes)+"。"));
         }else{
             body.append(element("p","移除 "+selection.scanned_assets+" 张独占图片的扫描记录及 "+
                 selection.face_count+" 个人脸框，并更新涉及的分组。"));
         }
-        body.append(element("p","共享图片保留扫描结果。原图、缩略图和预览缓存保留。"));
-        const affected=kind==="tags"?selection.tagged_assets:selection.scanned_assets;
+        body.append(element("p",kind==="previews"
+            ?"共享图片的预览、原图、缩略图和扫描结果会保留。再次查看时可重建预览。"
+            :"共享图片保留扫描结果。原图、缩略图和预览缓存保留。"));
+        const affected=kind==="previews"?selection.preview_entries:kind==="tags"?selection.tagged_assets:selection.scanned_assets;
         if(selection.blocked){message.textContent="相关任务仍在排队或运行。任务完成后可重新预览。";}
-        else if(!affected){message.textContent="没有可清理的独占扫描结果。";}
+        else if(!affected){message.textContent=kind==="previews"?"没有可清理的独占预览缓存。":"没有可清理的独占扫描结果。";}
         else{
             const key=crypto.randomUUID();
             const close=d.lastElementChild;
@@ -74,7 +78,9 @@ function storageDetails(libraryId){
                     const result=await call("collection_cleanup_confirm",libraryId,{kind,preview:selection.preview},{},key);
                     confirm.remove();
                     await load();
-                    message.textContent=kind==="people"
+                    message.textContent=kind==="previews"
+                        ?"已清理预览缓存，释放 "+format(result.released_bytes)+"。"
+                        :kind==="people"
                         ?"已清理人脸记录。已释放的数据库页可供图库复用。"
                         :"已清理当前预测。已释放文件 "+format(result.released_bytes)+
                         (result.projection_job?"，标签索引正在更新。":"。");
@@ -86,7 +92,7 @@ function storageDetails(libraryId){
         d.addEventListener("close",()=>{if(opener.isConnected)opener.focus();});
     }
     const actions=element("div","",{class:"collection-actions"});
-    for(const [kind,title] of [["tags","清理标签预测"],["people","清理人脸数据"]]){
+    for(const [kind,title] of [["tags","清理标签预测"],["people","清理人脸数据"],["previews","清理预览缓存"]]){
         const opener=safe(title,()=>confirmCleanup(kind,title,opener),status);
         actions.append(opener);
     }

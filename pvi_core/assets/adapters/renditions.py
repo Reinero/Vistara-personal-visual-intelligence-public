@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from threading import BoundedSemaphore
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 from PIL import Image, ImageCms, ImageOps, __version__, features
 
 from pvi_core.assets.adapters.files import has_link
@@ -180,62 +180,108 @@ class RenditionFiles:
             pass
         return raw, meta
 
-    def _reserve_cache(self, needed, key):
-        # Called under the cross-process write lock. Temporary and unrecognized files count
-        # against quota but are outside the set of manifest-owned evictable previews.
-        entries = {}
+    def _cache_files(self):
+        files = {}
         for path in self.root.iterdir():
-            if path.suffix in {".bin", ".json", ".tmp"} and not has_link(path) and path.is_file():
-                entries[path.name] = path.stat()
-        remaining = sum(self.cache_charge(stat.st_size) for stat in entries.values()) + needed - self.cache_bytes
-        if remaining <= 0:
-            return
-        candidates = []
-        for name, stat in entries.items():
-            stem = Path(name).stem
-            if not name.endswith(".json") or stem == key or not _CACHE_KEY.fullmatch(stem) or stat.st_size > 16384:
+            try:
+                if path.suffix in {".bin", ".json", ".tmp"} and not has_link(path) and path.is_file():
+                    files[path.name] = path.stat()
+            except OSError:
+                continue
+        return files
+
+    def _cache_pairs(self, files):
+        for name, stat in files.items():
+            key = Path(name).stem
+            if not name.endswith(".json") or not _CACHE_KEY.fullmatch(key) or stat.st_size > 16384:
                 continue
             try:
-                envelope = json.loads((self.root / name).read_bytes())
+                manifest = self.root / name
+                if has_link(manifest):
+                    continue
+                with manifest.open("rb") as stream:
+                    envelope = json.loads(stream.read(16385))
                 data = envelope["data"]
-                digest = data["content_hash"]
-                media = f"{stem}-{digest}.bin"
+                asset_sha, digest = data["asset_sha256"], data["content_hash"]
+                media = f"{key}-{digest}.bin"
                 if (
-                    not _CACHE_KEY.fullmatch(digest)
-                    or data["recipe_key"] != stem
-                    or checksum({"asset_sha256": data["asset_sha256"], "recipe": data["recipe"]}) != stem
+                    not _CACHE_KEY.fullmatch(asset_sha)
+                    or not _CACHE_KEY.fullmatch(digest)
+                    or data["recipe_key"] != key
+                    or checksum({"asset_sha256": asset_sha, "recipe": data["recipe"]}) != key
                     or data["file"] != media
                     or checksum(data) != envelope["checksum"]
-                    or media not in entries
-                    or data["byte_size"] != entries[media].st_size
+                    or media not in files
+                    or data["byte_size"] != files[media].st_size
                 ):
                     continue
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-            size = self.cache_charge(stat.st_size) + self.cache_charge(entries[media].st_size)
-            candidates.append((stat.st_mtime_ns, name, media, size))
+            content = files[media]
+            yield asset_sha, name, media, stat.st_size, content.st_size, content.st_ino, content.st_mtime_ns
+
+    def cache_pairs(self, asset_hashes):
+        if not asset_hashes or not self.root.is_dir():
+            return []
+        with directory_guard(self.root):
+            return sorted(pair for pair in self._cache_pairs(self._cache_files()) if pair[0] in asset_hashes)
+
+    def _remove_pair(self, pair):
+        _, manifest, media, manifest_size, media_size, _, _ = pair
+        first, second = self.root / media, self.root / manifest
+        if has_link(first) or has_link(second):
+            return 0, 0
+        try:
+            first.unlink()
+        except OSError:
+            return 0, 0
+        try:
+            second.unlink()
+        except OSError:
+            return media_size, self.cache_charge(media_size)
+        return media_size + manifest_size, self.cache_charge(media_size) + self.cache_charge(manifest_size)
+
+    def clear_pairs(self, asset_hashes, expected):
+        if not self.root.is_dir():
+            require(not expected, "COLLECTION_PREVIEW_STALE", "预览缓存已变化，请重新预览。")
+            return 0
+        lock = self.root / ".cache.lock"
+        require(not has_link(lock), "ROOT_POLICY_VIOLATION")
+        try:
+            with directory_guard(self.root), FileLock(str(lock), timeout=3):
+                selected = self.cache_pairs(asset_hashes)
+                require(selected == expected, "COLLECTION_PREVIEW_STALE", "预览缓存已变化，请重新预览。")
+                return sum(self._remove_pair(pair)[0] for pair in selected)
+        except Timeout as exc:
+            raise PVIError("RENDITION_CACHE_BUSY", "正在生成预览，请稍后重试。", 409) from exc
+
+    def reclaim_to_limit(self):
+        """Enforce the configured quota without generating a new preview."""
+        if not self.root.is_dir():
+            return 0
+        lock = self.root / ".cache.lock"
+        require(not has_link(lock), "ROOT_POLICY_VIOLATION")
+        with directory_guard(self.root), FileLock(str(lock), timeout=10):
+            return self._reserve_cache(0, None)
+
+    def _reserve_cache(self, needed, key):
+        # Called under the cross-process write lock. Unknown files count against quota.
+        entries = self._cache_files()
+        remaining = sum(self.cache_charge(stat.st_size) for stat in entries.values()) + needed - self.cache_bytes
+        if remaining <= 0:
+            return 0
+        candidates = [pair for pair in self._cache_pairs(entries) if Path(pair[1]).stem != key]
         require(
-            sum(size for _, _, _, size in candidates) >= remaining,
+            sum(self.cache_charge(pair[3]) + self.cache_charge(pair[4]) for pair in candidates) >= remaining,
             "RENDITION_CACHE_FULL", "预览缓存容量已达配置上限；仍可使用已有低档预览", 409,
         )
-        for _, manifest, media, size in sorted(candidates):
-            first, second = self.root / media, self.root / manifest
-            if has_link(first) or has_link(second):
-                continue
-            try:
-                first.unlink()
-            except OSError:
-                continue
-            media_charge = self.cache_charge(entries[media].st_size)
-            remaining -= media_charge
-            try:
-                second.unlink()
-            except OSError:
-                pass
-            else:
-                remaining -= size - media_charge
+        released = 0
+        for pair in sorted(candidates, key=lambda record: (entries[record[1]].st_mtime_ns, record[1])):
+            size, charge = self._remove_pair(pair)
+            released += size
+            remaining -= charge
             if remaining <= 0:
-                return
+                return released
         require(False, "RENDITION_CACHE_FULL", "预览文件正被读取，请稍后重试", 409)
 
     def generate(self, raw, sha, name, guard=lambda: None):
