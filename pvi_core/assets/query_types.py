@@ -63,8 +63,14 @@ BrowseOrder = Literal[
     "orientation_asc",
     "orientation_desc",
 ]
-BrowseSortKey = BrowseOrder | Literal["tags_asc", "tags_desc"]
+BrowseSortKey = BrowseOrder | Literal["tags_asc", "tags_desc", "people_asc", "people_desc"]
 GalleryGroup = Literal["none", "path", "format", "people", "week", "month", "year"]
+
+
+def uses_people_order(filters):
+    return filters.get("group_by") == "people" or any(
+        key.startswith("people_") for key in filters.get("sort_keys") or ()
+    )
 
 
 class BrowseFilters(StrictModel):

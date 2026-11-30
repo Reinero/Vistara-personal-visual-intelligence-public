@@ -2,6 +2,7 @@
 
 import time
 
+from pvi_core.assets.query_types import uses_people_order
 from pvi_core.kernel.tag_types import canonical, checked, checksum, require
 from pvi_core.kernel.types import PVIError, now, uid
 from pvi_core.taxonomy.explanation import explain
@@ -495,7 +496,7 @@ class TagProjectionWorkflows:
                 else {}
             ),
         }
-        if browse_filters and browse_filters.group_by == "people":
+        if browse_filters and uses_people_order(browse_filters.model_dump()):
             from pvi_core.people.catalog import gallery_revision
             basis["people"] = gallery_revision(tx)
         signature = checksum(basis)

@@ -7,7 +7,7 @@ from threading import BoundedSemaphore
 
 from PIL import Image, ImageOps
 
-from pvi_core.assets.query_types import BrowseFilters
+from pvi_core.assets.query_types import BrowseFilters, uses_people_order
 from pvi_core.assets.raster import BROWSER_ORIGINAL_FORMATS, MIME, raster_source
 from pvi_core.collections.mixed_rule import base_only
 from pvi_core.kernel.navigation import NavigationTokens, film_neighbors
@@ -31,7 +31,7 @@ class BrowseNavigation:
             value["catalog"] -= self.store.revision(tx, "catalog_append")
             value["detail"] = True
         value.update(store_id=self.store.local_user(tx), boot_epoch=self.store.epoch(tx))
-        if origin.get("filters", {}).get("group_by") == "people":
+        if uses_people_order(origin.get("filters", {})):
             from pvi_core.people.catalog import gallery_revision
             value["people"] = gallery_revision(tx)
         if origin["kind"] == "MANUAL_ALBUM":
@@ -72,6 +72,10 @@ class BrowseNavigation:
 
     def assert_stamp(self, tx, origin, expected):
         current = self.stamp(tx, origin, detail=expected.get("detail") is True)
+        if "people" in expected and "people" not in current:
+            # Signed media tickets omit the original catalog filters.
+            from pvi_core.people.catalog import gallery_revision
+            current["people"] = gallery_revision(tx)
         require(current["store_id"] == expected["store_id"], "NAVIGATION_CONTEXT_INVALID", status=403)
         require(current == expected, "NAVIGATION_STALE", "结果集已变化，请刷新")
 

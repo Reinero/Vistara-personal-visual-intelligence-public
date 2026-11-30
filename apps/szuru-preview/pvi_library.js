@@ -261,7 +261,7 @@ function folderPanel(host, state, go) {
 const pictureOrders = {
     name:"名称", path:"路径", created:"文件创建日期", modified:"修改日期",
     bytes:"文件体积", format:"格式", rating:"评分", area:"图像尺寸",
-    orientation:"画面方向", imported:"导入日期", tags:"标签",
+    orientation:"画面方向", imported:"导入日期", tags:"标签", people:"人物组",
 };
 
 const galleryPreferenceKey = "pvi-gallery-order-v1";
@@ -355,11 +355,13 @@ function galleryOrdering(host, state, go, resume) {
         checkbox.disabled = !checked && keys.length === 3;
         checkbox.onchange = () => update(field, "checkbox", checked ? keys.filter((_, i) => i !== index) : [...keys, field+"_desc"]);
         const arrow = checked && keys[index].endsWith("_asc") ? "↑" : "↓";
+        const hint=field==="people"?(arrow==="↑"?"未整理聚类组优先":"已保存人物组优先"):"";
         const option = button("", () => {
             if (!checked) update(field, "button", [...keys, field+"_desc"]);
             else update(field, "button", keys.map((key, i) => i === index
                 ? field + (arrow === "↑" ? "_desc" : "_asc") : key));
-        }, checked ? label + " " + arrow + "，点击反转方向" : label);
+        }, checked ? label + " " + arrow + (hint?"，"+hint:"") + "，点击反转方向" : label);
+        if(hint)option.title=hint;
         option.disabled = checkbox.disabled;
         const rank = element("span", checked ? String(index + 1) : "",
             {class:"vistara-order-priority", "aria-hidden":"true"});

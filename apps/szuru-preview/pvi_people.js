@@ -273,7 +273,7 @@ function render(layout,panel,expand,ctx,galleryState){
         }
     });
     algo.input.value=mode==="hdb"?"hdb":"tree";
-    let picked=new Set(), anchor=null, menu=null, selectionEvents=null, pickViews=[];
+    let picked=new Set(), anchor=null, menu=null, selectionEvents=null, pickViews=[], photoDrag=null;
     const paintPicks=()=>pickViews.forEach(fn=>fn());
     function contextMenu(event, opener, actions){
         if(event.type==="keydown" && event.key!=="ContextMenu" && !(event.shiftKey&&event.key==="F10"))return;
@@ -384,8 +384,87 @@ function render(layout,panel,expand,ctx,galleryState){
         dialog.showModal();
         await list(browsing);
     }
+    function photoSelection(group){
+        return {assets:Array.from(picked),group:group?group.key:"",mode:appliedMode,version:state.version};
+    }
+    async function organizePhotos(selection,target){
+        const preview=await call("people_photo_preview",null,selection);
+        if(!layout.isConnected)return;
+        async function save(fields){
+            const result=await call("people_photo_organize",null,Object.assign({},selection,fields));
+            if(!target)selected=result.group;
+            if(dialog.open)dialog.close();
+            picked.clear();anchor=null;
+            await refresh();
+            status.textContent="已归类 "+selection.assets.length+" 张原图中的所选人脸。";
+        }
+        if(target&&!preview.ambiguous.length){
+            await save({target_group:target.key});
+            return;
+        }
+        const input=element("input","",{type:"text",maxlength:"120","aria-label":"组名"});
+        const note=element("p","",{role:"status"});
+        const choices={};
+        const fields=element("div","",{class:"people-photo-face-choices"});
+        const cancel=button("取消",()=>dialog.close());
+        const confirm=button(target?"确认并入":"保存",async()=>{
+            confirm.disabled=true;cancel.disabled=true;
+            try{
+                const options=target?{target_group:target.key}:{name:input.value.trim()};
+                await save(Object.assign(options,{choices}));
+            }catch(error){
+                note.textContent=error.message;
+                cancel.disabled=false;check();
+            }
+        });
+        function check(){
+            confirm.disabled=cancel.disabled||(!target&&!input.value.trim())||
+                preview.ambiguous.some(row=>!choices[row.asset]);
+        }
+        for(const row of preview.ambiguous){
+            const field=element("fieldset"),legend=element("legend","选择这张原图中要归类的人脸");
+            const original=element("img","",{src:"/media/"+row.asset+"/thumbnail",alt:"原图缩略图"});
+            const buttons=element("div");
+            row.faces.forEach((face,index)=>{
+                const option=button("",()=>{
+                    choices[row.asset]=face;
+                    for(const item of buttons.children)item.setAttribute("aria-pressed",String(item===option));
+                    check();
+                },"第 "+(index+1)+" 张人脸");
+                option.setAttribute("aria-pressed","false");
+                option.append(portrait(face));buttons.append(option);
+            });
+            field.append(legend,original,buttons);fields.append(field);
+        }
+        input.oninput=check;
+        dialog.replaceChildren(element("h2",target?"并入「"+title(target)+"」":"命名并保存人物组"),
+            element("p","已选 "+selection.assets.length+" 张原图。"));
+        if(!target)dialog.append(input);
+        dialog.append(fields,note,confirm,cancel);
+        check();dialog.showModal();
+        if(!target)input.focus();
+    }
+    function groupDrop(node,group){
+        node.addEventListener("dragover",event=>{
+            if(!photoDrag)return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect="move";
+            node.classList.add("is-drop-target");
+        });
+        node.addEventListener("dragleave",event=>{
+            if(!node.contains(event.relatedTarget))node.classList.remove("is-drop-target");
+        });
+        node.addEventListener("drop",event=>{
+            node.classList.remove("is-drop-target");
+            if(!photoDrag)return;
+            event.preventDefault();
+            const selection=photoDrag;
+            photoDrag=null;
+            organizePhotos(selection,group).catch(msg);
+        });
+    }
     function selectOriginals(photos, g){
-        const selector="a";
+        const selector="a[data-asset]";
         const items=Array.from(photos.querySelectorAll(selector));
         const viewportNode=photos.closest(".people-photo-wall")||right;
         const on=(name,handler,capture=false)=>photos.addEventListener(name,handler,{capture,signal:selectionEvents.signal});
@@ -393,39 +472,58 @@ function render(layout,panel,expand,ctx,galleryState){
         photos.before(selectedCount);
         pickViews.push(()=>{
             for(const a of items)a.classList.toggle("is-picked",picked.has(a.dataset.asset));
-            selectedCount.textContent=picked.size?"已选 "+picked.size+" 张":"Shift 连选 · Ctrl 挑选 · 拖动框选";
+            selectedCount.textContent=picked.size?"已选 "+picked.size+" 张":"单击勾选 · Shift 连选 · 双击看图";
         });
         const move=event=>{
             const a=event.target.closest(selector), aid=a&&a.dataset.asset;
             if(event.type==="keydown" && event.key!=="ContextMenu" && !(event.shiftKey&&event.key==="F10"))return;
             if(aid&&!picked.has(aid)){picked=new Set([aid]);anchor=aid;paintPicks();}
-            if(picked.size)contextMenu(event,a||items[0],[
-                ["按聚类组移动文件",()=>moveFiles(g,Array.from(picked)).catch(msg)],
-            ]);
+            if(!picked.size)return;
+            const selection=photoSelection(g);
+            const actions=[["命名并保存人物组",()=>organizePhotos(selection).catch(msg)]];
+            if(g&&g.saved&&g.name)actions.push(["按聚类组移动文件",()=>moveFiles(g,selection.assets).catch(msg)]);
+            contextMenu(event,a||items[0],actions);
         };
         on("contextmenu",move);on("keydown",move);
         let drag=null, suppress=false;
         on("click",e=>{
             const a=e.target.closest(selector);
             if(!a)return;
-            if(!suppress&&!e.shiftKey&&!e.ctrlKey&&!e.metaKey)return;
+            if(e.detail===0)return;
             e.preventDefault();e.stopImmediatePropagation();
-            if(suppress)return;
+            if(suppress||e.detail>1)return;
             const id=a.dataset.asset, key=e.ctrlKey||e.metaKey;
             if(e.shiftKey&&anchor){
                 const start=items.findIndex(item=>item.dataset.asset===anchor), end=items.indexOf(a);
                 if(!key)picked.clear();
                 for(const item of items.slice(Math.min(start,end),Math.max(start,end)+1))picked.add(item.dataset.asset);
             }else{
-                if(!key)picked.clear();
                 if(picked.has(id))picked.delete(id);else picked.add(id);
                 anchor=id;
             }
             paintPicks();
         },true);
-        on("dragstart",e=>e.preventDefault());
+        on("dblclick",event=>{
+            const a=event.target.closest(selector);
+            if(!a||event.shiftKey||event.ctrlKey||event.metaKey)return;
+            event.preventDefault();a.click();
+        });
+        on("dragstart",event=>{
+            const a=event.target.closest(selector);
+            if(!a||!event.dataTransfer)return;
+            if(!picked.has(a.dataset.asset)){picked=new Set([a.dataset.asset]);anchor=a.dataset.asset;paintPicks();}
+            photoDrag=photoSelection(g);
+            event.dataTransfer.setData("text/plain",picked.size+" 张原图");
+            event.dataTransfer.effectAllowed="move";
+        });
+        const clearPhotoDrag=()=>{
+            photoDrag=null;
+            for(const node of tree.querySelectorAll(".is-drop-target"))node.classList.remove("is-drop-target");
+        };
+        on("dragend",clearPhotoDrag);
+        selectionEvents.signal.addEventListener("abort",clearPhotoDrag,{once:true});
         on("pointerdown",e=>{
-            if(e.button!==0||e.pointerType==="touch")return;
+            if(e.button!==0||e.pointerType==="touch"||e.target.closest(selector))return;
             drag={id:e.pointerId,x:e.clientX,y:e.clientY,base:e.ctrlKey?new Set(picked):new Set()};
         });
         on("pointermove",e=>{
@@ -515,9 +613,19 @@ function render(layout,panel,expand,ctx,galleryState){
             }
         }
         pager.hidden=!data.indexed_page;
-        tree.hidden=Boolean(data.indexed_page);algo.wrapper.hidden=Boolean(data.indexed_page);
+        pending.parentElement.hidden=Boolean(data.indexed_page);algo.wrapper.hidden=Boolean(data.indexed_page);
         batchButton.hidden=Boolean(data.indexed_page);
         if(data.indexed_page){
+            saved.replaceChildren(...(data.saved_groups||[]).map(group=>{
+                const b=button(title(group)+" · "+group.size,()=>{
+                    selected=selected===group.key?null:group.key;
+                    pageHistory.length=0;
+                    refresh(-1).catch(msg);
+                });
+                b.dataset.group=group.key;
+                groupDrop(b,group);
+                return b;
+            }));
             if(data.after!==pageAfter)pageHistory.length=0;
             if(data.after!==after)wall.scrollTop=0;
             after=data.after;
@@ -534,6 +642,7 @@ function render(layout,panel,expand,ctx,galleryState){
                     b.addEventListener("contextmenu",e=>groupMenu(e,b,g));
                     b.addEventListener("keydown",e=>groupMenu(e,b,g));
                 }
+                if(g.saved)groupDrop(b,g);
                 (g.saved?saved:pending).append(b);
             }
             if(!saved.children.length)saved.append(element("small","尚无保存组"));
@@ -607,9 +716,9 @@ function render(layout,panel,expand,ctx,galleryState){
         return link;
     }
     function originalLink(asset,count){
-        const a=imageLink(asset,{"aria-label":"打开原图，含 "+count+" 个人物"});
+        const a=imageLink(asset,{"aria-label":"双击打开原图，含 "+count+" 个人物","draggable":"true"});
         a.dataset.asset=asset;
-        const image=element("img","",{src:"/media/"+asset+"/thumbnail",alt:"",loading:"lazy"});
+        const image=element("img","",{src:"/media/"+asset+"/thumbnail",alt:"",loading:"lazy",draggable:"false"});
         a.classList.add("people-photo-tile");
         function ratio(){
             if(image.naturalWidth&&image.naturalHeight){
@@ -639,7 +748,10 @@ function render(layout,panel,expand,ctx,galleryState){
     function orderedOriginals(g,counts){
         const selection=browseState();
         const key=JSON.stringify([selection,state.version]);
-        if(photoKey===key)return;
+        if(photoKey===key){
+            if(photoGrid)enableSelection(photoGrid,g);
+            return;
+        }
         photoKey=key;
         photoWall.replaceChildren();
         photoWall.scrollTop=0;
@@ -700,7 +812,7 @@ function render(layout,panel,expand,ctx,galleryState){
                 heading.textContent=(g?title(g):"人物图库")+" · "+total+" 张原图";
                 hint.textContent=total?"":"暂无可浏览的人物原图。";
                 if(prepend)photoWall.scrollTop+=photoWall.scrollHeight-oldHeight;
-                enableSelection(grid,g,counts);
+                enableSelection(grid,g);
                 if(initial)focusOriginal(grid);
                 sentinel.onclick=()=>load(next);
                 arm();
@@ -773,7 +885,7 @@ function render(layout,panel,expand,ctx,galleryState){
                     photoWall.append(photoGrid,sentinel);
                     const watch=watchContinuation(sentinel,()=>{
                         append();
-                        enableSelection(photoGrid,g,counts);
+                        enableSelection(photoGrid,g);
                     });
                     function append(){
                         const next=Math.min(loaded+photoBatchSize,entries.length);
@@ -788,7 +900,7 @@ function render(layout,panel,expand,ctx,galleryState){
                 else photoWall.append(element("p","暂无可浏览的人物原图。"));
             }
             photoWall.querySelectorAll(".people-selection-count").forEach(node=>node.remove());
-            enableSelection(photoGrid,g,counts);
+            enableSelection(photoGrid,g);
             focusOriginal(photoGrid);
             return;
         }
@@ -801,17 +913,18 @@ function render(layout,panel,expand,ctx,galleryState){
         const photos=element("div","",{class:"people-originals"});
         for(const [asset,count] of counts)photos.append(originalLink(asset,count));
         right.append(photos);
-        enableSelection(photos,g,counts);
+        enableSelection(photos,g);
         focusOriginal(photos);
     }
-    function enableSelection(photos,g,counts){
-        if(!g||!g.saved||!g.name||!counts.size)return;
+    function enableSelection(photos,g){
+        const visible=new Set(Array.from(photos.querySelectorAll("a[data-asset]"),node=>node.dataset.asset));
+        if(!visible.size)return;
         if(selectionEvents)selectionEvents.abort();
         pickViews=[];
         const prior=photos.previousElementSibling;
         if(prior&&prior.classList.contains("people-selection-count"))prior.remove();
-        picked=new Set(Array.from(picked).filter(asset=>counts.has(asset)));
-        if(!counts.has(anchor))anchor=null;
+        picked=new Set(Array.from(picked).filter(asset=>visible.has(asset)));
+        if(!visible.has(anchor))anchor=null;
         selectionEvents=new AbortController();
         selectOriginals(photos,g);
     }

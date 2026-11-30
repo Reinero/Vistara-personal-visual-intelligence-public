@@ -1,6 +1,7 @@
 """Authenticated gallery people observations, scans and reversible organization."""
 
 import json
+from collections import defaultdict
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
@@ -15,7 +16,16 @@ from pvi_core.kernel.navigation import film_neighbors, film_window
 from pvi_core.kernel.types import PVIError
 from pvi_core.people.ann import ELIGIBLE, PeopleCandidates, parse_pointer
 from pvi_core.people.catalog import (
-    VISIBLE, VISIBLE_FILE_ROWS, Catalog, asset_faces, current, edit_face_assignment, restrict_state, visible_face_edit,
+    VISIBLE,
+    VISIBLE_FILE_ROWS,
+    Catalog,
+    asset_faces,
+    current,
+    edit_face_assignment,
+    face_state,
+    restrict_state,
+    save_edit,
+    visible_face_edit,
 )
 from pvi_core.platform.config import StrictModel
 from services.worker.people_scan import runtime
@@ -48,6 +58,19 @@ class Edit(StrictModel):
     name: str = Field(default="", max_length=120)
     mode: str = "standard"
     members: list[str] = Field(default_factory=list, max_length=33)
+
+
+class PhotoGroupSelection(StrictModel):
+    version: str
+    mode: str = "standard"
+    group: str = ""
+    assets: list[UUID] = Field(min_length=1, max_length=10000)
+
+
+class PhotoGroupEdit(PhotoGroupSelection):
+    name: str = Field(default="", max_length=120)
+    target_group: str = Field(default="", max_length=128)
+    choices: dict[UUID, str] = Field(default_factory=dict, max_length=10000)
 
 
 PEOPLE_PAGE = 96
@@ -119,6 +142,10 @@ def indexed_people_view(tx, version, after, face, group=""):
             for row in page
         ],
         "suggestions": sorted({item["name"] for item in state["groups"].values() if item["name"]})[:200],
+        "saved_groups": [
+            dict(key=key, name=item["name"], saved=True, size=len(item["items"]))
+            for key, item in state["groups"].items()
+        ],
         "groups": ([dict(key=group, name=selected["name"], items=[row.id for row in page],
                          saved=True, rep=page[0].id if page else None)] if selected else []),
         "step": 0,
@@ -186,8 +213,84 @@ def edit_indexed_people(tx, req, version):
     return {"revision": revision + 1, "group": group, "version": indexed_page_context(tx)[1]}
 
 
+def selected_photo_faces(tx, body):
+    _, indexed_version = indexed_page_context(tx)
+    revision, state, _, version = face_state(tx)
+    if body.version != (indexed_version or version):
+        raise PVIError("REVISION_CONFLICT", "图库或整理组已变化，请重新选择。", 409)
+    assets = [str(asset) for asset in body.assets]
+    if len(set(assets)) != len(assets):
+        raise PVIError("GROUP_INVALID", "所选原图有重复项。", 422)
+    source = None
+    if body.group:
+        source = state["groups"].get(body.group)
+        if source is None and not indexed_version:
+            source = next((g for g in Catalog(tx, membership_only=True).groups(body.mode, portraits=False)[0]
+                           if g["key"] == body.group), None)
+        if source is None:
+            raise PVIError("GROUP_CHANGED", "原人物组已经变化。", 409)
+    scope = set(source["items"]) if source else None
+    faces = defaultdict(list)
+    for asset, face in tx.connection.execute(text(f"""
+        SELECT p.asset_id,p.id FROM people_faces p
+        WHERE p.asset_id IN (SELECT value FROM json_each(:assets)) AND {ELIGIBLE}
+        ORDER BY p.position
+    """), {"assets": json.dumps(assets)}):
+        if scope is None or face in scope:
+            faces[asset].append(face)
+    if any(not faces[asset] for asset in assets):
+        raise PVIError("MEMBER_CHANGED", "所选原图或组内人脸已不可用。", 409)
+    return revision, state, faces, scope is not None
+
+
+def edit_photo_groups(tx, body):
+    revision, state, faces, scoped = selected_photo_faces(tx, body)
+    selected_choices = {str(asset): face for asset, face in body.choices.items()}
+    ambiguous = {asset for asset, candidates in faces.items() if len(candidates) > 1 and not scoped}
+    if set(selected_choices) != ambiguous or any(face not in faces[asset] for asset, face in selected_choices.items()):
+        raise PVIError("FACE_CHOICE_REQUIRED", "含多张人脸的原图需要先选定要归类的人脸。", 422)
+    members = [face for asset, candidates in faces.items()
+               for face in ([selected_choices[asset]] if asset in ambiguous else candidates)]
+    group = body.target_group
+    groups = state["groups"]
+    name = body.name.strip()
+    if bool(group) == bool(name):
+        raise PVIError("GROUP_INVALID", "请选择目标人物组或填写组名。", 422)
+    if group and group not in groups:
+        raise PVIError("GROUP_CHANGED", "目标人物组已变化。", 409)
+    if not group:
+        group = next((key for key, item in groups.items() if item["name"] == name), None)
+        if group is None:
+            group = uuid4().hex
+            groups[group] = {"name": name, "items": []}
+    target = groups[group]["items"]
+    selected = set(members)
+    present = set(target)
+    if selected <= present and selected.isdisjoint(state["skipped"]):
+        return {"revision": revision, "group": group}
+    for key, item in list(groups.items()):
+        if key != group:
+            item["items"] = [face for face in item["items"] if face not in selected]
+            if not item["items"]:
+                del groups[key]
+    target.extend(face for face in members if face not in present)
+    state["skipped"] = [face for face in state["skipped"] if face not in selected]
+    return save_edit(tx, revision + 1, state, revision, group)
+
+
 def register_people(app, c, mutate):
     candidates = PeopleCandidates(c.settings.data_dir)
+
+    @app.post("/api/people/organize-photos/preview")
+    def preview_photo_groups(body: PhotoGroupSelection):
+        with c.store.read() as tx:
+            _, _, faces, scoped = selected_photo_faces(tx, body)
+        return {"ambiguous": [{"asset": asset, "faces": members} for asset, members in faces.items()
+                              if not scoped and len(members) > 1]}
+
+    @app.post("/api/people/organize-photos")
+    def organize_photos(body: PhotoGroupEdit, request: Request):
+        return mutate(request, lambda tx: (200, edit_photo_groups(tx, body)))
 
     @app.get("/api/people/group-names")
     def group_names(q: str = Query(min_length=1, max_length=120)):

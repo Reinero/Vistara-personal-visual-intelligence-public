@@ -169,7 +169,9 @@ def create_app(container, token: str, *, request_shutdown=None):
                         PVIError("JSON_REQUIRED", "Use application/json", 415), request.state.request_id
                     )
                 parts = request.url.path.strip("/").split("/")
-                selection_route = request.url.path == "/api/asset-selections" or (
+                selection_route = request.url.path in {
+                    "/api/asset-selections", "/api/people/organize-photos", "/api/people/organize-photos/preview",
+                } or (
                     len(parts) == 4
                     and parts[:2] == ["api", "manual-albums"]
                     and bool(parts[2])

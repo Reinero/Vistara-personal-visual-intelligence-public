@@ -35,6 +35,8 @@ ROUTES = {
     "people_move_preview": ("POST", "/api/people/move/preview"),
     "people_move_confirm": ("WRITE", "/api/people/move/confirm"),
     "people_edit": ("WRITE", "/api/people/edit"),
+    "people_photo_preview": ("POST", "/api/people/organize-photos/preview"),
+    "people_photo_organize": ("WRITE", "/api/people/organize-photos"),
     "files": ("GET", "/api/assets/{id}/file-actions"),
     "rename": ("WRITE", "/api/assets/{id}/rename-file"),
     "aliases": ("GET", "/api/tags/user-aliases"),

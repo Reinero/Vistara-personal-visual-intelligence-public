@@ -186,6 +186,14 @@
             width: 5rem
             height: 5rem
             object-fit: contain
+    .people-photo-face-choices
+        fieldset
+            margin: .5rem 0
+            min-width: 0
+        img
+            vertical-align: middle
+        button[aria-pressed="true"]
+            outline: 2px solid var(--accent, #1885c5)
     .people-files
         display: grid
         padding: .6rem 0
@@ -1172,6 +1180,10 @@ body.darktheme
 .people-selection-count
     display: block
     margin: .4rem 0
+
+.people-tree button.is-drop-target
+    outline: 2px solid var(--accent, #1885c5)
+    background: var(--bg-active, #1885c544)
 
 .people-move-form
     display: grid

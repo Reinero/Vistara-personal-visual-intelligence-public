@@ -160,14 +160,17 @@ class CatalogBrowse:
         group_columns = ""
         group_cte = ""
         group_join = ""
-        if grouping == "people":
+        if grouping == "people" or any(key.startswith("people_") for key in sort_keys):
             from pvi_core.people.catalog import Catalog, gallery_revision
             people_revision = gallery_revision(tx)
             args["gallery_groups"] = Catalog(tx, membership_only=True).gallery_groups()
             group_cte = "gallery_groups AS MATERIALIZED (SELECT key AS aid, value AS person FROM json_each(:gallery_groups)), "
             group_join = "LEFT JOIN gallery_groups gg ON gg.aid=a.asset_id"
-            group_columns = """, json_extract(gg.person,'$[0]') AS group_key,
-                json_extract(gg.person,'$[1]') AS group_label, json_extract(gg.person,'$[2]') AS group_priority"""
+            group_columns = """, json_extract(gg.person,'$[0]') AS person_key,
+                json_extract(gg.person,'$[1]') AS person_label, json_extract(gg.person,'$[2]') AS group_priority"""
+        if grouping == "people":
+            group_columns += """, json_extract(gg.person,'$[0]') AS group_key,
+                json_extract(gg.person,'$[1]') AS group_label"""
         elif grouping != "none":
             dates = "f.mtime_ns / 1000000000,'unixepoch','localtime'"
             group = {
@@ -177,7 +180,7 @@ class CatalogBrowse:
                 "month": f"strftime('%Y-%m',{dates})",
                 "year": f"strftime('%Y',{dates})",
             }[grouping]
-            group_columns = f", {group} AS group_key, {group} AS group_label"
+            group_columns += f", {group} AS group_key, {group} AS group_label"
         gallery_assets = body.get("gallery_assets")
         scoped_order = gallery_assets is not None
         if scoped_order:
@@ -243,13 +246,20 @@ class CatalogBrowse:
             )
             group_order = [f"group_label COLLATE NOCASE {group_direction} NULLS LAST", "group_key"]
             if grouping == "people":
-                group_order.insert(0, "group_priority NULLS LAST")
+                priority = "DESC" if "people_asc" in sort_keys else "ASC"
+                group_order.insert(0, f"group_priority {priority} NULLS LAST")
         terms = list(group_order)
         if sort_keys:
             for item in sort_keys:
                 field, arrow = item.rsplit("_", 1)
                 if field == "tags":
                     tag_prefix = terms.copy()
+                    continue
+                if field == "people":
+                    if grouping != "people":
+                        priority = "DESC" if arrow == "asc" else "ASC"
+                        terms.extend([f"group_priority {priority} NULLS LAST",
+                                      "person_label COLLATE NOCASE NULLS LAST", "person_key NULLS LAST"])
                     continue
                 expression = "parent_path COLLATE NOCASE" if field == "path" else sort_columns[field]
                 terms.append(f"{expression} {arrow} NULLS LAST")
@@ -395,6 +405,8 @@ class CatalogBrowse:
         for record in rows:
             row = dict(record)
             row.pop("choice")
+            row.pop("person_key", None)
+            row.pop("person_label", None)
             root = path_key(Path(row.pop("root"))).replace("\\", "/").rstrip("/")
             normalized_path = row["display_path"].replace("\\", "/")
             row["relative_path"] = normalized_path[len(root) + 1 :]
