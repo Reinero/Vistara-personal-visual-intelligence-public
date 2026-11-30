@@ -125,24 +125,47 @@ function openNewcomers(host, portrait, onCommit){
         }
         paint();
     }
-    function openOriginal(row){
+    function openOriginal(row,back=()=>child.close()){
         const image=element("img","",{class:"newcomer-original",src:"/media/"+row.asset+"/original",alt:"原图"});
         image.addEventListener("error",()=>{
             child.append(element("p","原图当前不可读取。",{role:"alert"}));
         },{once:true});
-        showChild("查看原图 · "+row.name,image,button("返回",()=>child.close()));
+        showChild("查看原图 · "+row.name,image,button("返回",back));
     }
     function showChild(title,...content){
         child.setAttribute("aria-label",title);
         child.replaceChildren(element("h2",title),...content);
         if(!child.open)child.showModal();
     }
+    function setTarget(row,target){
+        targetOverrides.set(row.face,target);
+        child.close();
+        render();
+    }
+    function compare(row){
+        const columns=element("div","",{class:"newcomer-compare"});
+        for(const option of row.candidates){
+            const column=element("section");
+            column.append(element("h3",groupName(option)),portrait(option.representative),
+                element("p","组内匹配距离 "+option.score.toFixed(4)));
+            const items=element("div","",{class:"newcomer-compare-evidence"});
+            for(const item of option.evidence){
+                const figure=element("figure");
+                figure.append(portrait(item.face),element("figcaption",item.distance.toFixed(4)));
+                items.append(figure);
+            }
+            column.append(items,button("选择 "+groupName(option),()=>setTarget(row,{target_group:option.key})));
+            columns.append(column);
+        }
+        showChild("比较候选 · "+row.name,columns,
+            button("查看原图",()=>openOriginal(row,()=>compare(row))),button("返回",()=>child.close()));
+    }
     function chose(row){
         const input=element("input","",{type:"search",placeholder:"搜索已保存人物组","aria-label":"搜索目标人物组"});
         const list=element("div","",{class:"newcomer-targets","aria-label":"已保存人物组"});
         const newName=element("input","",{maxlength:"120","aria-label":"新人物组名称",placeholder:"输入新人物组名称"});
         const problem=element("p","",{role:"alert"});
-        const use=target=>{targetOverrides.set(row.face,target);child.close();render();};
+        const use=target=>setTarget(row,target);
         const create=button("使用新组",()=>{
             const value=newName.value.trim();
             if(!value){newName.focus();return;}
@@ -183,7 +206,9 @@ function openNewcomers(host, portrait, onCommit){
             evidence.append(label,group);
         }
         if(row.status==="compare"&&!row.candidates.length)evidence.append(element("small","候选覆盖有限，请手动比较。"));
-        card.append(pick,target,evidence,button("改目标组",()=>chose(row)),button("查看原图",()=>openOriginal(row)));
+        card.append(pick,target,evidence);
+        if(row.candidates.length)card.append(button("比较候选",()=>compare(row)));
+        card.append(button("改目标组",()=>chose(row)),button("查看原图",()=>openOriginal(row)));
         return card;
     }
     function render(){
