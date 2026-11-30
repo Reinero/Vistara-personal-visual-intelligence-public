@@ -138,7 +138,11 @@ class LayerRenderer:
         if request.get("viewport") is not None:
             if self.viewport is None or chosen is not None:
                 raise PVIError("PSD_VIEWPORT_UNSUPPORTED", "此图层组合暂不支持分区重算。", 422)
-            return self.viewport.render(request["viewport"], lambda psd, layers: composite(psd, layers, request))
+            changes = {int(key) for key in request["visibility"]} | {int(key) for key in request.get("opacity", {})}
+            if not changes <= self.layers.keys():
+                raise PVIError("PSD_LAYER_INVALID", "请求的图层不在此文档中。", 422)
+            return self.viewport.render(request["viewport"],
+                                        lambda psd, layers: composite(psd, layers, request, native=True), changes)
         # Preserve the detailed crop for ordinary single-layer previews. A large
         # crop uses the same bounded document as the composite.
         selected = self.layers.get(chosen)
@@ -154,7 +158,7 @@ class LayerRenderer:
         return composite(self.psd, self.layers, request, fast=self._scaled if self.fast else None)
 
 
-def composite(psd, layers, request, *, fast=None):
+def composite(psd, layers, request, *, fast=None, native=False):
     chosen = request.get("solo")
     overrides = {int(key): flag for key, flag in request["visibility"].items()}
     opacity = {int(key): value for key, value in request.get('opacity', {}).items()}
@@ -169,13 +173,13 @@ def composite(psd, layers, request, *, fast=None):
     try:
         for key, value in opacity.items():
             layers[key].opacity = round(value * 255 / 100)
-        return _draw(psd, layers, chosen, overrides)
+        return _draw(psd, layers, chosen, overrides, native=native)
     finally:
         for key, value in previous.items():
             layers[key].opacity = value
 
 
-def _draw(psd, layers, chosen, overrides):
+def _draw(psd, layers, chosen, overrides, *, native=False):
     from PIL import Image
 
     if chosen is None:
@@ -199,10 +203,12 @@ def _draw(psd, layers, chosen, overrides):
     width, height = right - left, bottom - top
     if width <= 0 or height <= 0:
         return Image.new("RGBA", (1, 1))
-    ratio = min(1, VIEW_EDGE / max(width, height))
+    ratio = 1 if native else min(1, VIEW_EDGE / max(width, height))
     dw, dh = max(1, round(width * ratio)), max(1, round(height * ratio))
     # Render large documents in bounded viewports. Only the final reduced canvas survives each tile.
-    step = max(1, round(1850 * ratio)) if width * height > 12_000_000 else VIEW_EDGE
+    step = max(width, height) if native else (
+        max(1, round(1850 * ratio)) if width * height > 12_000_000 else VIEW_EDGE
+    )
     canvas = Image.new("RGBA", (dw, dh))
     for y in range(0, dh, step):
         y1 = min(dh, y + step)

@@ -173,7 +173,8 @@ def test_viewport_keeps_native_crop_pixels_for_original_and_clipping():
     with original_region(PSDImage.frompil(original), crop) as actual:
         assert actual.tobytes() == original.crop(tuple(crop["box"])).tobytes()
 
-    psd = PSDImage.new("RGBA", (1600, 80))
+    psd = PSDImage.new("RGBA", (3400, 80))
+    psd.create_pixel_layer(Image.new("RGB", psd.size, "white"), name="Background")
     group = psd.create_group(name="Clips", blend_mode=BlendMode.NORMAL)
     group.create_pixel_layer(Image.new("RGB",(1100,80),"red"), name="Base")
     clip = group.create_pixel_layer(Image.new("RGB",(1400,80),"blue"), name="Clip",
@@ -182,10 +183,34 @@ def test_viewport_keeps_native_crop_pixels_for_original_and_clipping():
     layers = dict(enumerate(psd.descendants()))
     renderer = LayerRenderer(psd, layers)
     index = next(key for key, layer in layers.items() if layer is clip)
-    region = {"box":[350,5,1550,75], "size":[1200,70]}
+    region = {"box":[350,5,3350,75], "size":[3000,70]}
     with renderer.render({"visibility":{}, "viewport":region}) as frame:
-        assert frame.size == (1200,70)
+        assert frame.size == (3000,70)
         assert frame.getpixel((745,10)) == (0,0,0,255)
-        assert frame.getpixel((780,10))[3] == 0
+        assert frame.getpixel((780,10)) == (255,255,255,255)
+        assert frame.getpixel((2999,10)) == (255,255,255,255)
     with renderer.render({"visibility":{index:False}, "viewport":region}) as frame:
         assert frame.getpixel((745,10)) == (255,0,0,255)
+
+
+
+def test_independent_layer_updates_only_its_native_viewport_region():
+    from pvi_core.assets.adapters.psd_render import LayerRenderer
+
+    psd = PSDImage.new("RGB", (3400, 200))
+    psd.create_pixel_layer(Image.new("RGB",psd.size,"white"), name="Background")
+    psd.create_pixel_layer(Image.new("RGB",(30,30),"red"), name="Detail", left=1000, top=50)
+    with BytesIO() as saved:
+        psd.save(saved)
+        saved.seek(0)
+        source = PSDImage.open(saved)
+    layers = dict(enumerate(source.descendants()))
+    index = next(key for key, layer in layers.items() if layer.name == "Detail")
+    renderer = LayerRenderer(source, layers)
+    region = {"box":[500,0,3300,200], "size":[2800,200]}
+    with renderer.render({"visibility":{index:False}, "viewport":region}) as frame:
+        assert frame.size == (2800,200)
+        assert frame.getpixel((510,60)) == (255,255,255,255)
+        assert frame.getpixel((2799,190)) == (255,255,255,255)
+        assert renderer.viewport.backdrop[1].getpixel((510,60)) == (255,0,0,255)
+        assert all(size[0] < 40 and size[1] < 40 for _, size in renderer.viewport.cache)
