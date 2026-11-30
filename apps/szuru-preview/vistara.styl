@@ -303,6 +303,7 @@ body[data-mode] .pvi-library
 
 .pvi-library.people-layout .people-wall
     grid-template-columns: unquote('repeat(auto-fill, minmax(clamp(5.75rem, 8vw, 8rem), 1fr))')
+    grid-auto-rows: max-content
     align-items: start
     gap: 10px
     button[data-face]
@@ -335,13 +336,13 @@ body[data-mode] .pvi-library
         width: 100%
         height: auto
         flex: none
-        aspect-ratio: 1
         overflow: hidden
         border-radius: var(--radius-sm)
         background: var(--bg-input)
         img
             width: 100%
-            height: 100%
+            height: auto
+            aspect-ratio: 1
             object-fit: cover
             display: block
     .people-face-ext
