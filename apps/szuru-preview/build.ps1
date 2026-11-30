@@ -32,6 +32,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 $client = Join-Path $Checkout 'client'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_detail_preview.js') -Destination (Join-Path $client 'js/pvi_detail_preview.js')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_psd_preview.js') -Destination (Join-Path $client 'js/pvi_psd_preview.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_album_scope.js') -Destination (Join-Path $client 'js/pvi_album_scope.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_tag_home.js') -Destination (Join-Path $client 'js/pvi_tag_home.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_people.js') -Destination (Join-Path $client 'js/pvi_people.js')

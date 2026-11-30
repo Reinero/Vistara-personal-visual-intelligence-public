@@ -128,6 +128,7 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
         try:
             yield
         finally:
+            psd_preview.close()
             home_reads.close()
 
     app = FastAPI(
@@ -272,6 +273,9 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
     from services.api.local_browse import gallery_thumbnail_bytes, register_local_browse
 
     home_reads = register_local_browse(app, c, mutate)
+    from services.api.psd_preview import register_psd_preview
+
+    psd_preview = register_psd_preview(app, c)
     from services.api.backend_readiness import register_backend_readiness
 
     register_backend_readiness(app, c)

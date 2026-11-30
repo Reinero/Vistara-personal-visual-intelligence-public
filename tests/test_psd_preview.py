@@ -1,0 +1,94 @@
+from hashlib import sha256
+from io import BytesIO
+from uuid import uuid4
+
+import pytest
+from PIL import Image
+from psd_tools import PSDImage
+from sqlalchemy import text
+
+from pvi_core.assets.application.psd_preview import PsdPreview
+from pvi_core.assets.public import ImageInfo
+from pvi_core.kernel.types import PVIError
+
+
+def test_psd_layer_preview_is_on_demand_single_session_and_read_only(container, client, source):
+    photo = source / "layers.psd"
+    psd = PSDImage.new("RGB", (40, 28), color=(1.0, 0.0, 0.0))
+    psd.create_pixel_layer(Image.new("RGBA", psd.size, "red"), name="Base")
+    group = psd.create_group(name="Overlay group")
+    group.create_pixel_layer(Image.new("RGBA", (14, 14), "blue"), name="Overlay")
+    group.visible = False
+    psd.save(photo)
+    original = photo.read_bytes()
+    container.assets.files.limits = container.assets.files.limits.model_copy(update={"max_bytes": 128 * 1024})
+    with container.store.write() as tx:
+        lib = container.assets.register(tx, str(source), "PSD fixture")
+        aid = container.assets.record(tx, lib["library_id"], photo, ImageInfo(
+            sha256(original).hexdigest(), "PSD", 40, 28, "0"*16, len(original), photo.stat().st_mtime_ns, None,
+        ), "fixture")
+    sid, other = uuid4(), uuid4()
+
+    def action(key, name, body=None):
+        return client.post(f"/api/psd-preview/{key}/{name}", json=body or {})
+
+    opened = action(sid, "open", {"asset_id": aid})
+    assert opened.status_code == 200, opened.text
+    layers = {layer["name"]: layer for layer in opened.json()["layers"]}
+    assert layers["Overlay"]["parent"] == layers["Overlay group"]["id"]
+    assert layers["Overlay group"]["visible"] is False
+    limited = action(other, "open", {"asset_id": aid})
+    assert limited.status_code == 409 and limited.json()["error"]["code"] == "PSD_PREVIEW_BUSY"
+    another_core = PsdPreview(container)
+    with pytest.raises(PVIError) as busy:
+        another_core.open(str(uuid4()), aid)
+    assert busy.value.code == "PSD_PREVIEW_BUSY"
+    closed_early = uuid4()
+    assert action(closed_early, "close").status_code == 200
+    assert action(closed_early, "open", {"asset_id": aid}).status_code == 410
+    assert action(sid, "touch").status_code == 200
+
+    def pixels(payload):
+        result = action(sid, "render", payload)
+        assert result.status_code == 200, result.text if result.status_code != 200 else None
+        assert result.headers["content-type"] == "image/png"
+        return Image.open(BytesIO(result.content)).convert("RGBA")
+
+    assert pixels({}).getpixel((2, 2)) == (255, 0, 0, 255)
+    assert pixels({"visibility": {str(layers["Overlay group"]["id"]): True}}).getpixel((2, 2)) == (0, 0, 255, 255)
+    picture = pixels({"solo": layers["Overlay"]["id"]})
+    assert picture.size == (14, 14) and picture.getpixel((2, 2)) == (0, 0, 255, 255)
+
+    assert action(sid, "close").status_code == 200
+    assert action(sid, "render").status_code == 410
+    assert action(other, "open", {"asset_id": aid}).status_code == 200
+    assert action(other, "close").status_code == 200
+    assert photo.read_bytes() == original
+    with container.store.read() as tx:
+        assert tx.connection.execute(text("SELECT count(*) FROM jobs")).scalar_one() == 0
+
+
+
+def test_ordinary_psd_decoder_receives_only_merged_pixels(tmp_path):
+    import struct
+
+    from pvi_core.assets.raster import _write_psd_composite
+
+    original = tmp_path / "layered.psd"
+    psd = PSDImage.new("RGB", (32, 24), color=(1.0, 0.0, 0.0))
+    psd.create_pixel_layer(Image.new("RGBA", psd.size, "red"), name="Unique layer record")
+    psd.save(original)
+    raw = original.read_bytes()
+    output = tmp_path / "composite"
+    _write_psd_composite(raw, output)
+    stripped = output.read_bytes()
+    layer_start = 26
+    for _ in range(2):
+        layer_start += 4 + struct.unpack_from(">I", raw, layer_start)[0]
+    after_layers = layer_start + 4 + struct.unpack_from(">I", raw, layer_start)[0]
+    after_marker = layer_start + 4 + struct.unpack_from(">I", stripped, layer_start)[0]
+    assert stripped[:layer_start] == raw[:layer_start]
+    assert stripped[after_marker:] == raw[after_layers:]
+    assert b"Unique layer record" in raw and b"Unique layer record" not in stripped
+    with pytest.raises(PVIError, match="合成图"):
+        _write_psd_composite(raw[:after_layers], tmp_path / "missing")

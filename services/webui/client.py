@@ -232,6 +232,7 @@ def post_record(asset, file_size=None):
         "type": "image",
         "thumbnailUrl": f"/media/{aid}/thumbnail",
         "displayName": asset["display_name"],
+        "format": asset.get("format"),
         "width": asset.get("width"),
         "height": asset.get("height"),
     }
@@ -863,6 +864,17 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         if cursor:
             params["cursor"] = cursor
         return pvi.read(f"/api/tags/predictors/{model}/catalogue?" + urlencode(params))
+
+    @app.post("/api/pvi/psd-preview/{session}/{action}")
+    def psd_preview(session: UUID, action: Literal["open", "render", "touch", "close"],
+                    body: dict, request: BrowserRequest):
+        if request.headers.get("origin") != f"http://{host}":
+            raise PreviewError(403, "只允许本机图库界面打开 PSD 预览。")
+        path = f"/api/psd-preview/{session}/{action}"
+        if action == "render":
+            raw, mime = pvi.read(path, body, image=True, timeout=40)
+            return Response(raw, media_type=mime)
+        return pvi.read(path, body, timeout=45 if action == "open" else 8)
 
     @app.get("/media/{aid}/{variant}")
     def media(aid: UUID, variant: Literal["thumbnail", "original", "detail"]):

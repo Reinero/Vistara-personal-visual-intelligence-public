@@ -223,6 +223,14 @@ function register() {
             menu.close();
             link.click();
         });
+        const details = event.target.closest(".post-view");
+        if (args[0] && ((link && (link.dataset.format === "PSD" || /\.psd$/i.test(link.getAttribute("aria-label"))))
+                || (details && details.dataset.psd === "true"))) {
+            add("PSD 交互式预览", () => {
+                menu.close();
+                require("./pvi_psd_preview.js").open(args[0], link || args[1]);
+            });
+        }
         add("全屏查看原图", () => {
             menu.close();
             open(...args);

@@ -878,7 +878,7 @@ function render(ctx) {
                 }
             }
             const link = element("a", "", {class: "pvi-library-tile", "data-asset-id": item.id,
-                "data-home": home, "aria-label": item.displayName,
+                "data-home": home, "data-format": item.format || "", "aria-label": item.displayName,
                 href: uri.formatClientLink("post", item.id, {home, source: state.source})});
             const img = element("img", "", {"data-thumbnail": item.thumbnailUrl, alt: "", decoding: "async"});
             function ratio(w, h) {

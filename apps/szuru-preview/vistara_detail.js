@@ -173,6 +173,7 @@ function structure(root, ctx) {
     const legacyNav = inspector.querySelector("nav.buttons");
     legacyNav.remove();
     root.classList.add("vistara-detail");
+    root.dataset.psd = String(ctx.post.assetFormat === "PSD" || /\.psd$/i.test(ctx.post.displayName));
     inspector.id = "vistara-detail-inspector";
     inspector.setAttribute("aria-label", "图片信息栏");
     const header = element("header", "", {class: "vistara-detail-header"});

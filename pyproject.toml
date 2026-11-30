@@ -11,6 +11,7 @@ dependencies = [
   "fastapi>=0.115,<1", "uvicorn>=0.34,<1", "pydantic>=2.10,<3",
   "sqlalchemy>=2.0,<2.1", "alembic>=1.14,<2", "pillow>=11,<13",
   "typer>=0.15,<1", "filelock>=3.17,<4", "psutil>=6,<8", "zstandard==0.23.0",
+  "psd-tools[composite]>=1.27,<1.28",
 ]
 
 [project.optional-dependencies]

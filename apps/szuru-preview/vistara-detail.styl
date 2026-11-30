@@ -664,3 +664,152 @@ body[data-mode] #content-holder > .vistara-detail
 
     progress
         max-width 10rem
+
+
+.pvi-psd-dialog
+    width: 1150px
+    height: 820px
+    max-width: calc(100dvw - 24px)
+    max-height: calc(100dvh - 24px)
+    padding: 0
+    box-sizing: border-box
+    border: 1px solid var(--border-default)
+    border-radius: 14px
+    background: var(--bg-surface)
+    color: var(--text-primary)
+    overflow: hidden
+
+    &[open]
+        display: grid
+        grid-template-rows: auto minmax(0, 1fr)
+
+    &::backdrop
+        background: #0009
+
+    header
+        display: flex
+        align-items: center
+        gap: 10px
+        padding: 10px 14px
+        border-bottom: 1px solid var(--border-default)
+
+    h2, h3
+        margin: 0
+
+    h2
+        font-size: 16px
+
+    h3
+        font-size: 13px
+        padding: 8px 9px
+
+    button
+        min-height: 28px
+        padding: 3px 7px
+        border: 1px solid var(--border-default)
+        border-radius: 6px
+        background: var(--bg-surface)
+        color: var(--text-primary)
+
+        &:hover, &[aria-pressed=true]
+            background: var(--bg-active)
+            border-color: var(--border-accent)
+
+.pvi-psd-name
+    flex: 1
+    min-width: 0
+    color: var(--text-secondary)
+    overflow: hidden
+    white-space: nowrap
+    text-overflow: ellipsis
+
+.pvi-psd-body
+    display: grid
+    grid-template-columns: minmax(175px, 29%) minmax(0, 1fr)
+    min-height: 0
+
+    aside
+        display: grid
+        grid-template-rows: auto minmax(0, 1fr)
+        min-height: 0
+        border-right: 1px solid var(--border-default)
+
+.pvi-psd-tree
+    overflow: auto
+    padding: 0 6px 6px
+
+.pvi-psd-children
+    padding-left: 10px
+    border-left: 1px solid var(--border-default)
+    margin-left: 7px
+
+.pvi-psd-row
+    display: flex
+    align-items: center
+    gap: 4px
+    padding: 2px 0
+
+    label
+        display: flex
+        align-items: center
+        gap: 4px
+        flex: 1
+        min-width: 0
+
+        span
+            overflow: hidden
+            text-overflow: ellipsis
+            white-space: nowrap
+
+    button:first-child, .pvi-psd-spacer
+        width: 23px
+        flex: none
+        padding: 0
+
+.pvi-psd-view
+    display: grid
+    grid-template-rows: minmax(0, 1fr) auto auto
+    min-width: 0
+
+.pvi-psd-canvas
+    position: relative
+    display: grid
+    place-items: center
+    min-height: 0
+    overflow: hidden
+    touch-action: none
+    background: var(--bg-app)
+
+    &.can-pan
+        cursor: grab
+
+    img
+        position: absolute
+        max-width: 96%
+        max-height: 96%
+        object-fit: contain
+
+.pvi-psd-tools, .pvi-psd-status
+    display: flex
+    min-width: 0
+    align-items: center
+    flex-wrap: wrap
+    gap: 7px
+    padding: 5px 12px
+    border-top: 1px solid var(--border-default)
+
+.pvi-psd-status
+    font-size: 12px
+    min-height: 30px
+
+    progress
+        width: 80px
+
+@media (max-width: 580px)
+    .pvi-psd-body
+        grid-template-columns: minmax(0, 1fr)
+        grid-template-rows: minmax(130px, 31%) minmax(0, 1fr)
+
+        aside
+            border-right: 0
+            border-bottom: 1px solid var(--border-default)

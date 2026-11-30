@@ -3,6 +3,7 @@
 import hashlib
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 from contextlib import ExitStack, contextmanager
@@ -95,6 +96,58 @@ def external_decoder_identity():
     return [info.st_size, info.st_mtime_ns]
 
 
+def _write_psd_composite(raw, destination):
+    """Pass only the embedded composite to the ordinary decoder, with its alpha hint."""
+    with (raw.path.open("rb") if isinstance(raw, DiskRaster) else BytesIO(raw)) as source:
+        end = source.seek(0, 2)
+        source.seek(26)
+
+        def length():
+            value = source.read(4)
+            if len(value) != 4:
+                raise PVIError("IMAGE_DECODE_FAILED", "PSD 缺少有效的合成图。", 422)
+            return int.from_bytes(value, "big")
+
+        for _ in range(2):  # Color mode data and image resources, including the ICC profile.
+            section = length()
+            source.seek(section, 1)
+        layer_start = source.tell()
+        layer_bytes = length()
+        merged_at = source.tell() + layer_bytes
+        if not 0 < merged_at <= end - 2:
+            raise PVIError("IMAGE_DECODE_FAILED", "PSD 缺少有效的合成图。", 422)
+        marker = b""
+        if layer_bytes:
+            layer_info = length() if layer_bytes >= 4 else 0
+            if 2 <= layer_info <= layer_bytes - 4:
+                # Preserve the signed alpha flag without copying any layer records.
+                count = int.from_bytes(source.read(2), "big", signed=True)
+                marker = struct.pack(">IhI", 2, -1 if count < 0 else 0, 0)
+            else:
+                header = source.read(min(24, max(0, layer_bytes - 4)))
+                tag = header[4:12]
+                if tag in (b"8BIMMt16", b"8BIMMt32", b"8BIMMtrn"):
+                    marker = struct.pack(">IhI", 2, -1, 0)
+                elif tag in (b"8BIMLr16", b"8BIMLr32") and len(header) >= 18:
+                    count = int.from_bytes(header[16:18], "big", signed=True)
+                    marker = struct.pack(">IhI", 2, -1 if count < 0 else 0, 0)
+                else:
+                    marker = bytes(10)  # Empty layer info retains the decoder's channel-based alpha check.
+        source.seek(0)
+        with destination.open("xb") as output:
+            remaining = layer_start
+            while remaining:
+                part = source.read(min(remaining, 1024**2))
+                if not part:
+                    raise PVIError("IMAGE_DECODE_FAILED", "PSD 文件结构不完整。", 422)
+                output.write(part)
+                remaining -= len(part)
+            output.write(struct.pack(">I", len(marker)))
+            output.write(marker)
+            source.seek(merged_at)
+            shutil.copyfileobj(source, output, length=1024**2)
+
+
 def _convert(raw, fmt, edge, max_pixels, known_size):
     source_limit = max_pixels if max_pixels < MODEL_PIXELS else LARGE_JPEG_MAX_SOURCE_PIXELS
     if known_size and known_size[0] * known_size[1] > source_limit:
@@ -104,7 +157,10 @@ def _convert(raw, fmt, edge, max_pixels, known_size):
         raise PVIError("RASTER_DECODER_UNAVAILABLE", "此格式或大图需要本机 ImageMagick。", 503)
     with _raster_slots, tempfile.TemporaryDirectory(prefix="pvi-raster-") as folder:
         directory = Path(folder)
-        if isinstance(raw, DiskRaster):
+        if fmt == "PSD":
+            path = directory / "composite"
+            _write_psd_composite(raw, path)
+        elif isinstance(raw, DiskRaster):
             path = raw.path
         else:
             path = directory / "source"

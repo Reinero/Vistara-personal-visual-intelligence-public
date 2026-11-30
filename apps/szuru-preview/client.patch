@@ -608,13 +608,17 @@ index d1b59e6..f884cde 100644
 -    );
 +    .then(() => router.start());
 diff --git a/client/js/models/post.js b/client/js/models/post.js
-index 854b89a..9ba3338 100644
+index 854b89a..d37617b 100644
 --- a/client/js/models/post.js
 +++ b/client/js/models/post.js
-@@ -34,6 +34,10 @@ class Post extends events.EventTarget {
+@@ -34,6 +34,14 @@ class Post extends events.EventTarget {
          return this._type;
      }
 
++    get assetFormat() {
++        return this._assetFormat;
++    }
++
 +    get displayName() {
 +        return this._displayName;
 +    }
@@ -622,11 +626,12 @@ index 854b89a..9ba3338 100644
      get mimeType() {
          return this._mimeType;
      }
-@@ -466,6 +470,7 @@ class Post extends events.EventTarget {
+@@ -466,6 +474,8 @@ class Post extends events.EventTarget {
              _version: response.version,
              _id: response.id,
              _type: response.type,
 +            _displayName: response.displayName,
++            _assetFormat: response.format,
              _mimeType: response.mimeType,
              _checksumSHA1: response.checksum,
              _checksumMD5: response.checksumMD5,

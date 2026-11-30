@@ -294,7 +294,7 @@ function render(layout,panel,expand,ctx,galleryState){
     const dropTargets=new WeakMap();
     let matchedAssets=null,filterKey="",filterRun=0;
     const paintPicks=()=>pickViews.forEach(fn=>fn());
-    function contextMenu(event, opener, actions){
+    function contextMenu(event, opener, actions, asset){
         if(event.type==="keydown" && event.key!=="ContextMenu" && !(event.shiftKey&&event.key==="F10"))return;
         event.preventDefault();event.stopPropagation();
         if(menu)menu();
@@ -312,7 +312,18 @@ function render(layout,panel,expand,ctx,galleryState){
         const escape=e=>{
             if(e.key==="Escape"){e.preventDefault();close(true);}
         };
-        for(const [label,action] of actions)popup.append(button(label,()=>{close(true);action();}));
+        const actionButton=(label,action)=>button(label,()=>{close(true);action();});
+        for(const [label,action] of actions)popup.append(actionButton(label,action));
+        if(asset){
+            const offer=()=>{
+                if(!menu||!popup.isConnected)return;
+                popup.firstElementChild.after(actionButton("PSD 交互式预览",()=>require("./pvi_psd_preview.js").open(asset,opener)));
+            };
+            if(opener.dataset.format==="PSD"||/\.psd$/i.test(opener.title))queueMicrotask(offer);
+            else if(!opener.dataset.format&&!opener.title)get("post/"+asset,{}).then(info=>{
+                if(info.format==="PSD")offer();
+            }).catch(()=>{});
+        }
         layout.append(popup);
         popup.style.left=Math.max(4,Math.min(event.type==="keydown"?box.left:event.clientX,innerWidth-popup.offsetWidth-4))+"px";
         popup.style.top=Math.max(4,Math.min(event.type==="keydown"?box.bottom:event.clientY,innerHeight-popup.offsetHeight-4))+"px";
@@ -521,7 +532,7 @@ function render(layout,panel,expand,ctx,galleryState){
             if(a)actions.unshift(["打开图片",()=>a.click()]);
             if(g&&g.saved&&view==="originals")actions.push(["移出已保存人物组",()=>removePhotos(selection,g)]);
             if(g&&g.saved&&g.name)actions.push(["按聚类组移动文件",()=>moveFiles(g,selection.assets).catch(msg)]);
-            contextMenu(event,a||tiles()[0],actions);
+            contextMenu(event,a||tiles()[0],actions,aid);
         };
         on("contextmenu",move);on("keydown",move);
         let drag=null, suppress=false;
@@ -891,6 +902,7 @@ function render(layout,panel,expand,ctx,galleryState){
                         counts.set(row.id,row.faceCount);
                         const tile=originalLink(row.id,row.faceCount);
                         tile.title=row.displayName;
+                        tile.dataset.format=row.format||"";
                         batch.append(tile);
                     }
                     if(prepend)target.prepend(batch);
