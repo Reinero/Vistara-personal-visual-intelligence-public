@@ -35,6 +35,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_detail_preview.js') -Destin
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_album_scope.js') -Destination (Join-Path $client 'js/pvi_album_scope.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_tag_home.js') -Destination (Join-Path $client 'js/pvi_tag_home.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_people.js') -Destination (Join-Path $client 'js/pvi_people.js')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_people_newcomers.js') -Destination (Join-Path $client 'js/pvi_people_newcomers.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_people_orbits.js') -Destination (Join-Path $client 'js/pvi_people_orbits.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_people_import.js') -Destination (Join-Path $client 'js/pvi_people_import.js')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pvi_workstation.js') -Destination (Join-Path $client 'js/pvi_workstation.js')

@@ -168,9 +168,11 @@ def register_folder_rename(app, c, mutate):
                 "AND substr(normalized_path,1,length(:old))=:old"
             ), {"lib": library_id, "old": previous, "new": updated}).rowcount
             tx.connection.execute(text(
-                "UPDATE libraries SET root=:root,root_key=:key,revision=revision+1 WHERE library_id=:lib"
+                "UPDATE libraries SET root=:root,root_key=:key,display_name=:name,"
+                "revision=revision+1 WHERE library_id=:lib"
             ), {"lib": library_id, "root": lib["root"] if body.directory else str(new),
-                "key": lib["root_key"] if body.directory else path_key(new)})
+                "key": lib["root_key"] if body.directory else path_key(new),
+                "name": lib["display_name"] if body.directory else name})
             c.store.bump(tx)
             directory = (Path(path_key(new)).relative_to(Path(path_key(Path(lib["root"])))).as_posix()
                          if body.directory else "")

@@ -12,7 +12,7 @@ async function call(
         body: JSON.stringify({ action, identity, body, query }),
     });
     const data = await response.json();
-    if (!response.ok) throw Object.assign(new Error(data.description || "请求失败"), {status: response.status});
+    if (!response.ok) throw Object.assign(new Error(data.description || "请求失败"), {status: response.status, code: data.code, details: data.details});
     return data;
 }
 module.exports={call};

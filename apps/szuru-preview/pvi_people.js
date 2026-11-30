@@ -659,7 +659,7 @@ function render(layout,panel,expand,ctx,galleryState){
         }
         pager.hidden=!data.indexed_page;
         pending.parentElement.hidden=Boolean(data.indexed_page);algo.wrapper.hidden=Boolean(data.indexed_page);
-        batchButton.hidden=Boolean(data.indexed_page);
+        batchButton.hidden=false;
         if(data.indexed_page){
             saved.replaceChildren(...(data.saved_groups||[]).map(group=>{
                 const b=button(title(group)+" · "+group.size,()=>{
@@ -713,7 +713,7 @@ function render(layout,panel,expand,ctx,galleryState){
             status.textContent=job.state==="SUCCEEDED"?"最近扫描 "+(job.counts.scanned||0)+" 张 · 新增 "+(job.counts.faces||0)+" 个人物 · 复用 "+(job.counts.reused||0)+" 张":
                 (job.error&&job.error.message)||("扫描 "+job.state);
         }else status.textContent=data.faces.length?"":"从「新图入组」选择原图，或扫描已入库图片。";
-        batchButton.disabled=Boolean(importing||running)||!data.pending.length;
+        batchButton.disabled=Boolean(importing||running);
     }
     function drawOrbits(selectedGroup){
         const key=JSON.stringify([state.version,appliedMode,selectedGroup&&selectedGroup.key,filterKey]);
@@ -1207,15 +1207,7 @@ function render(layout,panel,expand,ctx,galleryState){
         if(!dialog.open)dialog.showModal();
     }
     function batchList(){
-        dialog.replaceChildren(element("h2","待整理人物"));
-        const grid=element("div","",{class:"people-batch"});
-        const ordered=Array.from(new Set(state.batch.concat(state.pending)));
-        for(const id of ordered){
-            const b=button("",()=>openFace(id).catch(dialogError),"比较 "+id);
-            b.append(portrait(id),element("small",state.skipped.includes(id)?"已跳过":state.batch.includes(id)?"本批新人":"待整理"));
-            grid.append(b);
-        }
-        dialog.append(grid,button("关闭",()=>dialog.close()));dialog.showModal();
+        require("./pvi_people_newcomers.js").openNewcomers(layout,portrait,()=>refresh());
     }
     function switchView(next){
         if(view===next)return;

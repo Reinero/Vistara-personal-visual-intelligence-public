@@ -279,7 +279,10 @@ def edit_photo_groups(tx, body):
 
 
 def register_people(app, c, mutate):
+    from services.api.people_newcomers import register_newcomers
+
     candidates = PeopleCandidates(c.settings.data_dir)
+    register_newcomers(app, c, mutate, candidates, indexed_page_context)
 
     @app.post("/api/people/organize-photos/preview")
     def preview_photo_groups(body: PhotoGroupSelection):

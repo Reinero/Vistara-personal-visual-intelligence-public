@@ -44,10 +44,11 @@ IDENTITY_FIELDS = (
 
 
 class PreviewError(Exception):
-    def __init__(self, status, message, code=None):
+    def __init__(self, status, message, code=None, details=None):
         self.status = status
         self.message = message
         self.code = code
+        self.details = details
 
 
 class TagTerm(BaseModel, extra="forbid"):
@@ -210,16 +211,18 @@ class PVI:
             break
         if 200 <= status < 300:
             return (raw, mime) if image else json.loads(raw)
-        message, code = "Vistara-pvi 无法读取该结果。", None
+        message, code, details = "Vistara-pvi 无法读取该结果。", None, None
         try:
             value = json.loads(raw).get("error", {})
             message = value.get("message") or message
             code = value.get("code")
+            if code == "NEWCOMERS_CHANGED":
+                details = value.get("details")
         except (ValueError, AttributeError):
             pass
         if status == 409 and code in {"CURSOR_STALE", "QUERY_CONTEXT_CHANGED", "NAVIGATION_STALE"}:
             message = f"{message} 请返回 Posts，从第一页重新搜索。"
-        raise PreviewError(status, message, code)
+        raise PreviewError(status, message, code, details)
 
 
 def post_record(asset, file_size=None):
@@ -362,15 +365,17 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             raise PreviewError(404, "图像不在当前图库。")
         return result, files[0]
 
-    def error_response(status, message, code=None):
+    def error_response(status, message, code=None, details=None):
         body = {"name": "PviPreviewError", "description": message}
         if status == 409 and code in {"QUERY_CONTEXT_CHANGED", "HOME_VIEW_STALE"}:
             body["code"] = code
+        if details:
+            body["details"] = details
         return JSONResponse(body, status_code=status)
 
     @app.exception_handler(PreviewError)
     async def preview_error(_request, exc):
-        return error_response(exc.status, exc.message, exc.code)
+        return error_response(exc.status, exc.message, exc.code, exc.details)
 
     @app.middleware("http")
     async def browser_session(request: BrowserRequest, call_next):
