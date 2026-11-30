@@ -866,12 +866,12 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         return pvi.read(f"/api/tags/predictors/{model}/catalogue?" + urlencode(params))
 
     @app.post("/api/pvi/psd-preview/{session}/{action}")
-    def psd_preview(session: UUID, action: Literal["open", "render", "touch", "close"],
+    def psd_preview(session: UUID, action: Literal["open", "render", "original", "touch", "close"],
                     body: dict, request: BrowserRequest):
         if request.headers.get("origin") != f"http://{host}":
             raise PreviewError(403, "只允许本机图库界面打开 PSD 预览。")
         path = f"/api/psd-preview/{session}/{action}"
-        if action == "render":
+        if action in {"render", "original"}:
             raw, mime = pvi.read(path, body, image=True, timeout=40)
             return Response(raw, media_type=mime)
         return pvi.read(path, body, timeout=45 if action == "open" else 8)

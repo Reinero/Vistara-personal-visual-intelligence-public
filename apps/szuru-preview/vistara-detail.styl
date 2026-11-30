@@ -681,7 +681,7 @@ body[data-mode] #content-holder > .vistara-detail
 
     &[open]
         display: grid
-        grid-template-rows: auto minmax(0, 1fr)
+        grid-template-rows: auto auto minmax(0, 1fr)
 
     &::backdrop
         background: #0009
@@ -716,23 +716,31 @@ body[data-mode] #content-holder > .vistara-detail
             border-color: var(--border-accent)
 
 .pvi-psd-name
+    display: grid
     flex: 1
     min-width: 0
+
+    strong
+        overflow: hidden
+        text-overflow: ellipsis
+        white-space: nowrap
+
+    span
+        color: var(--text-secondary)
+
+.pvi-psd-readonly
     color: var(--text-secondary)
-    overflow: hidden
-    white-space: nowrap
-    text-overflow: ellipsis
 
 .pvi-psd-body
     display: grid
-    grid-template-columns: minmax(175px, 29%) minmax(0, 1fr)
+    grid-template-columns: minmax(0, 1fr) minmax(215px, 31%)
     min-height: 0
 
     aside
         display: grid
-        grid-template-rows: auto minmax(0, 1fr)
+        grid-template-rows: auto minmax(0, 1fr) auto
         min-height: 0
-        border-right: 1px solid var(--border-default)
+        border-left: 1px solid var(--border-default)
 
 .pvi-psd-tree
     overflow: auto
@@ -778,7 +786,7 @@ body[data-mode] #content-holder > .vistara-detail
     min-height: 0
     overflow: hidden
     touch-action: none
-    background: var(--bg-app)
+    background: repeating-conic-gradient(var(--bg-surface) 0% 25%, var(--bg-app) 0% 50%) 0 0 / 20px 20px
 
     &.can-pan
         cursor: grab
@@ -808,8 +816,63 @@ body[data-mode] #content-holder > .vistara-detail
 @media (max-width: 580px)
     .pvi-psd-body
         grid-template-columns: minmax(0, 1fr)
-        grid-template-rows: minmax(130px, 31%) minmax(0, 1fr)
+        grid-template-rows: minmax(0, 1fr) minmax(140px, 47%)
 
         aside
-            border-right: 0
+            border-left: 0
             border-bottom: 1px solid var(--border-default)
+
+.pvi-psd-modes
+    display: flex
+    gap: 5px
+    padding: 7px 12px
+    border-bottom: 1px solid var(--border-default)
+
+.pvi-psd-inspector-head
+    display: flex
+    align-items: center
+    justify-content: space-between
+    margin: 0 9px
+    border-bottom: 1px solid var(--border-default)
+
+.pvi-psd-row
+    button.pvi-psd-eye, button.pvi-psd-fold
+        width: 27px
+        padding: 0
+        background: transparent
+        border-color: transparent
+
+        [hidden]
+            display: none
+
+    .pvi-psd-fold[aria-expanded=false] i
+        transform: rotate(-90deg)
+
+    button.pvi-psd-pick
+        flex: 1
+        min-width: 0
+        text-align: left
+        overflow: hidden
+        white-space: nowrap
+        text-overflow: ellipsis
+        background: transparent
+        border-color: transparent
+
+        &[aria-pressed=true]
+            background: var(--bg-active)
+
+.pvi-psd-properties
+    border-top: 1px solid var(--border-default)
+    margin: 0 9px
+    padding: 9px 0
+    display: grid
+    gap: 4px
+
+    div
+        display: flex
+        justify-content: space-between
+        color: var(--text-secondary)
+
+    input
+        width: 100%
+        margin: 0

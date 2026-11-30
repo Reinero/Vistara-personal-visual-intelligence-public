@@ -47,6 +47,12 @@ def test_psd_layer_preview_is_on_demand_single_session_and_read_only(container, 
     assert action(closed_early, "close").status_code == 200
     assert action(closed_early, "open", {"asset_id": aid}).status_code == 410
     assert action(sid, "touch").status_code == 200
+    merged = action(sid, "original")
+    assert merged.status_code == 200, merged.text
+    assert merged.headers["content-type"] == "image/webp"
+    with Image.open(BytesIO(merged.content)) as image:
+        assert image.size == psd.size
+        assert image.convert("RGBA").tobytes() == PSDImage.open(photo).topil().convert("RGBA").tobytes()
 
     def pixels(payload):
         result = action(sid, "render", payload)
@@ -58,6 +64,10 @@ def test_psd_layer_preview_is_on_demand_single_session_and_read_only(container, 
     assert pixels({"visibility": {str(layers["Overlay group"]["id"]): True}}).getpixel((2, 2)) == (0, 0, 255, 255)
     picture = pixels({"solo": layers["Overlay"]["id"]})
     assert picture.size == (14, 14) and picture.getpixel((2, 2)) == (0, 0, 255, 255)
+    alpha = pixels({"visibility": {str(layers["Overlay group"]["id"]): True},
+                    "opacity": {str(layers["Overlay"]["id"]): 50}}).getpixel((2, 2))
+    assert alpha[0] in {127, 128} and alpha[2] in {127, 128} and alpha[3] == 255
+    assert pixels({}).getpixel((2, 2)) == (255, 0, 0, 255)
 
     assert action(sid, "close").status_code == 200
     assert action(sid, "render").status_code == 410

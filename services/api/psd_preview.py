@@ -20,6 +20,7 @@ class Open(StrictModel):
 class Render(StrictModel):
     visibility: dict[LayerId, bool] = Field(default_factory=dict, max_length=MAX_LAYERS)
     solo: LayerId | None = None
+    opacity: dict[LayerId, Annotated[int, Field(ge=0, le=100)]] = Field(default_factory=dict, max_length=MAX_LAYERS)
 
 
 def register_psd_preview(app, container):
@@ -31,7 +32,11 @@ def register_psd_preview(app, container):
 
     @app.post("/api/psd-preview/{session}/render")
     def render(session: UUID, body: Render):
-        return Response(preview.render(str(session), body.visibility, body.solo), media_type="image/png")
+        return Response(preview.render(str(session), body.visibility, body.solo, body.opacity), media_type="image/png")
+
+    @app.post("/api/psd-preview/{session}/original")
+    def original(session: UUID):
+        return Response(preview.render(str(session), original=True), media_type="image/webp")
 
     @app.post("/api/psd-preview/{session}/touch")
     def touch(session: UUID):

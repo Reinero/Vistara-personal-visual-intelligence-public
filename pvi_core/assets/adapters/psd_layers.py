@@ -9,13 +9,13 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryFile
 
+from pvi_core.assets.adapters.psd_render import LayerRenderer, original
 from pvi_core.kernel.types import PVIError
 
 SOURCE_PIXELS = 64_000_000
-VIEW_EDGE = 1200
 MAX_LAYERS = 1500
 MAX_DEPTH = 40
-FRAME_BYTES = 9 * 1024**2
+FRAME_BYTES = 48 * 1024**2
 MEMORY_BYTES = 1536 * 1024**2
 
 
@@ -61,59 +61,15 @@ def inspect_document(request):
             is_group = layer.is_group()
             layers[identity] = layer
             tree.append({"id": identity, "parent": parent, "name": layer.name[:240],
-                         "group": is_group, "visible": bool(layer.visible), "kind": layer.kind})
+                         "group": is_group, "visible": bool(layer.visible), "kind": layer.kind,
+                         "opacity": round(layer.opacity * 100 / 255),
+                         "blend": layer.blend_mode.name.lower()})
             if is_group:
                 walk(layer, identity, depth + 1)
 
     walk(psd)
-    return psd, layers, {"width": psd.width, "height": psd.height, "layers": tree}
-
-
-def render(psd, layers, request):
-    from PIL import Image
-
-    chosen = request.get("solo")
-    overrides = {int(key): flag for key, flag in request["visibility"].items()}
-    if (chosen is not None and chosen not in layers) or not overrides.keys() <= layers.keys():
-        raise PVIError("PSD_LAYER_INVALID", "请求的图层不在此文档中。", 422)
-    if chosen is None:
-        visible = {id(layers[key]): flag for key, flag in overrides.items()}
-        box = psd.viewbox
-
-        def composite(viewport):
-            return psd.composite(
-                viewport=viewport, ignore_preview=True,
-                layer_filter=lambda layer: visible.get(id(layer), layer.visible),
-            )
-    else:
-        selected = layers[chosen]
-        left, top, right, bottom = selected.bbox
-        box = (max(0, left), max(0, top), min(psd.width, right), min(psd.height, bottom))
-
-        def composite(viewport):
-            return selected.composite(viewport=viewport, layer_filter=lambda layer: layer is selected or layer.visible)
-
-    left, top, right, bottom = box
-    width, height = right - left, bottom - top
-    if width <= 0 or height <= 0:
-        return Image.new("RGBA", (1, 1))
-    ratio = min(1, VIEW_EDGE / max(width, height))
-    dw, dh = max(1, round(width * ratio)), max(1, round(height * ratio))
-    # Render large documents in bounded viewports. Only the final reduced canvas survives each tile.
-    step = max(1, round(2600 * ratio)) if width * height > 12_000_000 else VIEW_EDGE
-    canvas = Image.new("RGBA", (dw, dh))
-    for y in range(0, dh, step):
-        y1 = min(dh, y + step)
-        for x in range(0, dw, step):
-            x1 = min(dw, x + step)
-            viewport = (left + x * width // dw, top + y * height // dh,
-                        left + x1 * width // dw, top + y1 * height // dh)
-            tile = composite(viewport)
-            if tile is not None:
-                with tile:
-                    with tile.convert("RGBA").resize((x1 - x, y1 - y), Image.Resampling.LANCZOS) as rgba:
-                        canvas.paste(rgba, (x, y))
-    return canvas
+    return psd, layers, {"width": psd.width, "height": psd.height, "layers": tree,
+                         "depth": psd.depth, "color_mode": psd.color_mode.name}
 
 
 def main():
@@ -123,7 +79,7 @@ def main():
         soft, hard = resource.getrlimit(resource.RLIMIT_AS)
         resource.setrlimit(resource.RLIMIT_AS, (MEMORY_BYTES if soft == resource.RLIM_INFINITY
                                                 else min(soft, MEMORY_BYTES), hard))
-    psd = layers = None
+    psd = renderer = None
     for line in sys.stdin.buffer:
         try:
             request = json.loads(line)
@@ -131,11 +87,16 @@ def main():
                 if psd is not None:
                     raise ValueError("session already open")
                 psd, layers, reply = inspect_document(request)
+                renderer = LayerRenderer(psd, layers)
             else:
-                with render(psd, layers, request) as output:
+                is_original = request["action"] == "original"
+                with (original(psd) if is_original else renderer.render(request)) as output:
                     encoded = BytesIO()
-                    output.save(encoded, "PNG", compress_level=1)
-                    reply = {"png": base64.b64encode(encoded.getbuffer()).decode("ascii")}
+                    if is_original:
+                        output.save(encoded, "WEBP", lossless=True, method=0, exact=True)
+                    else:
+                        output.save(encoded, "PNG", compress_level=1)
+                    reply = {"image": base64.b64encode(encoded.getbuffer()).decode("ascii")}
             data = json.dumps(reply, ensure_ascii=True, separators=(",", ":")).encode("ascii")
             if len(data) > FRAME_BYTES:
                 raise PVIError("PSD_PREVIEW_LIMIT", "预览输出超过大小限制。", 422)

@@ -1,6 +1,8 @@
 "use strict";
 
 const {element, button} = require("./pvi_browse.js");
+const {inspector} = require("./pvi_psd_inspector.js");
+const {viewport, pictures} = require("./pvi_psd_render.js");
 const router = require("./router.js");
 
 let active;
@@ -10,75 +12,49 @@ function open(asset, opener) {
         active.focus();
         return;
     }
-    const session = crypto.randomUUID();
-    const api = "/api/pvi/psd-preview/" + session + "/";
+    const api = "/api/pvi/psd-preview/" + crypto.randomUUID() + "/";
     const original = "/media/" + encodeURIComponent(asset) + "/detail";
     const abort = new AbortController();
-    const dialog = element("dialog", "", {class: "pvi-psd-dialog", "aria-label": "PSD 交互式预览"});
-    const tree = element("div", "", {class: "pvi-psd-tree", "aria-label": "图层树"});
-    const canv = element("div", "", {class: "pvi-psd-canvas", tabindex: 0, "aria-label": "PSD 预览画布"});
-    const progress = element("progress", "", {"aria-label": "正在读取 PSD 图层"});
-    const note = element("span", "正在读取 PSD 图层…", {role: "status"});
-    const pic = element("img", "", {alt: "PSD 合成图", draggable: "false", decoding: "async"});
-    const name = element("span", "", {class: "pvi-psd-name"});
-    const choices = new Map(), changes = new Map();
-    let solo = null, closed = false, ready = false, rendered, timer, refresh;
-    let sequence = 0, displayed = 0, rendering = false;
-    let scale = 1, x = 0, y = 0, drag = null;
+    const dialog = element("dialog", "", {class:"pvi-psd-dialog", "aria-label":"PSD 交互式预览"});
+    const view = viewport();
+    const progress = element("progress", "", {"aria-label":"正在读取 PSD 图层"});
+    const note = element("span", "正在读取 PSD 图层…", {role:"status"});
+    const name = element("strong", "PSD 交互式预览");
+    const dimensions = element("span");
+    const heading = element("div", "", {class:"pvi-psd-name"});
+    heading.append(name, dimensions);
+    const head = element("header");
+    const close = button("关闭", () => dialog.close());
+    head.append(heading, element("span", "只读", {class:"pvi-psd-readonly"}), close);
+    const footer = element("div", "", {class:"pvi-psd-status"});
+    footer.append(progress, note);
+    const panel = element("section", "", {class:"pvi-psd-view"});
+    panel.append(view.canvas, view.tools, footer);
+    const modes = element("nav", "", {class:"pvi-psd-modes", "aria-label":"预览方式"});
+    const body = element("div", "", {class:"pvi-psd-body"});
+    body.append(panel);
+    dialog.append(head, modes, body);
+    const state = {mode:"original", selected:null, solo:null, visibility:new Map(), opacity:new Map()};
+    const layers = new Map(), modeButtons = new Map();
+    let controls, refresh, closed = false;
+    const frames = pictures(request, view, status);
+
+    for (const [kind, label] of [["original","原始合成"], ["composite","图层合成"], ["solo","独立图层"]]) {
+        const tab = button(label, () => switchMode(kind));
+        tab.disabled = true;
+        tab.setAttribute("aria-pressed", String(kind === state.mode));
+        modeButtons.set(kind, tab);
+        modes.append(tab);
+    }
 
     function status(message, loading = false) {
         note.textContent = message;
         progress.hidden = !loading;
         if (loading) progress.setAttribute("aria-label", message);
     }
-
-    function resetView() {
-        scale = 1;
-        x = y = 0;
-        paint();
-    }
-
-    function paint() {
-        const maxX = Math.max(0, (pic.clientWidth * scale - canv.clientWidth) / 2);
-        const maxY = Math.max(0, (pic.clientHeight * scale - canv.clientHeight) / 2);
-        x = Math.max(-maxX, Math.min(maxX, x));
-        y = Math.max(-maxY, Math.min(maxY, y));
-        pic.style.transform = "translate(" + x + "px," + y + "px) scale(" + scale + ")";
-        canv.classList.toggle("can-pan", maxX > 0 || maxY > 0);
-        zoom.textContent = Math.round(scale * 100) + "%";
-    }
-
-    function zoomBy(factor) {
-        scale = Math.min(12, Math.max(1, scale * factor));
-        paint();
-    }
-    const zoom = button("100%", resetView, "复位缩放和平移");
-    const restore = button("恢复原始合成图", restoreOriginal);
-    const close = button("关闭", () => dialog.close());
-    const head = element("header");
-    head.append(element("h2", "PSD 交互式预览"), name, close);
-    const pane = element("aside");
-    pane.append(element("h3", "图层"), tree);
-    const tools = element("div", "", {class: "pvi-psd-tools"});
-    tools.append(button("−", () => zoomBy(1 / 1.25), "缩小"), zoom,
-        button("+", () => zoomBy(1.25), "放大"), restore);
-    const view = element("section", "", {class: "pvi-psd-view"});
-    const footer = element("div", "", {class: "pvi-psd-status"});
-    footer.append(progress, note);
-    view.append(canv, tools, footer);
-    canv.append(pic);
-    const body = element("div", "", {class: "pvi-psd-body"});
-    body.append(pane, view);
-    dialog.append(head, body);
-    document.body.append(dialog);
-    active = dialog;
-    dialog.showModal();
-    close.focus();
-
     async function request(action, payload, image = false) {
         const response = await fetch(api + action, {
-            method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload),
-            signal: abort.signal,
+            method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload), signal:abort.signal,
         });
         if (!response.ok) {
             const error = await response.json().catch(() => ({}));
@@ -86,166 +62,80 @@ function open(asset, opener) {
         }
         return image ? response.blob() : response.json();
     }
-
-    function showPicture(url, alt) {
-        if (rendered && rendered !== url) URL.revokeObjectURL(rendered);
-        rendered = url.startsWith("blob:") ? url : null;
-        pic.alt = alt;
-        if (pic.getAttribute("src") !== url) pic.src = url;
-    }
-
-    function restoreOriginal() {
-        solo = null;
-        changes.clear();
-        sequence++;
-        displayed = sequence;
-        clearTimeout(timer);
-        for (const {layer, box, soloButton} of choices.values()) {
-            box.checked = layer.visible;
-            soloButton.setAttribute("aria-pressed", "false");
-        }
-        showPicture(original, "PSD 原始合成图");
-        resetView();
-        if (ready) status("原始合成图");
-    }
-
-    function changed() {
-        sequence++;
-        status("正在生成图层预览…", true);
-        clearTimeout(timer);
-        timer = setTimeout(draw, 150);
-    }
-
-    async function draw() {
-        if (rendering || closed || displayed === sequence) return;
-        rendering = true;
-        const revision = sequence, requestedSolo = solo;
-        let url;
-        try {
-            const blob = await request("render", {visibility: Object.fromEntries(changes), solo}, true);
-            if (closed || revision !== sequence) return;
-            url = URL.createObjectURL(blob);
-            const image = new Image();
-            image.src = url;
-            await image.decode();
-            if (closed || revision !== sequence) return;
-            showPicture(url, requestedSolo === null ? "调整可见性后的合成图" : "独立图层预览");
-            url = null;
-            status(requestedSolo === null ? "图层合成预览" : "独立预览 · " + choices.get(requestedSolo).label);
-        } catch (error) {
-            if (!closed && revision === sequence) status(error.message);
-        } finally {
-            if (url) URL.revokeObjectURL(url);
-            rendering = false;
-            displayed = Math.max(displayed, revision);
-            if (!closed && displayed !== sequence) void draw();
-        }
-    }
-
-    function fill(layers) {
-        const parents = new Map([[null, tree]]);
-        for (const layer of layers) {
-            const block = element("div", "", {class: "pvi-psd-layer"});
-            const row = element("div", "", {class: "pvi-psd-row"});
-            const label = layer.name || (layer.group ? "未命名组" : "未命名图层");
-            const box = element("input", "", {type: "checkbox", "aria-label": "显示图层 " + label});
-            box.checked = layer.visible;
-            const cap = element("label");
-            cap.append(box, element("span", label, {title: label}));
-            box.onchange = () => {
-                if (box.checked === layer.visible) changes.delete(layer.id);
-                else changes.set(layer.id, box.checked);
-                if (solo !== null) choices.get(solo).soloButton.setAttribute("aria-pressed", "false");
-                solo = null;
-                if (!changes.size) restoreOriginal();
-                else changed();
+    function switchMode(mode) {
+        if (mode === "solo" && state.selected === null) return;
+        state.mode = mode;
+        if (mode === "solo") state.solo = state.selected;
+        for (const [key, tab] of modeButtons) tab.setAttribute("aria-pressed", String(key === mode));
+        controls.update(state);
+        if (mode === "original" || (mode === "composite" && !state.visibility.size && !state.opacity.size)) {
+            frames.load({key:"original", action:"original", body:{}, label:mode === "original" ? "原始合成图" : "图层合成"});
+        } else {
+            const body = mode === "solo" ? {solo:state.solo} : {
+                visibility:Object.fromEntries(state.visibility), opacity:Object.fromEntries(state.opacity),
             };
-            const soloButton = button("独览", () => {
-                if (solo !== null) choices.get(solo).soloButton.setAttribute("aria-pressed", "false");
-                if (solo === layer.id) {
-                    solo = null;
-                    if (!changes.size) restoreOriginal();
-                    else changed();
-                    return;
-                }
-                solo = layer.id;
-                soloButton.setAttribute("aria-pressed", "true");
-                resetView();
-                changed();
-            }, "独立预览 " + label);
-            soloButton.setAttribute("aria-pressed", "false");
-            choices.set(layer.id, {layer, box, soloButton, label});
-            if (layer.group) {
-                const children = element("div", "", {class: "pvi-psd-children", hidden: ""});
-                const fold = button("▸", () => {
-                    children.hidden = !children.hidden;
-                    fold.textContent = children.hidden ? "▸" : "▾";
-                    fold.setAttribute("aria-expanded", String(!children.hidden));
-                }, "展开或折叠 " + label);
-                fold.setAttribute("aria-expanded", "false");
-                row.append(fold);
-                parents.set(layer.id, children);
-                block.append(row, children);
-            } else {
-                row.append(element("span", "", {class: "pvi-psd-spacer", "aria-hidden": "true"}));
-                block.append(row);
-            }
-            row.append(cap, soloButton);
-            parents.get(layer.parent).append(block);
+            const label = mode === "solo" ? "独立预览 · " + controls.label(state.solo) : "图层合成";
+            frames.load({key:JSON.stringify(body), action:"render", body, label});
         }
     }
-
-    const observer = new ResizeObserver(paint);
-    observer.observe(canv);
-    pic.addEventListener("load", paint);
-    canv.addEventListener("wheel", event => {
-        event.preventDefault();
-        zoomBy(Math.exp(-event.deltaY / 450));
-    }, {passive: false});
-    canv.addEventListener("pointerdown", event => {
-        if (event.button !== 0 || !canv.classList.contains("can-pan")) return;
-        drag = {id: event.pointerId, x: event.clientX - x, y: event.clientY - y};
-        canv.setPointerCapture(event.pointerId);
-    });
-    canv.addEventListener("pointermove", event => {
-        if (!drag || event.pointerId !== drag.id) return;
-        x = event.clientX - drag.x;
-        y = event.clientY - drag.y;
-        paint();
-    });
-    canv.addEventListener("lostpointercapture", () => {drag = null;});
-
     function dispose() {
         if (closed) return;
         closed = true;
-        clearTimeout(timer);
         clearInterval(refresh);
-        observer.disconnect();
+        view.close();
+        frames.close();
         abort.abort();
         window.removeEventListener("pagehide", dispose);
-        if (rendered) URL.revokeObjectURL(rendered);
-        pic.removeAttribute("src");
-        void fetch(api + "close", {method: "POST", headers: {"Content-Type": "application/json"},
-            body: "{}", keepalive: true}).catch(() => {});
+        void fetch(api + "close", {method:"POST", headers:{"Content-Type":"application/json"},
+            body:"{}", keepalive:true}).catch(() => {});
         dialog.remove();
         if (active === dialog) active = null;
-        if (opener && opener.isConnected) opener.focus({preventScroll: true});
+        if (opener && opener.isConnected) opener.focus({preventScroll:true});
     }
     dialog.addEventListener("contextmenu", event => event.preventDefault());
-    dialog.addEventListener("close", dispose, {once: true});
-    window.addEventListener("pagehide", dispose, {once: true});
-    showPicture(original, "PSD 原始合成图");
-    request("open", {asset_id: asset}).then(data => {
+    dialog.addEventListener("close", dispose, {once:true});
+    window.addEventListener("pagehide", dispose, {once:true});
+    document.body.append(dialog);
+    active = dialog;
+    dialog.showModal();
+    close.focus();
+    view.show(original, "PSD 适屏合成图");
+    request("open", {asset_id:asset}).then(data => {
         if (closed) return;
-        ready = true;
         name.textContent = data.name;
-        fill(data.layers);
-        status(data.layers.length ? "原始合成图" : "此 PSD 没有可切换的图层。");
+        dimensions.textContent = data.width + " × " + data.height + " · " + data.color_mode + "/" + data.depth;
+        for (const layer of data.layers) layers.set(layer.id, layer);
+        const initial = data.layers.find(layer => !layer.group);
+        state.selected = initial ? initial.id : null;
+        controls = inspector(data.layers, {
+            select(id) { state.selected = id; controls.update(state); },
+            toggle(id) {
+                const layer = layers.get(id);
+                if (state.visibility.has(id)) state.visibility.delete(id);
+                else state.visibility.set(id, !layer.visible);
+                switchMode("composite");
+            },
+            opacity(value) {
+                if (value === layers.get(state.selected).opacity) state.opacity.delete(state.selected);
+                else state.opacity.set(state.selected, value);
+                switchMode("composite");
+            },
+            solo() { switchMode("solo"); },
+            restore() {
+                state.visibility.clear();
+                state.opacity.clear();
+                switchMode("composite");
+            },
+        });
+        body.append(controls.pane);
+        for (const [key, tab] of modeButtons) tab.disabled = key === "solo" && state.selected === null;
+        switchMode("original");
         refresh = setInterval(() => {
             void request("touch", {}).catch(error => {
                 if (closed) return;
                 clearInterval(refresh);
-                for (const control of tree.querySelectorAll("button,input")) control.disabled = true;
+                for (const control of [...controls.pane.querySelectorAll("button,input"), ...modeButtons.values()])
+                    control.disabled = true;
                 status(error.message);
             });
         }, 30000);
