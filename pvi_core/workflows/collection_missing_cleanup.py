@@ -74,9 +74,14 @@ def _missing_rows(root, rows):
     return missing, unknown
 
 
-def _pending(db, library_id):
-    rows = json.loads(db.execute(text("SELECT value FROM app_state WHERE name=:name"),
-                                 {"name": PENDING + library_id}).scalar() or "{}")
+def _pending(db, library_id, *, consolidate=True):
+    rows = {}
+    for encoded in db.execute(text("""
+        SELECT value FROM app_state
+        WHERE name=:name OR (:all AND name LIKE :pattern)
+        ORDER BY name
+    """), {"name": PENDING + library_id, "all": consolidate and library_id == "all", "pattern": PENDING + "%"}).scalars():
+        rows.update(json.loads(encoded))
     return {
         ref: entry for ref, entry in rows.items()
         if _RENDITION_REF.fullmatch(ref)
@@ -95,26 +100,32 @@ def _file_stamp(path):
 
 def plan_missing(c, tx, library_id):
     db = tx.connection
-    library = db.execute(text("""
-        SELECT root, display_name, revision FROM libraries
-        WHERE library_id=:id AND retired_at IS NULL
-    """), {"id": library_id}).one_or_none()
-    if library is None:
+    libraries = db.execute(text("""
+        SELECT library_id, root, display_name, revision FROM libraries
+        WHERE (:id='all' OR library_id=:id) AND retired_at IS NULL ORDER BY library_id
+    """), {"id": library_id}).all()
+    if not libraries and library_id != "all":
         raise PVIError("LIBRARY_NOT_FOUND", "找不到此合集。", 404)
-    rows = db.execute(text("""
-        SELECT file_id, normalized_path, asset_id, revision FROM asset_files
-        WHERE library_id=:id AND error_code IS NOT :cleaned ORDER BY file_id
-    """), {"id": library_id, "cleaned": CLEANED}).all()
-    try:
-        root = c.assets.validate_root(library.root)
-        with directory_guard(root):
-            root_info = root.stat()
-            missing, unknown = _missing_rows(root, rows)
-            after = root.stat()
-            if (root_info.st_dev, root_info.st_ino) != (after.st_dev, after.st_ino):
-                raise FileNotFoundError(root)
-    except (OSError, PVIError) as exc:
-        raise PVIError("COLLECTION_ROOT_UNAVAILABLE", "合集目录无法核实，请确认磁盘已连接并可访问。", 409) from exc
+    missing, unknown, roots = [], 0, []
+    for library in libraries:
+        rows = db.execute(text("""
+            SELECT file_id, normalized_path, asset_id, revision FROM asset_files
+            WHERE library_id=:id AND error_code IS NOT :cleaned ORDER BY file_id
+        """), {"id": library.library_id, "cleaned": CLEANED}).all()
+        try:
+            root = c.assets.validate_root(library.root)
+            with directory_guard(root):
+                info = root.stat()
+                absent, uncertain = _missing_rows(root, rows)
+                after = root.stat()
+                if (info.st_dev, info.st_ino) != (after.st_dev, after.st_ino):
+                    raise FileNotFoundError(root)
+            missing.extend(absent)
+            unknown += uncertain
+            roots.append([list(library), info.st_dev, info.st_ino])
+        except (OSError, PVIError) as exc:
+            raise PVIError("COLLECTION_ROOT_UNAVAILABLE",
+                           f"无法核实合集「{library.display_name}」的目录，请确认磁盘已连接并可访问。", 409) from exc
 
     ids = json.dumps([row.file_id for row in missing])
     asset_ids = {row.asset_id for row in missing if row.asset_id}
@@ -148,12 +159,13 @@ def plan_missing(c, tx, library_id):
         SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('QUEUED','RUNNING'))
     """)).scalar_one()
     view = {
-        "library": library.display_name, "missing_files": len(missing),
+        "library": "所有合集" if library_id == "all" else libraries[0].display_name,
+        "collection_count": len(libraries), "missing_files": len(missing),
         "retired_assets": len(exclusive), "shared_assets": len(asset_ids) - len(exclusive),
         "unknown_files": unknown, "cache_files": len(planned),
         "cache_bytes": sum(signature[-1] for _, signature in planned.values()), "blocked": bool(busy),
     }
-    stamp = checksum([c.store.epoch(tx), library_id, list(library), [root_info.st_dev, root_info.st_ino],
+    stamp = checksum([c.store.epoch(tx), library_id, roots,
                       view, [list(r) for r in missing], [list(r) for r in exclusive], planned])
     return view, stamp, ids, exclusive, planned
 
@@ -191,6 +203,8 @@ def apply_missing(c, tx, library_id, expected):
         if c.tag_governance.active(tx)["projection_id"]:
             projection = c.tag_projection.rebuild(tx)["job_id"]
     if planned:
+        if library_id == "all":
+            db.execute(text("DELETE FROM app_state WHERE name LIKE :pattern"), {"pattern": PENDING + "%"})
         db.execute(text("""
             INSERT INTO app_state(name,value) VALUES(:name,:value)
             ON CONFLICT(name) DO UPDATE SET value=excluded.value
@@ -207,7 +221,8 @@ def finish_missing(c, library_id, receipt):
         history = c.store.audit_history(tx, operation, [ACTION])
         if history:
             return receipt | history[0]["data"]["result"]
-        planned = _pending(db, library_id)
+        # A bulk receipt owns the consolidated queue; do not absorb a later single-collection cleanup.
+        planned = _pending(db, library_id) if library_id != "all" else _pending(db, library_id, consolidate=False)
         active = set(db.execute(text("""
             SELECT sha256 FROM assets WHERE retired_at IS NULL AND sha256 IN (SELECT value FROM json_each(:ids))
         """), {"ids": json.dumps(sorted({digest for digest, _ in planned.values()}))}).scalars())

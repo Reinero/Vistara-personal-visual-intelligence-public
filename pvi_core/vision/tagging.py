@@ -525,6 +525,9 @@ class TaggerRegistry:
         cleared = {
             row["asset_id"] for row in assignments if row.get("reason_code") == "COLLECTION_PREDICTIONS_CLEARED"
         }
+        # A profile created after cleanup has no STALE row. It still must
+        # not publish archived loose predictions through the legacy fallback.
+        cleared.update(self.repo.collection_cleared_assets(tx))
         outputs = {row["asset_id"]: row for row in self.predictions_for(tx, fp) if row["asset_id"] not in cleared}
         for assignment in assignments:
             if assignment["state"] != "READY" or not assignment["prediction_id"]:

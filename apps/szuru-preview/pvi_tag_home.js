@@ -16,7 +16,14 @@ function popup(title){
     d.append(element("h2",title),body,status,button("关闭",()=>d.close()));
     document.body.append(d);d.onclose=()=>d.remove();d.showModal();return {d,body,status};
 }
-function storageDetails(libraryId){
+const number=new Intl.NumberFormat("zh-CN",{maximumFractionDigits:2});
+function format(bytes){
+    const units=["B","KiB","MiB","GiB","TiB"];
+    let unit=0;
+    while(bytes>=1024 && unit<units.length-1){bytes/=1024;unit++;}
+    return number.format(bytes)+" "+units[unit];
+}
+function storageDetails(libraryId, openLoaders){
     const details=element("details","",{class:"collection-storage"});
     const status=element("p","",{role:"status"});
     const values=element("dl");
@@ -25,13 +32,6 @@ function storageDetails(libraryId){
         ["原图","original_bytes"],["缩略图","thumbnail_bytes"],
         ["预览缓存","preview_bytes"],["标签结果","tag_result_bytes"],
     ];
-    const number=new Intl.NumberFormat("zh-CN",{maximumFractionDigits:2});
-    function format(bytes){
-        const units=["B","KiB","MiB","GiB","TiB"];
-        let unit=0;
-        while(bytes>=1024 && unit<units.length-1){bytes/=1024;unit++;}
-        return number.format(bytes)+" "+units[unit];
-    }
     let loading=false;
     async function load(){
         if(loading)return;
@@ -45,10 +45,17 @@ function storageDetails(libraryId){
                 entry.append(element("dt",label),element("dd",format(storage[key])));
                 values.append(entry);
             }
-            status.textContent="原图按最近入库记录统计。共享产物可能出现在多个合集的明细中。收起后再展开可重新统计。";
+            status.textContent="原图按最近入库记录统计。标签结果占用含保留的历史预测。共享产物可能出现在多个合集的明细中。收起后再展开可重新统计。";
         }catch(e){status.textContent="无法获取空间占用。收起后再展开可重试。";}
         finally{loading=false;}
     }
+    details.append(cleanupActions(libraryId,status,load));
+    openLoaders.push(()=>details.open?load():undefined);
+    details.addEventListener("toggle",()=>{if(details.open)load();});
+    return details;
+}
+function cleanupActions(libraryId,status,onSuccess){
+    const all=libraryId==="all";
     async function confirmCleanup(kind,title,opener){
         status.textContent="正在核对清理范围…";
         let selection;
@@ -56,10 +63,12 @@ function storageDetails(libraryId){
         finally{status.textContent="";}
         const {d,body,status:message}=popup(title);
         d.setAttribute("aria-label",title);
-        body.append(element("strong",selection.library));
+        body.append(element("strong",all?selection.library+" · "+selection.collection_count+" 个":selection.library));
         if(kind==="tags"){
-            body.append(element("p","涉及 "+selection.tagged_assets+" 张独占图片。可移除预测 "+
-                selection.removable_results+" 条，带历史引用或共享存储的预测保留。"));
+            body.append(element("p","清除 "+selection.tagged_assets+" 张图片的当前预测。可删除预测 "+
+                selection.removable_results+" 条，保留历史预测 "+selection.retained_results+
+                " 条。清理后的索引更新只移除已清理的标签，重新打标需要手动扫描。"));
+            if(selection.index_pending)body.append(element("p","上次清理后的索引尚未发布，可以重新提交索引更新。"));
             if(selection.legacy_files)body.append(element("p","现有 "+selection.legacy_files+" 个旧版明文预测文件，占 "+
                 format(selection.legacy_bytes)+"。清理时会无损压缩其中需要保留的历史预测。"));
         }else if(kind==="missing"){
@@ -77,11 +86,11 @@ function storageDetails(libraryId){
                 selection.face_count+" 个人脸框，并更新涉及的分组。"));
         }
         body.append(element("p",kind==="previews"
-            ?"共享图片的预览、原图、缩略图和扫描结果会保留。再次查看时可重建预览。"
+            ?(all?"原图、缩略图和扫描结果会保留。":"共享图片的预览、原图、缩略图和扫描结果会保留。")+"再次查看时可重建预览。"
             :kind==="missing"
                 ?"清理图库登记和独占缩略图、预览缓存。磁盘上的原图和历史标签记录保留。"
-                :"共享图片保留扫描结果。原图、缩略图和预览缓存保留。"));
-        const affected={previews:selection.preview_entries,tags:selection.tagged_assets,
+                :(all?"":"范围外仍在使用的共享数据会保留。")+"原图、缩略图和预览缓存保留。"));
+        const affected={previews:selection.preview_entries,tags:selection.tagged_assets+selection.legacy_files+selection.removable_results+Number(selection.index_pending),
             people:selection.scanned_assets,missing:selection.missing_files+selection.cache_files}[kind];
         if(selection.blocked){message.textContent="相关任务仍在排队或运行。任务完成后可重新预览。";}
         else if(!affected){message.textContent={
@@ -97,7 +106,7 @@ function storageDetails(libraryId){
                 try{
                     const result=await call("collection_cleanup_confirm",libraryId,{kind,preview:selection.preview},{},key);
                     confirm.remove();
-                    await load();
+                    await onSuccess();
                     message.textContent=kind==="previews"
                         ?"已清理预览缓存，释放 "+format(result.released_bytes)+"。"
                         :kind==="missing"
@@ -107,12 +116,12 @@ function storageDetails(libraryId){
                          (result.projection_job?"正在更新标签索引。":"")
                         :kind==="people"
                         ?"已清理人脸记录。已释放的数据库页可供图库复用。"
-                        :"已清理当前预测，净释放 "+format(result.released_bytes)+"。"+
+                        :"已清除 "+result.tagged_assets+" 张图片的当前预测，净释放 "+format(result.released_bytes)+"。"+
                         (result.compacted_files?"已压缩 "+result.compacted_files+" 个旧文件。":"")+
                         (result.legacy_files>result.compacted_files
                             ?"保留未能安全压缩的 "+(result.legacy_files-result.compacted_files)+" 个旧文件。":"")+
                         (result.pending_reclaim_bytes?"仍有 "+format(result.pending_reclaim_bytes)+" 等待释放，请稍后重试清理。":"")+
-                        (result.projection_job?"正在更新标签索引，完成后可重新扫描。":"");
+                        (result.projection_job?"正在移除搜索索引中的对应标签。":"");
                 }finally{close.disabled=false;}
             },message);
             d.addEventListener("cancel",e=>{if(close.disabled)e.preventDefault();});
@@ -122,12 +131,11 @@ function storageDetails(libraryId){
     }
     const actions=element("div","",{class:"collection-actions"});
     for(const [kind,title] of [["tags","清理标签预测"],["people","清理人脸数据"],["previews","清理预览缓存"],["missing","清理缺失图片"]]){
-        const opener=safe(title,()=>confirmCleanup(kind,title,opener),status);
+        const label=all?title+"（所有合集）":title;
+        const opener=safe(label,()=>confirmCleanup(kind,label,opener),status);
         actions.append(opener);
     }
-    details.append(actions);
-    details.addEventListener("toggle",()=>{if(details.open)load();});
-    return details;
+    return actions;
 }
 function setting(){
     require("./vistara_shell.js").activate("setting");
@@ -135,6 +143,11 @@ function setting(){
     const page=element("main","",{class:"pvi-collections vistara-management"}),list=element("div"),status=element("p","",{role:"status"});
     status.className="collection-status";
     const history=element("section","",{"aria-label":"最近合集操作"});
+    const bulk=element("section","",{"aria-labelledby":"pvi-all-cleanup"});
+    const bulkStatus=element("p","",{role:"status"});
+    const openLoaders=[];
+    bulk.append(element("h2","清理所有合集",{id:"pvi-all-cleanup"}),
+        cleanupActions("all",bulkStatus,()=>Promise.all(openLoaders.map(load=>load()))),bulkStatus);
     function showSystem(filter, severity) {
         router.show("/system?" + new URLSearchParams({module: filter, level: severity}));
     }
@@ -147,6 +160,8 @@ function setting(){
 
     async function refresh(){
         const libs=(await call("libraries")).items;
+        openLoaders.length=0;
+        bulk.hidden=!libs.length;
         list.replaceChildren(...libs.map(l=>{
             const rowStatus=element("p","",{role:"status",class:"collection-status"});
             const line=element("div","",{class:"collection-row"});
@@ -155,7 +170,7 @@ function setting(){
             else controls.append(safe("重新扫描",()=>showPreview({action:"rescan",library_id:l.library_id}),status));
             controls.append(safe("移除",()=>showPreview({action:"remove",library_id:l.library_id}),rowStatus));
             line.append(element("strong",l.display_name+(l.enabled?"":"（已停用）")),element("span",l.root),controls,
-                storageDetails(l.library_id));
+                storageDetails(l.library_id,openLoaders));
             return line;
         }));
         if(!libs.length)list.append(element("p","尚未添加本地合集。"));
@@ -297,7 +312,7 @@ function setting(){
     actions.append(input,add,status);
     const header=element("header");
     header.append(element("h1","本地合集"),element("p","登记本地图片目录，查看入库进度和最近操作。"));
-    page.append(header,element("h2","添加本地合集"),actions,element("h2","已配置合集"),list,history);
+    page.append(header,element("h2","添加本地合集"),actions,element("h2","已配置合集"),list,bulk,history);
     document.getElementById("content-holder").replaceChildren(page);
     (async()=>{
         const pending=JSON.parse(localStorage.getItem(pendingName)||"null");

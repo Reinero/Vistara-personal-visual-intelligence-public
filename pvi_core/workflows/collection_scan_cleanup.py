@@ -49,18 +49,21 @@ def _legacy_copies(root, retained, candidates):
 def plan_cleanup(c, tx, library_id, kind):
     db = tx.connection
     library = db.execute(text("""
-        SELECT display_name, revision FROM libraries WHERE library_id=:id AND retired_at IS NULL
-    """), {"id": library_id}).one_or_none()
-    if library is None:
+        SELECT library_id, display_name, revision FROM libraries
+        WHERE (:id='all' OR library_id=:id) AND retired_at IS NULL ORDER BY library_id
+    """), {"id": library_id}).all()
+    if not library and library_id != "all":
         raise PVIError("LIBRARY_NOT_FOUND", "找不到此合集。", 404)
     ownership = db.execute(text("""
         SELECT a.asset_id, a.sha256, EXISTS (
             SELECT 1 FROM asset_files other JOIN libraries l USING(library_id)
-            WHERE other.asset_id=a.asset_id AND l.retired_at IS NULL AND other.library_id<>:id
+            WHERE :id<>'all' AND other.asset_id=a.asset_id AND l.retired_at IS NULL AND other.library_id<>:id
               AND other.error_code IS NOT 'COLLECTION_MISSING_CLEANED'
         ) AS shared
         FROM assets a WHERE a.retired_at IS NULL AND a.asset_id IN (
-            SELECT asset_id FROM asset_files WHERE library_id=:id AND error_code IS NOT 'COLLECTION_MISSING_CLEANED'
+            SELECT f.asset_id FROM asset_files f JOIN libraries l USING(library_id)
+            WHERE (:id='all' OR f.library_id=:id) AND l.retired_at IS NULL
+              AND f.error_code IS NOT 'COLLECTION_MISSING_CLEANED'
         ) ORDER BY a.asset_id
     """), {"id": library_id}).all()
     exclusive = [row.asset_id for row in ownership if not row.shared]
@@ -99,6 +102,21 @@ def plan_cleanup(c, tx, library_id, kind):
             WHERE p.asset_id IN (SELECT value FROM json_each(:ids)) ORDER BY p.prediction_id
         """), args).all()
         affected = sorted({r.asset_id for r in records})
+        cleared = set(db.execute(text("""
+            SELECT ids.value FROM json_each(:ids) ids WHERE EXISTS(
+                SELECT 1 FROM app_state WHERE name=:prefix||ids.value
+            ) AND NOT EXISTS(
+                SELECT 1 FROM tag_prediction_assignments WHERE asset_id=ids.value AND state='READY'
+            )
+        """), {"ids": json.dumps(affected), "prefix": COLLECTION_RESET_PREFIX}).scalars())
+        affected = sorted(set(affected) - cleared)
+        index_pending = bool(cleared and db.execute(text("""
+            SELECT EXISTS(
+                SELECT 1 FROM tag_source_active a JOIN tag_projections p USING(projection_id)
+                JOIN json_each(:ids) ids JOIN app_state s ON s.name=:prefix||ids.value
+                WHERE CAST(s.value AS INTEGER)>p.prediction_revision
+            )
+        """), {"ids": json.dumps(sorted(cleared)), "prefix": COLLECTION_RESET_PREFIX}).scalar())
         revision = c.store.revision(tx, "prediction")
         retained, removable = [], []
         for row in records:
@@ -115,14 +133,15 @@ def plan_cleanup(c, tx, library_id, kind):
         candidates = {f"tag-predictions/{digest}.json" for digest in seeds - shared_checksums}
         legacy = _legacy_copies(Path(c.settings.data_dir), retained, candidates)
         view = {"tagged_assets": len(affected), "retained_results": len(retained), "removable_results": len(removable),
-                "legacy_files": len(legacy), "legacy_bytes": sum(legacy.values())}
+                "legacy_files": len(legacy), "legacy_bytes": sum(legacy.values()), "index_pending": index_pending}
     view.update(
-        library=library.display_name,
+        library="所有合集" if library_id == "all" else library[0].display_name,
+        collection_count=len(library),
         shared_assets=sum(row.shared for row in ownership),
         blocked=bool(busy),
     )
     stamp = checksum([
-        c.store.epoch(tx), library_id, kind, list(library), view, [list(r) for r in records],
+        c.store.epoch(tx), library_id, kind, [list(row) for row in library], view, [list(r) for r in records],
         [list(r) for r in busy], revision, legacy if kind == "tags" else None,
     ])
     return view, stamp, affected, records, removable, legacy if kind == "tags" else {}
@@ -204,12 +223,13 @@ def apply_cleanup(c, tx, library_id, kind, expected):
     compacted_files = 0
     if affected and kind == "people":
         remove_observations(tx, set(affected))
-    elif affected:
+    elif kind == "tags" and (affected or legacy or removable or view["index_pending"]):
         db = tx.connection
         by_fingerprint = {}
         for profile, fingerprint in db.execute(text("SELECT profile_id, fingerprint FROM tag_prediction_profiles")):
             by_fingerprint.setdefault(fingerprint, []).append(profile)
-        for asset, fingerprint in {(row.asset_id, row.fingerprint) for row in records}:
+        active_assets = set(affected)
+        for asset, fingerprint in {(r.asset_id, r.fingerprint) for r in records if r.asset_id in active_assets}:
             for profile in by_fingerprint.get(fingerprint, ()):
                 c.tags.assignment(tx, profile, asset, "STALE", "COLLECTION_PREDICTIONS_CLEARED")
         if removable:
@@ -223,16 +243,18 @@ def apply_cleanup(c, tx, library_id, kind, expected):
         compacted_files = len(compacted)
         files.extend(ref for ref in compacted if ref not in reclaim_sizes)
         reclaim_sizes.update(compacted)
-        revision = c.store.bump(tx, "prediction")
-        db.execute(text("""
-            INSERT INTO app_state(name,value)
-            SELECT :prefix||value, :revision FROM json_each(:assets) WHERE value IS NOT NULL
-            ON CONFLICT(name) DO UPDATE SET value=excluded.value
-        """), {"prefix": COLLECTION_RESET_PREFIX, "revision": str(revision), "assets": json.dumps(affected)})
-        if c.tag_governance.active(tx)["projection_id"]:
-            projection_job = c.tag_projection.rebuild(tx)["job_id"]
+        if affected:
+            revision = c.store.bump(tx, "prediction")
+            db.execute(text("""
+                INSERT INTO app_state(name,value)
+                SELECT :prefix||value, :revision FROM json_each(:assets) WHERE value IS NOT NULL
+                ON CONFLICT(name) DO UPDATE SET value=excluded.value
+            """), {"prefix": COLLECTION_RESET_PREFIX, "revision": str(revision), "assets": json.dumps(affected)})
+        if (affected or view["index_pending"]) and c.tag_governance.active(tx)["projection_id"]:
+            projection_job = c.tag_projection.rebuild(tx, purpose="collection_tag_cleanup")["job_id"]
     return dict(view, projection_job=projection_job, reclaim_files=files, reclaim_sizes=reclaim_sizes,
-                compacted_files=compacted_files, added_compressed_bytes=added_compressed_bytes)
+                compacted_files=compacted_files, added_compressed_bytes=added_compressed_bytes,
+                **({"cleanup_operation": uid()} if kind == "tags" else {}))
 
 
 def reclaim_loose_predictions(c, references, expected_sizes=None):

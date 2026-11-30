@@ -63,7 +63,7 @@ class TagProjectionWorkflows:
             "confirm_partial": confirm_partial,
         }
 
-    def queue_frozen(self, tx, frozen):
+    def queue_frozen(self, tx, frozen, *, purpose=None):
         # Equal pending rebuild inputs share one immutable build/job; failed targets require explicit retry.
         digest = checksum(frozen)
         for old in self.g.builds_for_checksum(tx, digest):
@@ -74,7 +74,7 @@ class TagProjectionWorkflows:
                     "state": self.jobs.get(tx, old["job_id"])["state"],
                 }
         bid = uid()
-        job = self.jobs.submit_tagging(tx, KIND, {"build_id": bid})
+        job = self.jobs.submit_tagging(tx, KIND, {"build_id": bid, **({"purpose": purpose} if purpose else {})})
         self.g.add_build(
             tx,
             {
@@ -103,10 +103,10 @@ class TagProjectionWorkflows:
         )
         return self.queue_frozen(tx, self.freeze(tx, pid, True, selection, data["confirm_partial"]))
 
-    def rebuild(self, tx, upgrade=False):
+    def rebuild(self, tx, upgrade=False, *, purpose=None):
         if upgrade or self.source_sets.current_format3(tx):
-            return self.source_sets.rebuild(tx)
-        return self.queue_frozen(tx, self.freeze(tx, self.g.active(tx)["profile_id"]))
+            return self.source_sets.rebuild(tx, purpose=purpose)
+        return self.queue_frozen(tx, self.freeze(tx, self.g.active(tx)["profile_id"]), purpose=purpose)
 
     def after_facts(self, tx):
         try:

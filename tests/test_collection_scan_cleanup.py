@@ -342,3 +342,49 @@ def test_missing_cleanup_retries_locked_cache_without_double_counting(container,
     assert retry.status_code == 200, retry.text
     assert retry.json()["released_bytes"] == size and retry.json()["pending_cache_files"] == 0
     assert not thumb.exists()
+
+
+
+def test_all_collection_cleanup_deduplicates_shared_assets(container, client, source, tmp_path):
+    copy = tmp_path / "bulk-shared"
+    copy.mkdir()
+    first, second = source / "blue.png", copy / "blue.png"
+    raw = first.read_bytes()
+    second.write_bytes(raw)
+    library = register(client, container, source, "bulk-a")
+    register(client, container, copy, "bulk-b")
+    with container.store.write() as tx:
+        asset, sha = tx.connection.execute(text("SELECT asset_id,sha256 FROM assets")).one()
+        tx.connection.execute(text("INSERT INTO people_scans VALUES(:a,'fixture')"), {"a": asset})
+    cache = container.assets.files.renditions
+    cache.generate(raw, sha, "fit1600", lambda: None)
+
+    def preview(kind):
+        response = client.post(cleanup_url("all", "preview"), json={"kind": kind})
+        assert response.status_code == 200, response.text
+        plan = response.json()
+        assert plan["collection_count"] == 2
+        return plan
+
+    def confirm(kind, plan=None):
+        plan = plan or preview(kind)
+        response = client.post(cleanup_url("all", "confirm"), json={"kind": kind, "preview": plan["preview"]},
+                               headers={"Idempotency-Key": "bulk-" + kind})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert client.post(cleanup_url(library, "preview"), json={"kind": "previews"}).json()["preview_entries"] == 0
+    prior = preview("previews")
+    assert prior["preview_entries"] == 1 and prior["shared_assets"] == 0
+    assert client.post(cleanup_url(library, "confirm"),
+                       json={"kind": "previews", "preview": prior["preview"]},
+                       headers={"Idempotency-Key": "wrong-bulk-scope"}).status_code == 409
+    assert confirm("previews", prior)["released_bytes"] == prior["preview_bytes"] > 0
+    assert confirm("people")["scanned_assets"] == 1
+    assert first.is_file() and second.is_file()
+    first.unlink()
+    assert preview("missing")["retired_assets"] == 0
+    second.unlink()
+    reply = confirm("missing")
+    assert reply["missing_files"] == 2 and reply["retired_assets"] == 1 and reply["removed_cache_files"] == 1
+    assert preview("missing")["missing_files"] == 0

@@ -58,6 +58,7 @@ ACTIONS = {
     "tags.source.state": "更新标签来源状态",
     "tags.source_set.register": "登记标签来源集合",
     "tags.projection.reclaim": "回收旧标签索引",
+    "tags.collection_cleanup": "清理标签预测",
     "people.scan": "扫描人物",
     "assets.rendition_prepare": "生成预览",
 }
@@ -129,7 +130,7 @@ def _checkpoint(raw):
     return value if isinstance(value, dict) else {}
 
 
-def _work_summary(action, state, data, *, source_batches=None, people_total=None):
+def _work_summary(action, state, data, *, source_batches=None, people_total=None, cleanup_index=False):
     phase = None
     if state == "PAUSED":
         phase = "标签扫描已暂停，等待恢复"
@@ -165,6 +166,9 @@ def _work_summary(action, state, data, *, source_batches=None, people_total=None
     elif action in {"workflows.tags.predict", "workflows.tags.legacy_import"} and state in {"SUCCEEDED", "PARTIAL"}:
         outcome = ("本次任务已更新标签搜索索引。" if data.get("search_updated") is True
                    else "预测记录已处理，搜索结果以已发布的标签索引为准。")
+    if cleanup_index:
+        outcome = ("已发布清理后的搜索索引。模型推理任务为 0。"
+                   if state == "SUCCEEDED" else "仅更新搜索索引。模型推理任务为 0。")
     return {"phase": phase, "progress": progress, "counts": counts, "outcome": outcome}
 
 
@@ -184,6 +188,7 @@ def register_system_logs(app, container):
                     SELECT j.job_id,j.kind,
                            CASE WHEN j.state='QUEUED' AND h.name IS NOT NULL THEN 'PAUSED' ELSE j.state END AS live_state,
                            j.created_at,j.updated_at,j.checkpoint_json,j.library_id,
+                           json_extract(j.payload_json,'$.purpose')='collection_tag_cleanup' AS cleanup_index,
                            CASE WHEN j.kind='people.scan' AND json_valid(j.payload_json)
                                 THEN json_array_length(j.payload_json,'$.assets') END AS people_total
                     FROM jobs j LEFT JOIN app_state h ON h.name='tag-scan-held:'||j.job_id
@@ -206,11 +211,12 @@ def register_system_logs(app, container):
             """)).scalar()
         items = [{
             "id": row["job_id"], "action": row["kind"],
-            "title": ACTIONS.get(row["kind"], "后台任务"), "state": row["live_state"],
+            "title": ("清理标签后的索引更新" if row["cleanup_index"] else ACTIONS.get(row["kind"], "后台任务")), "state": row["live_state"],
             "status": STATES[row["live_state"]], "collection": row["collection"],
             "created_at": row["created_at"], "updated_at": row["updated_at"],
             **_work_summary(row["kind"], row["live_state"], _checkpoint(row["checkpoint_json"]),
-                            source_batches=row["source_batches"], people_total=row["people_total"]),
+                            source_batches=row["source_batches"], people_total=row["people_total"],
+                            cleanup_index=row["cleanup_index"]),
         } for row in rows]
         return {"items": items, "totals": totals, "worker_online": container.store.worker_online(),
                 "tag_index": {"published_at": projection}}
@@ -236,8 +242,9 @@ def register_system_logs(app, container):
                            CASE WHEN kind='worker.state' THEN json_extract(data_json,'$.kind') ELSE kind END AS action,
                            entity_id, json_extract(data_json,'$.state') AS status,
                            json_extract(data_json,'$.code') AS error_code,
-                           CASE WHEN kind=:cleanup THEN data_json END AS cleanup,
-                           CASE WHEN kind=:cleanup AND json_extract(data_json,'$.state')='PARTIAL' THEN 'WARNING'
+                           CASE WHEN kind IN (:cleanup,'tags.collection_cleanup') THEN data_json END AS cleanup,
+                           CASE WHEN kind IN (:cleanup,'tags.collection_cleanup')
+                                     AND json_extract(data_json,'$.state')='PARTIAL' THEN 'WARNING'
                                 WHEN kind='worker.state' AND json_extract(data_json,'$.state')='FAILED' THEN 'ERROR'
                                 WHEN kind='worker.state' AND json_extract(data_json,'$.code')='SUPERSEDED' THEN 'INFO'
                                 WHEN kind='worker.state' AND json_extract(data_json,'$.state') IN ('PARTIAL','CANCELLED') THEN 'WARNING'
@@ -271,7 +278,8 @@ def register_system_logs(app, container):
                    "reasons": json.dumps(reason_codes), "cleanup": MISSING_CLEANUP}).mappings().all()
             job_ids = json.dumps(list({row["entity_id"] for row in rows[:limit]}))
             jobs = {row.job_id: row for row in tx.connection.execute(text("""
-                SELECT j.job_id,j.state,j.checkpoint_json,l.display_name AS collection
+                SELECT j.job_id,j.state,j.checkpoint_json,l.display_name AS collection,
+                       json_extract(j.payload_json,'$.purpose')='collection_tag_cleanup' AS cleanup_index
                 FROM jobs j LEFT JOIN libraries l USING(library_id)
                 WHERE j.job_id IN (SELECT value FROM json_each(:ids))
             """), {"ids": job_ids})}
@@ -290,14 +298,29 @@ def register_system_logs(app, container):
                     errors = [{"code": code, "message": REASONS.get(code, "请查看关联任务和错误码。")}]
                 job = jobs.get(r["entity_id"])
                 action = ACTIONS.get(r["action"], "后台任务" if job else MODULES[r["module"]] + "操作")
+                if job and job.cleanup_index:
+                    action = "清理标签后的索引更新"
                 status = "已被替代" if r["error_code"] == "SUPERSEDED" else STATES.get(r["status"])
                 title = f"{action} · {status}" if status else action
-                work = _work_summary(r["action"], r["status"], _checkpoint(job.checkpoint_json)) if (
-                    job and r["status"] == job.state and job.state in {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"}
+                work = _work_summary(r["action"], r["status"], _checkpoint(job.checkpoint_json),
+                                     cleanup_index=job.cleanup_index) if (
+                    job and ((r["status"] == job.state and job.state in {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"})
+                             or job.cleanup_index)
                 ) else {}
                 cleanup = _checkpoint(r["cleanup"])
                 collection = job.collection if job else cleanup.get("collection")
-                if cleanup:
+                if r["action"] == "tags.collection_cleanup":
+                    work = {
+                        "counts": [
+                            {"label": "清除当前预测的图片", "value": cleanup["tagged_assets"]},
+                            {"label": "保留历史预测", "value": cleanup["retained_results"]},
+                        ],
+                        "outcome": f"净释放 {cleanup['released_bytes']:,} 字节。模型推理任务为 0。"
+                                   + (f" 仍有 {cleanup['pending_reclaim_bytes']:,} 字节待回收。"
+                                      if cleanup["pending_reclaim_bytes"] else ""),
+                        "released_bytes": cleanup["released_bytes"],
+                    }
+                elif cleanup:
                     result = cleanup["result"]
                     work = {
                         "counts": [

@@ -362,13 +362,13 @@ class SourceSetWorkflows:
             cross_source_rules_configured=bool(groups),
         )
 
-    def queue(self, tx, frozen):
-        return self._queue(tx, frozen["source_set_id"], prepare_input(self.vision.root, frozen))
+    def queue(self, tx, frozen, *, purpose=None):
+        return self._queue(tx, frozen["source_set_id"], prepare_input(self.vision.root, frozen), purpose=purpose)
 
-    def _queue(self, tx, source_set_id, prepared):
+    def _queue(self, tx, source_set_id, prepared, *, purpose=None):
         payload, digest, pages, artifact = prepared
         bid = uid()
-        job = self.jobs.submit_tagging(tx, KIND, {"build_id": bid})
+        job = self.jobs.submit_tagging(tx, KIND, {"build_id": bid, **({"purpose": purpose} if purpose else {})})
         self.pub.add_build(
             tx,
             dict(
@@ -457,8 +457,8 @@ class SourceSetWorkflows:
         h = self.pub.projection_header(tx, p["projection_id"]) if p["projection_id"] else None
         return bool(h and h["format_version"] == 3)
 
-    def rebuild(self, tx):
-        return self.queue(tx, self.freeze(tx, self.tags.sources.pointer(tx)["source_set_id"]))
+    def rebuild(self, tx, *, purpose=None):
+        return self.queue(tx, self.freeze(tx, self.tags.sources.pointer(tx)["source_set_id"]), purpose=purpose)
 
     def summary(self, tx, bid):
         row = self.pub.build(tx, bid)

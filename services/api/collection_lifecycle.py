@@ -67,7 +67,7 @@ def register_collection_lifecycle(app, c, mutate, token):
         return hmac.new(token.encode(), data.encode(), hashlib.sha256).hexdigest()
 
     @app.post("/api/collections/{library_id}/storage/cleanup/preview")
-    def cleanup_preview(library_id: UUID, body: CleanupSelection):
+    def cleanup_preview(library_id: UUID | Literal["all"], body: CleanupSelection):
         with c.store.read() as tx:
             if body.kind == "missing":
                 view, fingerprint, *_ = plan_missing(c, tx, str(library_id))
@@ -78,7 +78,7 @@ def register_collection_lifecycle(app, c, mutate, token):
         return dict(view, preview=f"{expires}.{fingerprint}.{signed}")
 
     @app.post("/api/collections/{library_id}/storage/cleanup/confirm")
-    def cleanup_confirm(library_id: UUID, body: CleanupConfirmation, request: Request):
+    def cleanup_confirm(library_id: UUID | Literal["all"], body: CleanupConfirmation, request: Request):
         def action(tx):
             expires, fingerprint, signed = body.preview.split(".")
             expiry = int(expires)
@@ -105,8 +105,19 @@ def register_collection_lifecycle(app, c, mutate, token):
             released = reclaim_loose_predictions(c, files, sizes)
         except (OSError, PVIError):
             released = 0
-        return dict(result, released_bytes=max(0, released - added),
-                    pending_reclaim_bytes=max(0, sum((sizes or {}).values()) - released))
+        result = dict(result, released_bytes=max(0, released - added),
+                      pending_reclaim_bytes=max(0, sum((sizes or {}).values()) - released))
+        operation = result.pop("cleanup_operation", None)
+        if operation is not None:
+            with c.store.write() as tx:
+                if not c.store.audit_history(tx, operation, ["tags.collection_cleanup"]):
+                    c.store.audit(tx, "tags.collection_cleanup", operation, {
+                        "state": "SUCCEEDED" if not result["pending_reclaim_bytes"] else "PARTIAL",
+                        "collection": result["library"], "tagged_assets": result["tagged_assets"],
+                        "retained_results": result["retained_results"], "released_bytes": result["released_bytes"],
+                        "pending_reclaim_bytes": result["pending_reclaim_bytes"],
+                    })
+        return result
 
     def signature(selection, expiry, fingerprint):
         data = canonical([selection.model_dump(include=set(Selection.model_fields)), expiry, fingerprint])

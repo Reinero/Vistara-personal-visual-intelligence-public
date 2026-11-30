@@ -1822,3 +1822,41 @@ def test_incremental_reclaim_checkpoints_by_batch(dual, monkeypatch):
     assert result["reusable_pages"] == 0
     assert result["released_pages"] >= free
     assert calls[-3:] == [free - 128, free - 256, 0]
+
+
+
+def test_bulk_tag_cleanup_publishes_removals_without_model_jobs(dual):
+    from sqlalchemy import text
+
+    c, api, profiles, ids, _, _ = dual
+    predict(dual)
+    activate(dual)
+    payload = {"filter_query": "raw_tag:test_shape",
+               "prediction_scope": {"selection": "ALL_ACTIVE", "support": "ANY", "source_ids": []}}
+    assert post(api, "/api/browse/home", payload)["total_count"] == len(ids)
+    with c.store.read() as tx:
+        jobs_before = set(tx.connection.execute(text(
+            "SELECT job_id FROM jobs WHERE kind='workflows.tags.predict'"
+        )).scalars())
+
+    url = "/api/collections/all/storage/cleanup/"
+    planned = post(api, url + "preview", {"kind": "tags"})
+    assert planned["tagged_assets"] == len(ids)
+    result = post(api, url + "confirm", {"kind": "tags", "preview": planned["preview"]})
+    assert result["projection_job"]
+    drain(c)
+    assert post(api, "/api/browse/home", payload)["total_count"] == 0
+    with c.store.read() as tx:
+        job = c.jobs.get(tx, result["projection_job"])
+        assert job["state"] == "SUCCEEDED" and job["payload"]["purpose"] == "collection_tag_cleanup"
+        assert set(tx.connection.execute(text(
+            "SELECT job_id FROM jobs WHERE kind='workflows.tags.predict'"
+        )).scalars()) == jobs_before
+        assert all(not c.taggers.publication_outputs(tx, profile, []) for profile in profiles)
+    again = post(api, url + "preview", {"kind": "tags"})
+    assert again["tagged_assets"] == 0 and not again["index_pending"]
+    events = api.get("/api/system/logs", params={"module": "tags"}).json()["items"]
+    assert any(row["title"] == "清理标签后的索引更新 · 已完成" and "模型推理任务为 0" in row["outcome"]
+               for row in events)
+    assert any(row["title"] == "清理标签预测 · 已完成" and row["collection"] == "所有合集"
+               for row in events)

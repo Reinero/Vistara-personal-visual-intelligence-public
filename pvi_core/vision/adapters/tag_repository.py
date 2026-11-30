@@ -20,6 +20,11 @@ class TagVisionRecords:
             text("SELECT asset_id FROM assets WHERE sha256=:sha AND retired_at IS NULL"), {"sha": sha}
         ).scalar()
 
+    def collection_cleared_assets(self, tx):
+        return set(tx.connection.execute(text("""
+            SELECT substr(name,13) FROM app_state WHERE name GLOB 'tag-cleanup:*'
+        """)).scalars())
+
     def retired_assets(self, tx):
         return set(tx.connection.execute(text("SELECT asset_id FROM assets WHERE retired_at IS NOT NULL")).scalars())
 
