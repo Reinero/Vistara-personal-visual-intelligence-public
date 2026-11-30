@@ -73,11 +73,19 @@ def uses_people_order(filters):
     )
 
 
+class BrowseFolder(StrictModel):
+    library: str = Field(min_length=1, max_length=128)
+    directory: str = Field(default="", max_length=1024)
+
+    _directory = field_validator("directory")(relative_path)
+
+
 class BrowseFilters(StrictModel):
     people_group: str | None = Field(default=None, max_length=100)
     people_version: str | None = Field(default=None, max_length=64)
     library_ids: list[str] = Field(default_factory=list, max_length=50)
     directory: str | None = None
+    folder_scopes: list[BrowseFolder] = Field(default_factory=list, max_length=50)
     recursive: bool = True
     path_text: str = Field(default="", max_length=500)
     formats: list[RasterFormat] = Field(default_factory=list)

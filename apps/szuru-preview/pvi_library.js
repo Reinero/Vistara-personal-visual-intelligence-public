@@ -56,7 +56,8 @@ function returnFromDetail(parameters, assetId) {
         try {
             const people = parseRecord(parameters.people);
             if (!people) return false;
-            router.show(homeUrl({tab:"people", sort_keys:people.sort_keys, group_by:people.group_by}), {peopleBrowse: people, selectedAsset: assetId});
+            router.show(homeUrl({tab:"people", sort_keys:people.sort_keys, group_by:people.group_by,
+                terms:people.terms,source:people.source,mode:people.match}), {peopleBrowse: people, selectedAsset: assetId});
             return true;
         } catch (_) {
             return false;
@@ -143,12 +144,19 @@ function dateControls(host, start, end, onApply) {
     host.append(form);
 }
 
+function folderScopes(state) {
+    return state.folder_scopes&&state.folder_scopes.length ? state.folder_scopes :
+        state.library ? [{library: state.library, directory: state.directory || ""}] : [];
+}
+
 function folderPanel(host, state, go) {
     const error = element("p", "", {role: "status"});
     const form = element("form", "", {class: "pvi-lib-form"});
     const path = element("input", "", {placeholder: "例如 game/portraits", "aria-label": "相对路径"});
     const tree = element("div", "", {class: "pvi-folder-tree", "aria-label": "登记图库目录树"});
-    path.value = state.directory || "";
+    const scopes = folderScopes(state);
+    const single = scopes.length === 1 ? scopes[0] : null;
+    path.value = single ? single.directory : "";
     const search = element("form", "", {class: "pvi-lib-form"});
     const query = element("input", "", {placeholder: "搜索目录名", "aria-label": "搜索目录名"});
     const recursive = element("input", "", {type: "checkbox", "aria-label": "包含子目录"});
@@ -164,7 +172,22 @@ function folderPanel(host, state, go) {
     let serial = 0;
 
     function openFolder(library, directory) {
-        go({library, directory});
+        const selected = scopes.some(scope => scope.library === library && scope.directory === directory);
+        const next = scopes.filter(scope => {
+            if (scope.library !== library) return true;
+            if (selected) return scope.directory !== directory;
+            const child = directory && (!scope.directory || directory.startsWith(scope.directory + "/"));
+            return !child;
+        });
+        if (!selected) next.push({library, directory});
+        if (next.length > 50) { show(new Error("最多选择 50 个目录。")); return; }
+        go({library: null, directory: null, folder_scopes: next});
+    }
+    function labelFolder(lib, directory, label) {
+        const control = button(label, () => openFolder(lib.id, directory));
+        control.setAttribute("aria-pressed", String(scopes.some(scope =>
+            scope.library === lib.id && scope.directory === directory)));
+        return control;
     }
 
     async function populate(list, lib, directory, version, needle = "", cursor = "") {
@@ -172,7 +195,7 @@ function folderPanel(host, state, go) {
         if (version !== serial || !host.isConnected) return;
         for (const row of reply.items) {
             if (needle) {
-                list.append(button(row.relative_path, () => openFolder(lib.id, row.relative_path)));
+                list.append(labelFolder(lib, row.relative_path, row.relative_path));
             } else {
                 appendFolder(list, lib, row.relative_path, row.name, version);
             }
@@ -191,9 +214,8 @@ function folderPanel(host, state, go) {
         const node = element("div", "", {class: "pvi-folder-node"});
         const row = element("div", "", {class: "pvi-folder-row"});
         const children = element("div", "", {class: "pvi-folder-children", hidden: ""});
-        const label = button(name, () => openFolder(lib.id, directory));
+        const label = labelFolder(lib, directory, name);
         label.prepend(icon("folder-o"));
-        label.setAttribute("aria-pressed", String(state.library === lib.id && state.directory === directory));
         const toggle = button("›", expand, "展开目录 " + name);
         toggle.setAttribute("aria-expanded", "false");
         let loaded = false;
@@ -210,7 +232,8 @@ function folderPanel(host, state, go) {
         row.append(toggle, label);
         node.append(row, children);
         list.append(node);
-        if (state.library === lib.id && (!directory || (state.directory || "").startsWith(directory + "/"))) expand();
+        if (scopes.some(scope => scope.library === lib.id &&
+            (!directory || scope.directory === directory || scope.directory.startsWith(directory + "/")))) expand();
     }
 
     function drawTree() {
@@ -240,20 +263,23 @@ function folderPanel(host, state, go) {
         if (!host.isConnected) return;
         roots.push(...reply.items);
         if (!roots.length) return;
-        const library = select("路径所属图库", Object.fromEntries(roots.map(item => [item.id, item.name])), state.library);
+        const library = select("路径所属图库", Object.fromEntries(roots.map(item => [item.id, item.name])), single&&single.library);
         form.append(library.wrapper, path, element("button", "浏览", {type: "submit"}));
-        const selected = roots.find(item => item.id === state.library);
+        const selected = roots.find(item => single && item.id === single.library);
         if (selected) {
             const open = button("打开目录", async () => {
                 open.disabled = true;
-                try { await call("open_folder", selected.id, {directory: state.directory || ""}); }
+                try { await call("open_folder", selected.id, {directory: single.directory}); }
                 catch (error) { show(error); }
                 finally { open.disabled = false; }
             });
             open.prepend(icon("external-link"));
             options.insertBefore(open, pathDetails);
         }
-        form.addEventListener("submit", event => {event.preventDefault(); openFolder(library.input.value, path.value.trim());});
+        form.addEventListener("submit", event => {
+            event.preventDefault();
+            go({library: null, directory: null, folder_scopes: [{library: library.input.value, directory: path.value.trim()}]});
+        });
         drawTree();
     }).catch(show);
 }
@@ -510,7 +536,8 @@ function render(ctx) {
     if (anchor) state.offset = anchor.offset;
     let browseView = null;
     const go = (change, routeState) => router.show(homeUrl(Object.assign({}, state, {
-        offset: 0, browse_version: browseView && browseView.updating ? browseView.version : null,
+        offset: 0, browse_version: browseView && browseView.updating && !("folder_scopes" in change)
+            ? browseView.version : null,
     }, change)), routeState);
     topNavigation.activate("home");
     topNavigation.setTitle(state.tab === "tags" ? "标签" : state.tab === "mine" ? "我的" : "本地图库");
@@ -579,8 +606,19 @@ function render(ctx) {
     layout.append(panel, content);
     document.getElementById("content-holder").replaceChildren(layout);
     if (state.tab !== "mine") {
-        current.append(icon("folder-o"), location);
-        if (state.library) current.append(button("×", () => go({library: null, directory: null}), "移除目录范围"));
+        const scopes = folderScopes(state);
+        current.append(icon("folder-o"));
+        if (isTags) {
+            const picker = require("./pvi_album_scope.js").albumScope(null, element("p","",{role:"status"}), true, {
+                paths: scopes,
+                apply: folder_scopes => go({library: null, directory: null, folder_scopes}),
+            });
+            current.append(picker.host);
+            picker.load().catch(error => { status.textContent = error.message; });
+        } else current.append(location);
+        if (scopes.length) current.append(button("×", () => go({
+            library: null, directory: null, folder_scopes: [],
+        }), "移除目录范围"));
         if (state.start || state.unknown) {
             current.append(element("span", state.unknown ? "导入日期未知" : "导入日期 " + day(state.start) + " 至 " + dayBefore(state.before)));
             current.append(button("移除日期范围", () => go({start: null, before: null, unknown: false})));
@@ -954,7 +992,11 @@ function render(ctx) {
         restoring = Boolean(anchor);
         state.offset = reply.offset;
         browseView = reply.home_view;
-        if (reply.library_name) {
+        if (reply.folder_names && reply.folder_names.length) {
+            location.textContent = reply.folder_names.length === 1 ? reply.folder_names[0] :
+                "已选 " + reply.folder_names.length + " 个目录";
+            location.title = reply.folder_names.join("、");
+        } else if (reply.library_name) {
             location.textContent = reply.library_name + (state.directory ? " / " + state.directory : "");
             location.title = location.textContent + (state.recursive ? " · 包含子目录" : " · 仅当前目录");
         }

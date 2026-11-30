@@ -4,6 +4,7 @@ const {call}=require("./pvi_workstation.js");
 const uri=require("./util/uri.js");
 const {galleryControls,watchContinuation}=require("./vistara_gallery_controls.js");
 const {choose}=require("./pvi_people_import.js");
+const {installHomeSearch}=require("./pvi_home_search.js");
 
 function portrait(id){
     return element("img","",{src:"/api/pvi/portrait/"+id,alt:"",loading:"lazy"});
@@ -29,7 +30,8 @@ function render(layout,panel,expand,ctx,galleryState){
             if(state)show(state.groups.find(g=>g.key===selected));
         },resume);
     }
-    const ordered=()=>Boolean((galleryState.sort_keys||[]).length||
+    const filtered=()=>Boolean(galleryState.terms&&galleryState.terms!=="[]");
+    const ordered=()=>Boolean(filtered()||(galleryState.sort_keys||[]).length||
         galleryState.group_by&&galleryState.group_by!=="none");
 
     const wall=element("div","",{class:"people-wall",tabindex:"0","aria-label":"人脸墙"});
@@ -71,6 +73,17 @@ function render(layout,panel,expand,ctx,galleryState){
     const grain=element("label","聚类粒度 "),stepText=element("span");grain.append(stepText,level);
     const msg=e=>{status.textContent=e.message;};
     const restored=ctx.state.peopleBrowse||{};
+    const search=element("div","",{class:"pvi-library-search"});
+    const form=element("form","",{class:"pvi-lib-search"});
+    const draft=element("input","",{type:"text"});
+    const conditions=element("div","",{class:"pvi-library-result-bar"});
+    form.append(expand,draft,element("button","搜索",{type:"submit"}));
+    search.append(form,conditions);
+    installHomeSearch(search,form,draft,galleryState,change=>{
+        const peopleBrowse=Object.assign(browseState(),change,{match:change.mode,mode:appliedMode});
+        require("./router.js").show(require("./pvi_browse.js").homeUrl(
+            Object.assign({},galleryState,change,{offset:0})),{peopleBrowse});
+    },()=>null,conditions,null);
     let mode=/^(standard|hdb|step-\d+)$/.test(restored.mode)?restored.mode:"standard";
     let view=["faces","distribution"].includes(restored.view)?restored.view:"originals";
     let state,lastTree=mode==="hdb"?"standard":mode,selected=restored.group||null,sequence=0,timer;
@@ -273,7 +286,9 @@ function render(layout,panel,expand,ctx,galleryState){
         }
     });
     algo.input.value=mode==="hdb"?"hdb":"tree";
-    let picked=new Set(), anchor=null, menu=null, selectionEvents=null, pickViews=[], photoDrag=null;
+    let picked=new Set(), anchor=null, menu=null, selectionEvents=null, pickViews=[], photoGesture=null;
+    const dropTargets=new WeakMap();
+    let matchedAssets=null,filterKey="",filterRun=0;
     const paintPicks=()=>pickViews.forEach(fn=>fn());
     function contextMenu(event, opener, actions){
         if(event.type==="keydown" && event.key!=="ContextMenu" && !(event.shiftKey&&event.key==="F10"))return;
@@ -445,33 +460,18 @@ function render(layout,panel,expand,ctx,galleryState){
         if(!target)input.focus();
     }
     function groupDrop(node,group){
-        node.addEventListener("dragover",event=>{
-            if(!photoDrag)return;
-            event.preventDefault();
-            event.dataTransfer.dropEffect="move";
-            node.classList.add("is-drop-target");
-        });
-        node.addEventListener("dragleave",event=>{
-            if(!node.contains(event.relatedTarget))node.classList.remove("is-drop-target");
-        });
-        node.addEventListener("drop",event=>{
-            node.classList.remove("is-drop-target");
-            if(!photoDrag)return;
-            event.preventDefault();
-            const selection=photoDrag;
-            photoDrag=null;
-            organizePhotos(selection,group).catch(msg);
-        });
+        node.dataset.photoDropTarget="";
+        dropTargets.set(node,group);
     }
     function selectOriginals(photos, g){
         const selector="a[data-asset]";
-        const items=Array.from(photos.querySelectorAll(selector));
+        const tiles=()=>Array.from(photos.querySelectorAll(selector));
         const viewportNode=photos.closest(".people-photo-wall")||right;
         const on=(name,handler,capture=false)=>photos.addEventListener(name,handler,{capture,signal:selectionEvents.signal});
         const selectedCount=element("small","",{role:"status",class:"people-selection-count"});
         photos.before(selectedCount);
         pickViews.push(()=>{
-            for(const a of items)a.classList.toggle("is-picked",picked.has(a.dataset.asset));
+            for(const a of tiles())a.classList.toggle("is-picked",picked.has(a.dataset.asset));
             selectedCount.textContent=picked.size?"已选 "+picked.size+" 张":"单击勾选 · Shift 连选 · 双击看图";
         });
         const move=event=>{
@@ -482,7 +482,7 @@ function render(layout,panel,expand,ctx,galleryState){
             const selection=photoSelection(g);
             const actions=[["命名并保存人物组",()=>organizePhotos(selection).catch(msg)]];
             if(g&&g.saved&&g.name)actions.push(["按聚类组移动文件",()=>moveFiles(g,selection.assets).catch(msg)]);
-            contextMenu(event,a||items[0],actions);
+            contextMenu(event,a||tiles()[0],actions);
         };
         on("contextmenu",move);on("keydown",move);
         let drag=null, suppress=false;
@@ -494,6 +494,7 @@ function render(layout,panel,expand,ctx,galleryState){
             if(suppress||e.detail>1)return;
             const id=a.dataset.asset, key=e.ctrlKey||e.metaKey;
             if(e.shiftKey&&anchor){
+                const items=tiles();
                 const start=items.findIndex(item=>item.dataset.asset===anchor), end=items.indexOf(a);
                 if(!key)picked.clear();
                 for(const item of items.slice(Math.min(start,end),Math.max(start,end)+1))picked.add(item.dataset.asset);
@@ -508,25 +509,60 @@ function render(layout,panel,expand,ctx,galleryState){
             if(!a||event.shiftKey||event.ctrlKey||event.metaKey)return;
             event.preventDefault();a.click();
         });
-        on("dragstart",event=>{
-            const a=event.target.closest(selector);
-            if(!a||!event.dataTransfer)return;
-            if(!picked.has(a.dataset.asset)){picked=new Set([a.dataset.asset]);anchor=a.dataset.asset;paintPicks();}
-            photoDrag=photoSelection(g);
-            event.dataTransfer.setData("text/plain",picked.size+" 张原图");
-            event.dataTransfer.effectAllowed="move";
-        });
-        const clearPhotoDrag=()=>{
-            photoDrag=null;
-            for(const node of tree.querySelectorAll(".is-drop-target"))node.classList.remove("is-drop-target");
+        on("dragstart",event=>event.preventDefault());
+        const stopPhoto=event=>{
+            const gesture=photoGesture;
+            if(!gesture||(event&&gesture.id!==event.pointerId))return;
+            photoGesture=null;
+            if(gesture.target)gesture.target.classList.remove("is-drop-target");
+            if(gesture.badge)gesture.badge.remove();
+            if(gesture.selection){
+                suppress=true;
+                setTimeout(()=>{suppress=false;},0);
+            }
+            if((event&&event.type)==="pointerup"&&gesture.selection){
+                const target=targetAt(event);
+                if(target)organizePhotos(gesture.selection,dropTargets.get(target)).catch(msg);
+            }
         };
-        on("dragend",clearPhotoDrag);
-        selectionEvents.signal.addEventListener("abort",clearPhotoDrag,{once:true});
+        const targetAt=event=>{
+            const node=document.elementFromPoint(event.clientX,event.clientY);
+            return node&&node.closest("[data-photo-drop-target]");
+        };
+        on("lostpointercapture",stopPhoto);
+        selectionEvents.signal.addEventListener("abort",()=>stopPhoto(),{once:true});
         on("pointerdown",e=>{
-            if(e.button!==0||e.pointerType==="touch"||e.target.closest(selector))return;
+            if(e.button!==0||e.pointerType==="touch")return;
+            const tile=e.target.closest(selector);
+            if(tile){
+                photoGesture={id:e.pointerId,tile,x:e.clientX,y:e.clientY};
+                // Capture on the link so an ordinary click continues to target the image tile.
+                tile.setPointerCapture(e.pointerId);
+                return;
+            }
             drag={id:e.pointerId,x:e.clientX,y:e.clientY,base:e.ctrlKey?new Set(picked):new Set()};
         });
         on("pointermove",e=>{
+            const gesture=photoGesture;
+            if(gesture&&gesture.id===e.pointerId){
+                if(!(e.buttons&1)){stopPhoto(e);return;}
+                if(!gesture.selection){
+                    if(Math.hypot(e.clientX-gesture.x,e.clientY-gesture.y)<6)return;
+                    const asset=gesture.tile.dataset.asset;
+                    if(!picked.has(asset)){picked=new Set([asset]);anchor=asset;paintPicks();}
+                    gesture.selection=photoSelection(g);
+                    gesture.badge=element("div",picked.size+" 张原图",{class:"people-photo-drag-badge","aria-hidden":"true"});
+                    layout.append(gesture.badge);
+                }
+                Object.assign(gesture.badge.style,{left:e.clientX+"px",top:e.clientY+"px"});
+                const target=targetAt(e);
+                if(target!==gesture.target){
+                    if(gesture.target)gesture.target.classList.remove("is-drop-target");
+                    gesture.target=target;
+                    if(target)target.classList.add("is-drop-target");
+                }
+                return;
+            }
             if(!drag||drag.id!==e.pointerId||!(e.buttons&1))return;
             if(!drag.box&&Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<6)return;
             if(!drag.box){
@@ -539,7 +575,7 @@ function render(layout,panel,expand,ctx,galleryState){
             Object.assign(drag.box.style,{left:left+"px",top:top+"px",width:(rightEdge-left)+"px",height:(bottom-top)+"px"});
             picked=new Set(drag.base);
             const viewport=viewportNode.getBoundingClientRect();
-            for(const a of items){
+            for(const a of tiles()){
                 const b=a.getBoundingClientRect();
                 if(b.right>Math.max(left,viewport.left)&&b.left<Math.min(rightEdge,viewport.right)&&
                    b.bottom>Math.max(top,viewport.top)&&b.top<Math.min(bottom,viewport.bottom))picked.add(a.dataset.asset);
@@ -550,8 +586,8 @@ function render(layout,panel,expand,ctx,galleryState){
             if(drag&&drag.box){drag.box.remove();anchor=Array.from(picked)[0]||null;setTimeout(()=>{suppress=false;},0);}
             drag=null;
         }
-        on("pointerup",finish);
-        on("pointercancel",finish);
+        on("pointerup",event=>{stopPhoto(event);finish();});
+        on("pointercancel",event=>{stopPhoto(event);finish();});
         selectionEvents.signal.addEventListener("abort",finish,{once:true});
         paintPicks();
     }
@@ -559,6 +595,11 @@ function render(layout,panel,expand,ctx,galleryState){
         const request=++sequence,requestedMode=mode;
         const data=await get("pvi/people",{mode:requestedMode,group:selected||"",after:pageAfter,page_version:state?state.version:""});
         if(request!==sequence||!layout.isConnected)return;
+        if(photoGesture){
+            clearTimeout(timer);
+            timer=setTimeout(()=>{if(layout.isConnected)refresh(pageAfter).catch(msg);},800);
+            return;
+        }
         const prior=state&&state.faces;
         state=data;appliedMode=requestedMode;
         // A group selection never rebuilds the wall. Even a grain/algorithm request
@@ -671,18 +712,21 @@ function render(layout,panel,expand,ctx,galleryState){
         batchButton.disabled=Boolean(importing||running)||!data.pending.length;
     }
     function drawOrbits(selectedGroup){
-        const key=JSON.stringify([state.version,appliedMode,selectedGroup&&selectedGroup.key]);
+        const key=JSON.stringify([state.version,appliedMode,selectedGroup&&selectedGroup.key,filterKey]);
         if(key===orbitKey)return;
         const fragment=document.createDocumentFragment();
         for(const g of selectedGroup?[selectedGroup]:state.groups){
+            const count=matchedAssets?g.items.filter(id=>matchedAssets.has(assets.get(id))).length:g.items.length;
+            if(!count)continue;
             const plot=require("./pvi_people_orbits.js").pack(g);
             const card=element("section","",{class:"people-cluster","aria-label":title(g)});
-            const label=button(title(g)+" · "+g.items.length,()=>pick(selected===g.key?null:g));
+            const label=button(title(g)+" · "+count,()=>pick(selected===g.key?null:g));
             label.setAttribute("aria-pressed",String(selected===g.key));
             const viewport=element("div","",{class:"orbit-viewport"});
             const plane=element("div","",{class:"orbit-plane"});
             plane.style.width=plot.side+"px";
             for(const p of plot.points){
+                if(matchedAssets&&!matchedAssets.has(assets.get(p.id)))continue;
                 const rep=p.id===g.rep;
                 const tip=(rep?"代表头像":"距代表 "+p.d.toFixed(4))+" · "+p.id;
                 const b=button("",event=>{
@@ -700,11 +744,13 @@ function render(layout,panel,expand,ctx,galleryState){
             }
             viewport.append(plane);card.append(label,viewport);fragment.append(card);
         }
+        if(!fragment.childNodes.length)fragment.append(element("p","没有匹配的人脸。"));
         orbits.replaceChildren(fragment);orbits.scrollTop=0;orbitKey=key;orbits.dataset.mode=appliedMode;
     }
     function browseState(){
         return {view,mode:appliedMode,group:selected,
-            sort_keys:galleryState.sort_keys||[],group_by:galleryState.group_by||"none"};
+            sort_keys:galleryState.sort_keys||[],group_by:galleryState.group_by||"none",
+            terms:galleryState.terms,source:galleryState.source,match:galleryState.mode};
     }
     function imageLink(asset,attributes){
         const href=uri.formatClientLink("post",asset,{people:JSON.stringify(browseState())});
@@ -716,7 +762,7 @@ function render(layout,panel,expand,ctx,galleryState){
         return link;
     }
     function originalLink(asset,count){
-        const a=imageLink(asset,{"aria-label":"双击打开原图，含 "+count+" 个人物","draggable":"true"});
+        const a=imageLink(asset,{"aria-label":"双击打开原图，含 "+count+" 个人物","draggable":"false"});
         a.dataset.asset=asset;
         const image=element("img","",{src:"/media/"+asset+"/thumbnail",alt:"",loading:"lazy",draggable:"false"});
         a.classList.add("people-photo-tile");
@@ -812,7 +858,7 @@ function render(layout,panel,expand,ctx,galleryState){
                 heading.textContent=(g?title(g):"人物图库")+" · "+total+" 张原图";
                 hint.textContent=total?"":"暂无可浏览的人物原图。";
                 if(prepend)photoWall.scrollTop+=photoWall.scrollHeight-oldHeight;
-                enableSelection(grid,g);
+                if(!photoGesture)enableSelection(grid,g);
                 if(initial)focusOriginal(grid);
                 sentinel.onclick=()=>load(next);
                 arm();
@@ -828,6 +874,20 @@ function render(layout,panel,expand,ctx,galleryState){
         }
         load(0,false,true);
     }
+    async function filterFaces(key){
+        const request=++filterRun;
+        try{
+            const all=Array.from(new Set(assets.values())), matches=new Set();
+            for(let i=0;i<all.length;i+=96){
+                const page=await get("pvi/people-ordered",{state:JSON.stringify(browseState()),
+                    match_assets:all.slice(i,i+96).join(",")});
+                if(!layout.isConnected||request!==filterRun)return;
+                for(const asset of page.assets)matches.add(asset);
+            }
+            matchedAssets=matches;filterKey=key;
+            show(state.groups.find(group=>group.key===selected));
+        }catch(error){if(request===filterRun)msg(error);}
+    }
     function show(g){
         if(selectionEvents)selectionEvents.abort();
         pickViews=[];
@@ -838,7 +898,12 @@ function render(layout,panel,expand,ctx,galleryState){
         const browsing=view==="originals";
         if(!browsing&&ordered())photoKey="";
         const faceScope=view==="faces"&&g&&!g.saved?new Set(g.items):null;
-        for(const [id,tile] of nodes)tile.hidden=Boolean(faceScope&&!faceScope.has(id));
+        const key=filtered()&&!browsing?JSON.stringify([state.version,after,Array.from(assets.keys())]):"";
+        const waiting=Boolean(key&&key!==filterKey);
+        if(waiting)filterFaces(key);
+        if(!key){matchedAssets=null;filterKey="";++filterRun;}
+        for(const [id,tile] of nodes)tile.hidden=waiting||Boolean(
+            (faceScope&&!faceScope.has(id))||(matchedAssets&&!matchedAssets.has(assets.get(id))));
         layout.classList.toggle("people-show-inspector",!browsing);
         photoControls.hidden=!browsing;photoWall.hidden=!browsing;wall.hidden=view!=="faces";orbits.hidden=!distribution;
         right.hidden=browsing;
@@ -847,7 +912,10 @@ function render(layout,panel,expand,ctx,galleryState){
         showFaces.setAttribute("aria-pressed",String(view==="faces"));
         display.setAttribute("aria-pressed",String(distribution));
         display.hidden=Boolean(state.indexed_page);
-        if(distribution)drawOrbits(g);
+        if(distribution){
+            if(waiting){orbits.replaceChildren(element("p","正在筛选…"));orbitKey="";}
+            else drawOrbits(g);
+        }
         saveSelected.hidden=!g;
         const saveLabel=g&&g.saved?"修改组名":"命名并保存";
         saveSelected.textContent=saveLabel;
@@ -855,11 +923,13 @@ function render(layout,panel,expand,ctx,galleryState){
         saveSelected.title=saveLabel;
         if(!hoverCard.hidden&&(!hoverAnchor||!hoverAnchor.isConnected||hoverAnchor.hidden
             ||(orbits.contains(hoverAnchor)?orbits.hidden:wall.hidden)))hideHover(true);
-        const counts=assetCounts(g?g.items:assets.keys());
+        const displayed=Array.from(distribution&&g?g.items:faceScope||assets.keys())
+            .filter(id=>!waiting&&(!matchedAssets||matchedAssets.has(assets.get(id))));
+        const counts=assetCounts(browsing&&g?g.items:displayed);
         heading.textContent=browsing
             ? (g?title(g):"人物图库")+" · "+counts.size+" 张原图"
-            : distribution ? (g?title(g)+" · ":"")+"聚类分布 · "+(g?g.items.length:state.faces.length)+" 张人脸"
-                : (faceScope?title(g):"人脸视图")+" · "+(faceScope?faceScope.size:state.faces.length)+" 张人脸";
+            : (distribution?(g?title(g)+" · ":"")+"聚类分布":faceScope?title(g):"人脸视图")
+                +" · "+(waiting?"正在筛选…":displayed.length+" 张人脸");
         if(browsing&&ordered()){
             orderedOriginals(g,counts);
             return;
@@ -909,14 +979,17 @@ function render(layout,panel,expand,ctx,galleryState){
             right.append(element("p","选择左栏的人物组，查看成员原图。"));
             return;
         }
-        right.append(element("p",g.items.length+" 个人物 · "+counts.size+" 张原图"));
+        const groupFaces=g.items.filter(id=>!waiting&&(!matchedAssets||matchedAssets.has(assets.get(id))));
+        const originals=assetCounts(groupFaces);
+        right.append(element("p",groupFaces.length+" 个人物 · "+originals.size+" 张原图"));
         const photos=element("div","",{class:"people-originals"});
-        for(const [asset,count] of counts)photos.append(originalLink(asset,count));
+        for(const [asset,count] of originals)photos.append(originalLink(asset,count));
         right.append(photos);
         enableSelection(photos,g);
-        focusOriginal(photos);
+        if(!waiting)focusOriginal(photos);
     }
     function enableSelection(photos,g){
+        if(!photos||photoGesture)return;
         const visible=new Set(Array.from(photos.querySelectorAll("a[data-asset]"),node=>node.dataset.asset));
         if(!visible.size)return;
         if(selectionEvents)selectionEvents.abort();
@@ -1219,7 +1292,7 @@ function render(layout,panel,expand,ctx,galleryState){
     scanPanel.append(element("summary","扫描人脸"),scopeTab,configTab,albums.host,config,scan);
     albums.load().catch(msg);
     controls.append(algo.wrapper,grain,scanPanel);panel.append(tree,controls);
-    header.append(expand,heading,showPhotos,showFaces,display,saveSelected,photoControls,add,batchButton,undo);center.append(header,status,pager,photoWall,wall,orbits);
+    header.append(expand,heading,showPhotos,showFaces,display,saveSelected,photoControls,add,batchButton,undo);center.append(search,header,status,pager,photoWall,wall,orbits);
     layout.append(panel,center,right,dialog,hoverCard,groupSuggestions);
     document.getElementById("content-holder").replaceChildren(layout);
     installOrder();

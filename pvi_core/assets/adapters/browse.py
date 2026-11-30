@@ -98,6 +98,17 @@ class CatalogBrowse:
             if not body["recursive"]:
                 directory_where.append(f"instr(substr({path},length(:prefix)+1),'/')=0")
         where.extend(directory_where)
+        if body.get("folder_scopes"):
+            scopes = [[row["library"], self.prefix(tx, row["library"], row["directory"])]
+                      for row in body["folder_scopes"]]
+            args["folder_scopes"] = json.dumps(scopes)
+            suffix = "" if body["recursive"] else f" AND instr(substr({path},length(s.prefix)+1),'/')=0"
+            where.append(f"""EXISTS (
+                SELECT 1 FROM (SELECT json_extract(value,'$[0]') AS library_id,
+                                     json_extract(value,'$[1]') AS prefix
+                              FROM json_each(:folder_scopes)) s
+                WHERE s.library_id=l.library_id AND substr({path},1,length(s.prefix))=s.prefix{suffix}
+            )""")
         if body["path_text"]:
             where.append(f"instr(pvi_casefold({path}),pvi_casefold(:query))>0")
             args["query"] = body["path_text"]

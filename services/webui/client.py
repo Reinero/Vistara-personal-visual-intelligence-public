@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from pvi_core.assets.raster import MIME, RasterFormat
-from pvi_core.assets.query_types import BrowseSortKey, CatalogClause, GalleryGroup
+from pvi_core.assets.query_types import BrowseFolder, BrowseSortKey, CatalogClause, GalleryGroup
 from pvi_core.kernel.navigation import MAX_CATALOG_OFFSET
 from pvi_core.kernel.types import PVIError
 
@@ -106,6 +106,7 @@ class HomeState(BaseModel, extra="forbid"):
     min_bytes: int | None = Field(default=None, ge=0)
     library: str | None = None
     directory: str | None = Field(default=None, max_length=1024)
+    folder_scopes: list[BrowseFolder] = Field(default_factory=list, max_length=50)
     recursive: bool = True
     source: Source = "any"
     terms: str = ""
@@ -472,16 +473,17 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         }
 
     def home_rule(state):
-        filters = catalog_filters()
-        if state.library is not None and state.library not in libraries():
-            raise PreviewError(404, "图库未启用。")
+        available = libraries()
+        requested = [state.library] if state.library else sorted({item.library for item in state.folder_scopes})
+        if any(identity not in available for identity in requested):
+            raise PreviewError(404, "所选合集未启用。")
         scoped = {
-            **filters,
             "sort": state.order if state.order != "tags" else "imported_desc",
             "sort_keys": state.sort_keys or (["tags_asc"] if state.order == "tags" and state.group_by != "none" else []),
             "group_by": state.group_by,
-            "library_ids": [state.library] if state.library else filters["library_ids"],
+            "library_ids": requested or (list(available) if len(available) <= 50 else []),
             "directory": state.directory,
+            "folder_scopes": [item.model_dump() for item in state.folder_scopes],
             "formats": [state.file_format] if state.file_format else [],
             "min_width": state.min_width,
             "min_bytes": state.min_bytes,
@@ -565,8 +567,12 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
 
     def people_gallery(selection, **position):
         try:
+            if not isinstance(selection, dict):
+                raise ValueError("invalid selection")
             scope = HomeState.model_validate({
-                "sort_keys": selection.get("sort_keys"), "group_by": selection.get("group_by", "none"),
+                **{key: selection[key] for key in ("sort_keys", "group_by", "terms", "source")
+                   if key in selection},
+                "mode": selection.get("match", "AND"),
             })
             keys = scope.sort_keys or []
             if len({key.rsplit("_", 1)[0] for key in keys}) != len(keys):
@@ -575,17 +581,25 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         except (ValueError, AttributeError):
             raise PreviewError(422, "人物浏览参数无效。") from None
         return pvi.read("/api/browse/gallery-scope", {
-            "area": "people", "filters": gallery_filters(scope),
+            "area": "people", **home_rule(scope),
             "mode": mode, "group": group, "limit": PAGE_SIZE, **position,
         })
 
     @app.get("/api/pvi/people-ordered")
-    def people_ordered(state: str = Query(max_length=512), offset: int = Query(0, ge=0),
-                       resume: UUID | None = None):
+    def people_ordered(state: str = Query(max_length=16000), offset: int = Query(0, ge=0),
+                       resume: UUID | None = None, match_assets: str | None = Query(None, max_length=3551)):
         try:
             selection = json.loads(state)
         except ValueError:
             raise PreviewError(422, "人物浏览参数无效。") from None
+        if match_assets is not None:
+            try:
+                assets = [str(UUID(value)) for value in match_assets.split(",") if value]
+                if len(assets) > 96:
+                    raise ValueError("too many assets")
+            except ValueError:
+                raise PreviewError(422, "图片筛选参数无效。") from None
+            return people_gallery(selection, match_assets=assets)
         page = people_gallery(selection, offset=offset, resume=str(resume) if resume else None)
         return {
             "items": [post_record(row) | {"faceCount": row["face_count"]} for row in page["items"]],
@@ -605,12 +619,17 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 if expected:
                     target += "&" + urlencode({"view": expected})
                 page = pvi.read(target, {**rule, "limit": PAGE_SIZE, "page_offset": current.offset})
+            names = libraries() if current.library or current.folder_scopes else {}
             return {
                 "offset": page["page_offset"],
                 "total_count": page["total_count"],
                 "limit": PAGE_SIZE,
                 "unknown": page.get("query_unknown_count", 0),
-                "library_name": libraries().get(current.library) if current.library else None,
+                "library_name": names.get(current.library),
+                "folder_names": [
+                    names.get(item.library, item.library) + (" / " + item.directory if item.directory else "")
+                    for item in current.folder_scopes
+                ],
                 "items": [post_record(row) for row in page["items"]],
                 "home_view": page.get("home_view"),
             }
@@ -722,7 +741,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         terms: str = "",
         mode: Literal["AND", "OR"] = "AND",
         home: str = "",
-        people: str = Query("", max_length=512),
+        people: str = Query("", max_length=16000),
         sort: PostSort = "imported_desc",
     ):
         state = home_state(home) if home else None
@@ -732,7 +751,11 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 params = {"mode": selection.get("mode") or "standard", "group": selection.get("group") or ""}
             except (ValueError, AttributeError):
                 raise PreviewError(422, "人物浏览参数无效。") from None
-            if selection.get("view") == "originals" and (selection.get("sort_keys") or selection.get("group_by", "none") != "none"):
+            filtered = selection.get("terms") not in (None, "", "[]")
+            sorted_originals = selection.get("view") == "originals" and (
+                selection.get("sort_keys") or selection.get("group_by", "none") != "none"
+            )
+            if filtered or sorted_originals:
                 return detail_around(people_gallery(selection, anchor=str(aid)))
             return detail_around(pvi.read(f"/api/people/around/{aid}?" + urlencode(params)))
         if state and state.tab == "mine":

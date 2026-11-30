@@ -8,19 +8,18 @@ from uuid import UUID
 from pydantic import Field
 from sqlalchemy import text
 
-from pvi_core.assets.query_types import BrowseFilters
+from pvi_core.workflows.catalog_query_types import CatalogRule
 from pvi_core.kernel.navigation import clamped_page_offset, film_neighbors, film_window
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.time_bounds import utc_nanoseconds
 from pvi_core.kernel.types import PVIError
 from pvi_core.people.catalog import Catalog, VISIBLE
-from pvi_core.platform.config import StrictModel
 from pvi_core.workflows.catalog_query import CatalogQuery
 
 
-class GalleryScope(StrictModel):
+class GalleryScope(CatalogRule):
     area: Literal["people", "mine"]
-    filters: BrowseFilters
+    match_assets: list[UUID] | None = Field(default=None, max_length=96)
     mode: str = "standard"
     group: str = Field(default="", max_length=128)
     view: Literal["favorites", "rated", "history"] = "favorites"
@@ -80,6 +79,15 @@ def register_gallery_scope(app, c):
     def read(body: GalleryScope):
         require(body.offset % body.limit == 0, "INVALID_PAGE_OFFSET", status=422)
         with c.store.read() as tx:
+            rule = body.model_dump(
+                mode="json", include=set(CatalogRule.model_fields)
+            ) | {"limit": body.limit}
+            if body.area == "people" and body.match_assets is not None:
+                if not body.match_assets:
+                    return {"assets": []}
+                rule["filters"]["gallery_assets"] = list(dict.fromkeys(map(str, body.match_assets)))
+                matched = query.execute(tx, rule | {"limit": 96})
+                return {"assets": [row["asset_id"] for row in matched["items"]]}
             extra = {}
             if body.area == "people":
                 items = people_rows(tx, body.mode, body.group)
@@ -89,8 +97,7 @@ def register_gallery_scope(app, c):
             records = defaultdict(list)
             for item in items:
                 records[item["asset_id"]].append(item)
-            filters = body.filters.model_dump(mode="json") | {"gallery_assets": list(records)}
-            rule = {"filters": filters, "limit": body.limit}
+            rule["filters"]["gallery_assets"] = list(records)
 
             def window(asset):
                 if str(asset) not in records:

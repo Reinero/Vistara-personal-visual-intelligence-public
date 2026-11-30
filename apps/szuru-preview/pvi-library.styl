@@ -1181,6 +1181,28 @@ body.darktheme
     display: block
     margin: .4rem 0
 
+.people-photo-tile
+    cursor: grab
+
+.people-photo-drag-badge
+    position: fixed
+    pointer-events: none
+    z-index: 35
+    margin: 12px
+    padding: .3rem .6rem
+    border-radius: .4rem
+    background: var(--bg-elevated, Canvas)
+    color: var(--text-primary, CanvasText)
+    box-shadow: var(--shadow-popover, 0 2px 8px #0005)
+
+.pvi-library-scope .pvi-album-scope
+    margin: 0
+    .album-trigger:after
+        margin-inline-start: .35rem
+
+.people-layout .people-center > .pvi-library-search
+    flex: none
+
 .people-tree button.is-drop-target
     outline: 2px solid var(--accent, #1885c5)
     background: var(--bg-active, #1885c544)
