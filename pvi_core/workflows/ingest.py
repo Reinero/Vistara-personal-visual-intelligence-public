@@ -76,7 +76,7 @@ class LibraryWorkflows:
         return self.assets.set_enabled(tx, library_id, enabled, revision)
 
     def compact_import_thumbnails(self, job, counts, stopping):
-        from pvi_core.platform.adapters.prediction_maintenance import compact_thumbnails
+        from pvi_core.platform.public import compact_ingest_thumbnails
 
         identity, token = job["job_id"], job["lease_token"]
 
@@ -92,7 +92,7 @@ class LibraryWorkflows:
         options = {"job_id": identity, "keep_going": keep_going}
         if job["retry_of"] and not job["payload"].get("retry_compaction"):
             options["retry_parent"] = job["retry_of"]
-        result = compact_thumbnails(self.store, self.store.path.parent.parent, **options)
+        result = compact_ingest_thumbnails(self.store, self.store.path.parent.parent, **options)
         if stopping.is_set():
             return
         with self.store.write() as tx:

@@ -35,3 +35,10 @@ class Store(Protocol):
         payload: dict,
         authorize: Callable[[Transaction], Any] | None = None,
     ) -> tuple[int, Any] | None: ...
+
+
+
+def compact_ingest_thumbnails(store, data_dir, **options):
+    from pvi_core.platform.adapters.prediction_maintenance import compact_thumbnails
+
+    return compact_thumbnails(store, data_dir, **options)

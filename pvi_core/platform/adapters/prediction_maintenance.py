@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 from pvi_core.kernel.types import PVIError, uid
 from pvi_core.platform.file_safety import directory_guard, has_link
-from pvi_core.vision.adapters.prediction_pack import PACK_ROOT, PredictionPackReaders, build_pack, read_frame
+from pvi_core.vision.prediction_storage import PACK_ROOT, PredictionPackReaders, build_pack, read_frame
 
 LOOSE = "output_ref IN ('tag-predictions/'||checksum||'.json', 'tag-predictions/'||checksum||'.json.zst')"
 

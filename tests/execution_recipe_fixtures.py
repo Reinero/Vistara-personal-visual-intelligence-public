@@ -32,6 +32,15 @@ def revert_fixture_prediction_table(store, ddl=None):
     if ddl is None:
         with TemporaryDirectory() as root:
             ddl = legacy_schema(Path(root))
+    # Use the released down-conversion for persisted checkpoint manifests.
+    # The subsequent synthetic rewrite models an installation predating the page pool.
+    config = Config()
+    config.set_main_option("script_location", str(WORKSPACE / "migrations"))
+    with store.engine.connect() as connection:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0036_source_input_page_pool")
+        connection.commit()
     store.engine.dispose()
     with closing(sqlite3.connect(store.path)) as db, db:
         db.execute("PRAGMA foreign_keys=OFF")

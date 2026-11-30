@@ -19,21 +19,21 @@ from pvi_core.people.ann import ROOT as PEOPLE_ANN_ROOT
 from pvi_core.people.ann import artifact_paths as people_ann_artifact_paths
 from pvi_core.platform.adapters.mixed_album_backup import requires_mixed_album_reader
 from pvi_core.platform.file_safety import directory_guard, has_link
-from pvi_core.taxonomy.adapters.source_page_storage import (
+from pvi_core.taxonomy import source_storage as source_checkpoints
+from pvi_core.taxonomy.source_storage import (
     INLINE_PAGE_SQL,
     POOL_TRIGGERS,
     SHARED_PAGE_CODEC,
     SHARED_PAGE_REVISION,
     SHARED_PAGE_SQL,
 )
-from pvi_core.taxonomy.adapters import source_checkpoints
 from pvi_core.taxonomy.source_input_artifact import ARTIFACT as SOURCE_INPUT_ARTIFACT
 from pvi_core.taxonomy.source_input_artifact import ROOT as SOURCE_INPUT_ROOT
 from pvi_core.taxonomy.source_input_artifact import read_pages as read_source_input_pages
 from pvi_core.taxonomy.source_input_artifact import reference as source_input_reference
 from pvi_core.taxonomy.tag_index_storage import POSTINGS_FILE, ROOT as SOURCE_POSTINGS_ROOT
 from pvi_core.taxonomy.tag_index_storage import reference as source_postings_reference
-from pvi_core.vision.adapters.prediction_pack import FRAME_REF, PACK_MEMBER, PACK_ROOT, PredictionPackReaders, read_frame
+from pvi_core.vision.prediction_storage import FRAME_REF, PACK_MEMBER, PACK_ROOT, PredictionPackReaders, read_frame
 
 
 def _maintenance_path(value):

@@ -11,7 +11,7 @@ from sqlalchemy import text
 
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.file_safety import has_link
-from pvi_core.vision.adapters.prediction_pack import PACK_REF, PACK_ROOT, PredictionPack
+from pvi_core.vision.prediction_storage import PACK_REF, PACK_ROOT, PredictionPack
 
 _DIGEST = r"[a-f0-9]{64}"
 _THUMBNAIL = re.compile(rf"thumb-v1-[0-9]{{2,4}}/{_DIGEST}\.(?:png|webp)")
