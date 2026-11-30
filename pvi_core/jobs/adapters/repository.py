@@ -14,10 +14,21 @@ TERMINAL = {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"}
 class SQLJobs:
     def scan_requests(self, tx):
         ids = tx.connection.execute(text("""
-            SELECT j.job_id FROM jobs j JOIN ingest_preparations p ON p.job_id=j.job_id
-            WHERE j.kind='assets.scope_prepare' AND p.accepted_batch_id IS NULL
-              AND CASE WHEN json_valid(j.payload_json) THEN json_type(j.payload_json,'$.tag_context') END='object'
-            ORDER BY CASE WHEN j.state IN ('RUNNING','QUEUED') THEN 0 ELSE 1 END, j.created_at DESC
+            WITH attempts AS (
+                SELECT j.job_id, j.state, j.created_at, p.accepted_batch_id,
+                       row_number() OVER (
+                           PARTITION BY p.library_id, p.selection_json,
+                                        json_extract(j.payload_json, '$.tag_context.review_sources'),
+                                        json_extract(j.payload_json, '$.tag_context.members')
+                           ORDER BY j.created_at DESC, j.rowid DESC
+                       ) AS latest
+                FROM jobs j JOIN ingest_preparations p ON p.job_id=j.job_id
+                WHERE j.kind='assets.scope_prepare'
+                  AND CASE WHEN json_valid(j.payload_json) THEN json_type(j.payload_json,'$.tag_context') END='object'
+            )
+            SELECT job_id FROM attempts
+            WHERE accepted_batch_id IS NULL AND (latest=1 OR state IN ('RUNNING','QUEUED'))
+            ORDER BY CASE WHEN state IN ('RUNNING','QUEUED') THEN 0 ELSE 1 END, created_at DESC
             LIMIT 50
         """)).scalars()
         return [self.get(tx, identity) for identity in ids]
