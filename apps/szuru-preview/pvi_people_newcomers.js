@@ -1,6 +1,7 @@
 "use strict";
 const {element,button}=require("./pvi_browse.js");
 const {call}=require("./pvi_workstation.js");
+const {prepare,release}=require("./pvi_detail_preview.js");
 
 function groupName(group){
     return group.name||"匿名组 "+group.key.slice(0,8);
@@ -29,6 +30,7 @@ function openNewcomers(host, portrait, onCommit){
     let scope="batch", rows=[], groups=new Map(), anchor=null, cursor=null, version="", batchId="", request=0;
     let visibleLimit=72;
     let busy=false, writing=false, conflict=false, operation=null, keyBody="";
+    let pictureRequest=null,picture=null;
     const batch=button("本批新人",()=>changeScope("batch"));
     const all=button("全部未整理",()=>changeScope("all"));
     scopes.append(batch,all);
@@ -36,7 +38,8 @@ function openNewcomers(host, portrait, onCommit){
     footer.append(note,more,recheck,check,done);
     dialog.append(header,board,footer);
     host.append(dialog,child);
-    dialog.addEventListener("close",()=>{++request;keys.abort();dialog.remove();child.remove();});
+    dialog.addEventListener("close",()=>{++request;keys.abort();clearPicture();dialog.remove();child.remove();});
+    child.addEventListener("close",()=>{if(!child.open)clearPicture();});
     for(const box of [dialog,child])box.addEventListener("cancel",event=>{
         if(writing)event.preventDefault();
     });
@@ -125,14 +128,39 @@ function openNewcomers(host, portrait, onCommit){
         }
         paint();
     }
-    function openOriginal(row,back=()=>child.close()){
-        const image=element("img","",{class:"newcomer-original",src:"/media/"+row.asset+"/original",alt:"原图"});
-        image.addEventListener("error",()=>{
-            child.append(element("p","原图当前不可读取。",{role:"alert"}));
-        },{once:true});
-        showChild("查看原图 · "+row.name,image,button("返回",back));
+    function clearPicture(){
+        if(pictureRequest){pictureRequest.abort.abort();pictureRequest=null;}
+        if(picture){release(picture);picture=null;}
+    }
+    function openPicture(row,back=()=>child.close()){
+        const host=element("div");
+        const status=element("p","正在加载图片…",{role:"status"});
+        showChild("查看图片 · "+row.name,host,status,button("返回",back));
+        const pending=prepare(row.asset);
+        pictureRequest=pending;
+        pending.promise.then(image=>{
+            if(pictureRequest!==pending||!child.open||!host.isConnected){release(image);return;}
+            picture=image;
+            image.className="newcomer-picture";
+            image.alt=row.name||"图片";
+            host.append(image);
+            status.hidden=true;
+        },()=>{
+            if(pictureRequest!==pending||!child.open||!host.isConnected)return;
+            const thumbnail=element("img","",{class:"newcomer-picture",alt:row.name||"图片缩略图"});
+            thumbnail.addEventListener("load",()=>{
+                status.textContent="适屏预览暂不可用，已显示缩略图。";
+            },{once:true});
+            thumbnail.addEventListener("error",()=>{
+                thumbnail.remove();
+                status.textContent="图片暂不可用。";
+            },{once:true});
+            thumbnail.src="/media/"+encodeURIComponent(row.asset)+"/thumbnail";
+            host.append(thumbnail);
+        });
     }
     function showChild(title,...content){
+        clearPicture();
         child.setAttribute("aria-label",title);
         child.replaceChildren(element("h2",title),...content);
         if(!child.open)child.showModal();
@@ -158,7 +186,7 @@ function openNewcomers(host, portrait, onCommit){
             columns.append(column);
         }
         showChild("比较候选 · "+row.name,columns,
-            button("查看原图",()=>openOriginal(row,()=>compare(row))),button("返回",()=>child.close()));
+            button("查看图片",()=>openPicture(row,()=>compare(row))),button("返回",()=>child.close()));
     }
     function chose(row){
         const input=element("input","",{type:"search",placeholder:"搜索已保存人物组","aria-label":"搜索目标人物组"});
@@ -208,7 +236,7 @@ function openNewcomers(host, portrait, onCommit){
         if(row.status==="compare"&&!row.candidates.length)evidence.append(element("small","候选覆盖有限，请手动比较。"));
         card.append(pick,target,evidence);
         if(row.candidates.length)card.append(button("比较候选",()=>compare(row)));
-        card.append(button("改目标组",()=>chose(row)),button("查看原图",()=>openOriginal(row)));
+        card.append(button("改目标组",()=>chose(row)),button("查看图片",()=>openPicture(row)));
         return card;
     }
     function render(){
