@@ -21,6 +21,7 @@ class Command(BaseModel, extra="forbid"):
 
 ROUTES = {
     "system_logs": ("GET", "/api/system/logs"),
+    "system_activity": ("GET", "/api/system/activity"),
     "collection": ("WRITE", "/api/collections/local"),
     "collection_preview": ("POST", "/api/collections/lifecycle/preview"),
     "collection_confirm": ("WRITE", "/api/collections/lifecycle/confirm"),

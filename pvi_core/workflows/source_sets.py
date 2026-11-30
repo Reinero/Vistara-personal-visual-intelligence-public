@@ -798,6 +798,12 @@ class SourceSetWorkflows:
             require(f["build_version"] in {BUILD, INIT_VERSION}, "HANDLER_UNAVAILABLE")
             guard()
             data = self.compute(job, f, row, guard)
+            with self.store.write() as tx:
+                state = self.jobs.guard(tx, jid, token)
+                self.jobs.checkpoint(tx, jid, token, {
+                    **state["checkpoint"], "processed": len(f["assets"]),
+                    "total": len(f["assets"]), "stage": "VERIFY_INDEX",
+                })
             with self.store.read() as tx:
                 verified = self.pub.verify_chunks(tx, f, data, guard, bid)
                 verified = self._stage_search_postings(tx, f, data, verified, guard)

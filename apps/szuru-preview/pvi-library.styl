@@ -1455,3 +1455,64 @@ body.darktheme
             figure
                 margin: 0
                 text-align: center
+
+
+.vistara-logs
+    .pvi-system-activity
+        padding: 1rem
+        margin-bottom: 1.5rem
+        border: 1px solid var(--border-default, #8885)
+        border-radius: .65rem
+        background: var(--bg-surface, Canvas)
+    .pvi-system-activity-header, .pvi-system-task-title, .pvi-system-task-bottom, .pvi-system-log-title
+        display: flex
+        flex-wrap: wrap
+        align-items: center
+        gap: .45rem .85rem
+    .pvi-system-activity-header, .pvi-system-task-bottom
+        justify-content: space-between
+    .pvi-system-activity-header h2, .pvi-system-task-title h3
+        margin: 0
+    .pvi-system-active-list
+        display: grid
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr))
+        gap: .7rem
+        list-style: none
+        padding: 0
+        &:empty
+            display: none
+        li
+            padding: .75rem
+            min-width: 0
+            border: 1px solid var(--border-default, #8885)
+            border-radius: .5rem
+            p
+                margin: .4rem 0
+    .pvi-system-task-state
+        padding: .12rem .5rem
+        border-radius: 1rem
+        font-size: .9em
+        background: var(--bg-active, #8882)
+    li[data-state=RUNNING] .pvi-system-task-state
+        color: var(--accent, #1885c5)
+    .pvi-system-task-note, .pvi-system-task-bottom time, .pvi-system-published
+        color: var(--text-secondary, GrayText)
+    .pvi-system-metrics
+        display: flex
+        flex-wrap: wrap
+        gap: .3rem .7rem
+        margin: .3rem 0
+        progress
+            flex-basis: 100%
+            height: .65rem
+            accent-color: var(--accent, #1885c5)
+    .pvi-system-collection, .pvi-system-log-list time
+        overflow-wrap: anywhere
+    .pvi-system-log-title
+        margin-bottom: .25rem
+    .pvi-system-log-list li
+        border-bottom-color: var(--border-default, #8885)
+    .pvi-system-log-list li[data-level=ERROR] .pvi-system-level
+        color: var(--status-danger, #d35454)
+    .pvi-system-log-list li[data-level=WARNING] .pvi-system-level
+        color: var(--status-warning, #c18726)
