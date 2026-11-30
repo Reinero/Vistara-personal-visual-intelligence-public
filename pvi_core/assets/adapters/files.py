@@ -21,11 +21,7 @@ from pvi_core.assets.raster import (
     source_size,
 )
 from pvi_core.kernel.types import PVIError, uid
-from pvi_core.platform.file_safety import check_case_sensitive, has_link
-
-
-def path_key(path: Path) -> str:
-    return os.path.normcase(str(path.absolute()))
+from pvi_core.platform.file_safety import check_case_sensitive, has_link, path_key
 
 
 class LocalImageFiles:

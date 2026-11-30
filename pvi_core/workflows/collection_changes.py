@@ -6,9 +6,8 @@ from pathlib import Path
 
 from sqlalchemy import text
 
-from pvi_core.assets.adapters.files import path_key
 from pvi_core.kernel.types import PVIError
-from pvi_core.platform.file_safety import directory_guard, has_link
+from pvi_core.platform.file_safety import directory_guard, has_link, path_key
 
 BATCH_SIZE = 256
 RETRYABLE_READ_ERRORS = {"ASSET_FILE_MISSING", "CHANGED_DURING_READ"}

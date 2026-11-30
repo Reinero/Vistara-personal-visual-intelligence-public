@@ -6,7 +6,7 @@ from typing import Literal
 from fastapi import Query
 from sqlalchemy import text
 
-from pvi_core.workflows.collection_automation import FOLLOWUP
+from pvi_core.jobs.public import COLLECTION_FOLLOWUP
 from pvi_core.workflows.collection_missing_cleanup import ACTION as MISSING_CLEANUP
 
 REASONS = {
@@ -31,7 +31,7 @@ REASONS = {
 }
 ACTIONS = {
     "workflows.library_ingest": "扫描入库",
-    FOLLOWUP: "安排入库后的自动处理",
+    COLLECTION_FOLLOWUP: "安排入库后的自动处理",
     "workflows.scoped_ingest": "按范围入库",
     "workflows.tags.predict": "模型打标",
     "workflows.tags.source_set_build": "更新标签搜索索引",

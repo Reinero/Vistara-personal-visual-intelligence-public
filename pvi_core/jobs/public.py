@@ -1,5 +1,6 @@
 from typing import Protocol
 
+COLLECTION_FOLLOWUP = "workflows.collection_followup"
 
 class JobQueue(Protocol):
     def active_jobs(self, tx): ...

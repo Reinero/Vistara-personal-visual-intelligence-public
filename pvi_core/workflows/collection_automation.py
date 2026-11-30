@@ -7,7 +7,6 @@ from sqlalchemy import text
 from pvi_core.kernel.tag_types import require
 
 OPTIONS = ("auto_tags", "auto_people")
-FOLLOWUP = "workflows.collection_followup"
 PREFIX = "collection-automation:"
 
 

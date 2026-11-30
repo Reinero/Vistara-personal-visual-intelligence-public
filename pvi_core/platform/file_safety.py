@@ -10,6 +10,10 @@ from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
 
 
+def path_key(path: Path) -> str:
+    return os.path.normcase(str(path.absolute()))
+
+
 def has_link(path: Path) -> bool:
     for part in (path, *path.parents):
         try:

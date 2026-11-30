@@ -5,8 +5,8 @@ import time
 
 from filelock import FileLock
 
+from pvi_core.jobs.public import COLLECTION_FOLLOWUP
 from pvi_core.kernel.types import PVIError, uid
-from pvi_core.workflows.collection_automation import FOLLOWUP
 from services.worker.collection_automation import run_followup, watch_collections
 
 logger = logging.getLogger(__name__)
@@ -84,7 +84,7 @@ def run_worker(container, stopping=None, once=False, on_acquired=None):
             try:
                 if job["kind"] not in {
                     "people.scan",
-                    FOLLOWUP,
+                    COLLECTION_FOLLOWUP,
                     "assets.rendition_prepare",
                     "assets.scope_prepare",
                     "assets.selection_prepare",
@@ -110,7 +110,7 @@ def run_worker(container, stopping=None, once=False, on_acquired=None):
                 if job["kind"] == "people.scan":
                     from services.worker.people_scan import run
                     run(container, job, stopping)
-                elif job["kind"] == FOLLOWUP:
+                elif job["kind"] == COLLECTION_FOLLOWUP:
                     run_followup(container, job, stopping)
                 elif job["kind"] == "assets.rendition_prepare":
                     container.renditions.run(job, stopping)

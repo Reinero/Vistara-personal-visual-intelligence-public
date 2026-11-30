@@ -12,8 +12,8 @@ from test_browse_navigation import media, nav
 from test_local_browse import browse, setup
 from test_source_sets_d2 import activate, drain, dual, predict  # noqa: F401
 
+from pvi_core.jobs.public import COLLECTION_FOLLOWUP
 from pvi_core.kernel.types import PVIError, uid
-from pvi_core.workflows.collection_automation import FOLLOWUP
 from pvi_core.workflows.collection_changes import pending_changes
 from services.worker.main import run_worker
 
@@ -85,7 +85,7 @@ def test_metadata_sync_add_move_replace_and_remove_without_rescanning_unchanged(
     assert sync() is None
     with container.store.read() as tx:
         assert not container.jobs.busy(tx, lid)
-        assert not container.jobs.active_kind(tx, FOLLOWUP)
+        assert not container.jobs.active_kind(tx, COLLECTION_FOLLOWUP)
 
     # A temporarily disconnected root never makes all its files disappear.
     unavailable = source.with_name("temporarily-away")
