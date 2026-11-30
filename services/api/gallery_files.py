@@ -26,6 +26,29 @@ def identity(path):
     return f"{stat.st_dev}:{stat.st_ino}"
 
 
+def rename_handle(api, handle, target):
+    import ctypes
+    from ctypes import wintypes
+
+    encoded = str(target).encode("utf-16-le")
+
+    class RenameInfo(ctypes.Structure):
+        _fields_ = [
+            ("flags", wintypes.DWORD),
+            ("root", wintypes.HANDLE),
+            ("length", wintypes.DWORD),
+            ("name", ctypes.c_byte * (len(encoded) + 2)),
+        ]
+
+    info = RenameInfo()
+    info.length = len(encoded)
+    ctypes.memmove(ctypes.addressof(info) + RenameInfo.name.offset, encoded, len(encoded))
+    change = api.SetFileInformationByHandle
+    change.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    if not change(handle, 3, ctypes.byref(info), ctypes.sizeof(info)):
+        raise PVIError("RENAME_FAILED", "重命名失败，请检查同名项目、占用或目录权限。", 409)
+
+
 def checked_rename(source, destination, expected, digest):
     """Hash and rename the same Windows file handle, with concurrent writes/deletes denied."""
     import ctypes
@@ -52,30 +75,10 @@ def checked_rename(source, destination, expected, digest):
         require(hashlib.file_digest(stream, "sha256").hexdigest() == digest, "FILE_CHANGED")
         if source == destination:
             return
-        def move_handle(target):
-            encoded = str(target).encode("utf-16-le")
-
-            class RenameInfo(ctypes.Structure):
-                _fields_ = [
-                    ("flags", wintypes.DWORD),
-                    ("root", wintypes.HANDLE),
-                    ("length", wintypes.DWORD),
-                    ("name", ctypes.c_byte * (len(encoded) + 2)),
-                ]
-
-            info = RenameInfo()
-            info.length = len(encoded)
-            ctypes.memmove(ctypes.addressof(info) + RenameInfo.name.offset, encoded, len(encoded))
-            change = api.SetFileInformationByHandle
-            change.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-            if not change(handle, 3, ctypes.byref(info), ctypes.sizeof(info)):
-                raise PVIError("RENAME_FAILED", "重命名失败，请检查同名文件、占用或目录权限。", 409)
-
-        move_handle(destination)
+        rename_handle(api, handle, destination)
         if not destination.is_file() or identity(destination) != expected:
-            move_handle(source)
+            rename_handle(api, handle, source)
             raise PVIError("RENAME_FAILED", "目标文件身份核验失败，已还原文件名。", 409)
-
 
 
 def register_gallery_files(app, c, mutate):

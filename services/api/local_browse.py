@@ -57,8 +57,10 @@ def register_local_browse(app, c, mutate):
 
     register_gallery_scope(app, c)
     from services.api.gallery_files import register_gallery_files
+    from services.api.folder_rename import register_folder_rename
 
     register_gallery_files(app, c, mutate)
+    register_folder_rename(app, c, mutate)
     combined = CatalogQuery(c.store, c.assets, c.tag_projection)
     home = HomeReadViews(c.store)
 

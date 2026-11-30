@@ -165,7 +165,7 @@ function mountFolderScope(host, state, go, status, location = null) {
     if (scopes.length) host.append(button("×", () => apply([]), "移除目录范围"));
 }
 
-function folderPanel(host, state, go) {
+function folderPanel(host, state, go, reveal) {
     const error = element("p", "", {role: "status"});
     const form = element("form", "", {class: "pvi-lib-form"});
     const path = element("input", "", {placeholder: "例如 game/portraits", "aria-label": "相对路径"});
@@ -203,6 +203,9 @@ function folderPanel(host, state, go) {
         const control = button(label, () => openFolder(lib.id, directory));
         control.setAttribute("aria-pressed", String(scopes.some(scope =>
             scope.library === lib.id && scope.directory === directory)));
+        for (const type of ["contextmenu", "keydown"]) {
+            control.addEventListener(type, event => openRename(event, control, lib, directory));
+        }
         return control;
     }
 
@@ -225,6 +228,71 @@ function folderPanel(host, state, go) {
         }
     }
     const show = e => { error.textContent = e.message; };
+    const menu = element("div", "", {class: "people-context folder-context", popover: "auto",
+        "aria-label": "目录操作"});
+    const dialog = element("dialog", "", {class: "pvi-tag-dialog", "aria-label": "重命名目录"});
+    function openRename(event, control, lib, directory) {
+        if (event.type === "keydown" && event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+        event.preventDefault();
+        if (menu.matches(":popover-open")) menu.hidePopover();
+        menu.replaceChildren(button("重命名目录", () => {
+            menu.hidePopover();
+            renameDirectory(lib, directory).catch(show);
+        }));
+        menu.showPopover();
+        const box = control.getBoundingClientRect();
+        menu.style.left = Math.max(4, Math.min(event.type === "keydown" ? box.left : event.clientX,
+            innerWidth - menu.offsetWidth - 4)) + "px";
+        menu.style.top = Math.max(4, Math.min(event.type === "keydown" ? box.bottom : event.clientY,
+            innerHeight - menu.offsetHeight - 4)) + "px";
+        menu.firstElementChild.focus();
+    }
+
+    async function renameDirectory(lib, directory) {
+        const original = await call("folder_rename_info", lib.id, {}, {directory});
+        if (!host.isConnected) return;
+        const form = element("form", "", {class: "pvi-lib-form"});
+        const name = element("input", "", {type: "text", required: "", maxlength: "255", "aria-label": "新目录名"});
+        const feedback = element("p", "", {role: "alert"});
+        const submit = element("button", "确认重命名", {type: "submit"});
+        const cancel = button("取消", () => dialog.close());
+        let inFlight = false, attemptedName, operation;
+        name.value = original.name;
+        dialog.oncancel = event => { if (inFlight) event.preventDefault(); };
+        form.onsubmit = async event => {
+            event.preventDefault();
+            if (inFlight) return;
+            if (attemptedName !== name.value) {
+                attemptedName = name.value;
+                operation = crypto.randomUUID();
+            }
+            inFlight = submit.disabled = cancel.disabled = name.disabled = true;
+            feedback.textContent = "";
+            try {
+                const result = await call("folder_rename", lib.id, {
+                    directory, name: attemptedName, library_revision: original.library_revision,
+                    identity: original.identity,
+                }, {}, operation);
+                const next = scopes.map(item => {
+                    if (!directory || item.library !== lib.id ||
+                        (item.directory !== directory && !item.directory.startsWith(directory + "/"))) return item;
+                    return {library: item.library, directory: result.directory + item.directory.slice(directory.length)};
+                });
+                dialog.close();
+                go({library: null, directory: null, folder_scopes: next}, {
+                    folderReveal: {library: lib.id, directory: result.directory},
+                });
+            } catch (failure) {
+                feedback.textContent = failure.message;
+                inFlight = submit.disabled = cancel.disabled = name.disabled = false;
+                name.focus();
+            }
+        };
+        form.append(name, submit, cancel, feedback);
+        dialog.replaceChildren(element("h2", "重命名目录"), element("p", original.path), form);
+        dialog.showModal();
+        name.select();
+    }
 
     function appendFolder(list, lib, directory, name, version) {
         const node = element("div", "", {class: "pvi-folder-node"});
@@ -248,7 +316,7 @@ function folderPanel(host, state, go) {
         row.append(toggle, label);
         node.append(row, children);
         list.append(node);
-        if (scopes.some(scope => scope.library === lib.id &&
+        if ([...scopes, ...(reveal ? [reveal] : [])].some(scope => scope.library === lib.id &&
             (!directory || scope.directory === directory || scope.directory.startsWith(directory + "/")))) expand();
     }
 
@@ -274,7 +342,7 @@ function folderPanel(host, state, go) {
     const pathDetails = element("details");
     pathDetails.append(element("summary", "按相对路径浏览"), form);
     options.append(recurseLabel, pathDetails, error);
-    host.append(search, tree, options);
+    host.append(search, tree, options, menu, dialog);
     get("pvi/libraries", {}).then(reply => {
         if (!host.isConnected) return;
         roots.push(...reply.items);
@@ -636,7 +704,7 @@ function render(ctx) {
     } else {
         resultBar.prepend(expand);
     }
-    if (state.tab === "folders") folderPanel(panel, state, go);
+    if (state.tab === "folders") folderPanel(panel, state, go, ctx.state.folderReveal);
     if (isTags) {
         tagIndex(layout, panel, state, go);
         attributes(layout, state, go, form, conditions);

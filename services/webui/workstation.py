@@ -39,6 +39,8 @@ ROUTES = {
     "people_photo_organize": ("WRITE", "/api/people/organize-photos"),
     "files": ("GET", "/api/assets/{id}/file-actions"),
     "rename": ("WRITE", "/api/assets/{id}/rename-file"),
+    "folder_rename_info": ("GET", "/api/libraries/{id}/folder-rename"),
+    "folder_rename": ("WRITE", "/api/libraries/{id}/folder-rename"),
     "aliases": ("GET", "/api/tags/user-aliases"),
     "alias_preview": ("POST", "/api/tags/user-aliases/preview"),
     "alias_add": ("WRITE", "/api/tags/user-aliases"),
