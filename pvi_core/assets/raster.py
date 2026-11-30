@@ -148,8 +148,9 @@ def _write_psd_composite(raw, destination):
             shutil.copyfileobj(source, output, length=1024**2)
 
 
-def _convert(raw, fmt, edge, max_pixels, known_size):
-    source_limit = max_pixels if max_pixels < MODEL_PIXELS else LARGE_JPEG_MAX_SOURCE_PIXELS
+def _convert(raw, fmt, edge, max_pixels, known_size, *, source_limit=None, lossless_webp=False):
+    if source_limit is None:
+        source_limit = max_pixels if max_pixels < MODEL_PIXELS else LARGE_JPEG_MAX_SOURCE_PIXELS
     if known_size and known_size[0] * known_size[1] > source_limit:
         raise PVIError("PIXEL_LIMIT_EXCEEDED", "图片超过大图源像素预算。", 422)
     binary = shutil.which("magick")
@@ -202,11 +203,45 @@ def _convert(raw, fmt, edge, max_pixels, known_size):
             raise PVIError("PIXEL_LIMIT_EXCEEDED", "图片超过大图源像素预算。", 422)
         scale = min(1, edge / max(known_size), (max_pixels / source_pixels) ** 0.5)
         long_edge = max(1, int(max(known_size) * scale))
+        output = (["-define", "webp:lossless=true", "-define", "webp:method=0",
+                   "-define", "webp:exact=true", "WEBP:-"] if lossless_webp else ["PNG:-"])
         rendered = run([
-            *limits, source, "-filter", "Triangle", "-resize", f"{long_edge}x{long_edge}>",
-            "-auto-orient", "-colorspace", "sRGB", "-depth", "8", "-strip", "PNG:-",
+            *limits, source, "-filter", "Lanczos" if lossless_webp else "Triangle",
+            "-resize", f"{long_edge}x{long_edge}>", "-auto-orient", "-colorspace", "sRGB",
+            "-depth", "8", "-strip", *output,
         ])
         return rendered, known_size
+
+
+def psd_display_composite(raw, max_encoded_bytes):
+    """Read the embedded merged image, using native-sized pixels where budgets allow."""
+    if raster_format(raw) != "PSD":
+        raise PVIError("MEDIA_DESCRIPTION_INVALID", "此媒体不是 PSD。", 422)
+    from pvi_core.assets.adapters.psd_merged import read_rgb_composite
+
+    try:
+        with (raw.path.open("rb") if isinstance(raw, DiskRaster) else BytesIO(raw)) as source:
+            image = read_rgb_composite(source, 8192, 24_000_000)
+        if image is not None:
+            with image:
+                for limit in (24_000_000, 14_000_000):
+                    if image.width * image.height > limit:
+                        scale = (limit / (image.width * image.height)) ** 0.5
+                        image.thumbnail((int(image.width * scale), int(image.height * scale)), Image.Resampling.LANCZOS)
+                    with BytesIO() as output:
+                        image.save(output, "WEBP", lossless=True, method=0, exact=True)
+                        if output.tell() <= max_encoded_bytes:
+                            return output.getvalue()
+            raise PVIError("MEDIA_RESOURCE_LIMIT", "PSD 高清合成图超过传输预算。", 422)
+    except (OSError, ValueError, MemoryError):
+        pass
+
+    for edge, pixels in ((8192, 24_000_000), (5120, 14_000_000)):
+        encoded, _ = _convert(raw, "PSD", edge, pixels, None,
+                              source_limit=64_000_000, lossless_webp=True)
+        if len(encoded) <= max_encoded_bytes:
+            return encoded
+    raise PVIError("MEDIA_RESOURCE_LIMIT", "PSD 高清合成图超过传输预算。", 422)
 
 
 @contextmanager

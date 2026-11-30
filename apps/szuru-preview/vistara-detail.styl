@@ -683,6 +683,16 @@ body[data-mode] #content-holder > .vistara-detail
         display: grid
         grid-template-rows: auto auto minmax(0, 1fr)
 
+    &.pvi-psd-expanded
+        inset: 0
+        margin: 0
+        width: 100dvw
+        height: 100dvh
+        max-width: none
+        max-height: none
+        border: 0
+        border-radius: 0
+
     &::backdrop
         background: #0009
 
@@ -728,19 +738,23 @@ body[data-mode] #content-holder > .vistara-detail
     span
         color: var(--text-secondary)
 
-.pvi-psd-readonly
-    color: var(--text-secondary)
-
 .pvi-psd-body
     display: grid
-    grid-template-columns: minmax(0, 1fr) minmax(215px, 31%)
+    grid-template-columns: minmax(0, 1fr)
+    grid-template-rows: minmax(0, 1fr) auto auto
     min-height: 0
 
     aside
+        grid-area: 1 / 1
+        justify-self: end
+        z-index: 1
+        width: clamp(205px, 29%, 345px)
         display: grid
         grid-template-rows: auto minmax(0, 1fr) auto
         min-height: 0
         border-left: 1px solid var(--border-default)
+        background: var(--bg-surface)
+        background: unquote("color-mix(in srgb, var(--bg-surface) 76%, transparent)")
 
 .pvi-psd-tree
     overflow: auto
@@ -775,9 +789,16 @@ body[data-mode] #content-holder > .vistara-detail
         padding: 0
 
 .pvi-psd-view
-    display: grid
-    grid-template-rows: minmax(0, 1fr) auto auto
-    min-width: 0
+    display: contents
+
+    .pvi-psd-canvas
+        grid-area: 1 / 1
+
+    .pvi-psd-tools
+        grid-area: 2 / 1
+
+    .pvi-psd-status
+        grid-area: 3 / 1
 
 .pvi-psd-canvas
     position: relative
@@ -814,13 +835,13 @@ body[data-mode] #content-holder > .vistara-detail
         width: 80px
 
 @media (max-width: 580px)
-    .pvi-psd-body
-        grid-template-columns: minmax(0, 1fr)
-        grid-template-rows: minmax(0, 1fr) minmax(140px, 47%)
-
-        aside
-            border-left: 0
-            border-bottom: 1px solid var(--border-default)
+    .pvi-psd-body aside
+        width: 100%
+        align-self: end
+        height: 48%
+        max-height: 240px
+        border-left: 0
+        border-top: 1px solid var(--border-default)
 
 .pvi-psd-modes
     display: flex

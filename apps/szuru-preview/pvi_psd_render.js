@@ -129,4 +129,66 @@ function pictures(request, view, status) {
         },
     };
 }
-module.exports = {viewport, pictures};
+function fullScreen(dialog) {
+    let expanded = false, owns = false, disposed = false, pending = false;
+    const root = document.documentElement;
+    const toggle = button("全屏", change);
+    function paint(value) {
+        expanded = value;
+        dialog.classList.toggle("pvi-psd-expanded", value);
+        toggle.textContent = value ? "退出全屏" : "全屏";
+        toggle.setAttribute("aria-label", toggle.textContent);
+        toggle.title = toggle.textContent;
+        toggle.setAttribute("aria-pressed", String(value));
+    }
+    function leave() {
+        paint(false);
+        if (owns && document.fullscreenElement === root) void document.exitFullscreen().catch(() => {});
+        owns = false;
+    }
+    async function change() {
+        if (pending || disposed) return;
+        if (expanded) {
+            leave();
+            return;
+        }
+        paint(true);
+        if (document.fullscreenElement || !root.requestFullscreen) return;
+        pending = true;
+        try {
+            await root.requestFullscreen();
+            owns = document.fullscreenElement === root;
+            if (disposed || !expanded) leave();
+        } catch (_) {
+            // The dialog stays expanded when native fullscreen is unavailable.
+        } finally {
+            pending = false;
+        }
+    }
+    function sync() {
+        if (owns && document.fullscreenElement !== root) leave();
+    }
+    function cancel(event) {
+        if (!expanded) return;
+        event.preventDefault();
+        leave();
+    }
+    function keyboard(event) {
+        if (event.key !== "F11" || event.repeat) return;
+        event.preventDefault();
+        void change();
+    }
+    paint(false);
+    document.addEventListener("fullscreenchange", sync);
+    dialog.addEventListener("cancel", cancel);
+    dialog.addEventListener("keydown", keyboard);
+    return {toggle, close() {
+        disposed = true;
+        leave();
+        document.removeEventListener("fullscreenchange", sync);
+        dialog.removeEventListener("cancel", cancel);
+        dialog.removeEventListener("keydown", keyboard);
+    }};
+}
+
+module.exports = {viewport, pictures, fullScreen};

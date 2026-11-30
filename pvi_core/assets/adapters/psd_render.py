@@ -5,7 +5,7 @@ from collections import OrderedDict
 
 from pvi_core.kernel.types import PVIError
 
-VIEW_EDGE = 1600
+VIEW_EDGE = 2048
 ORIGINAL_EDGE = 4096
 ORIGINAL_PIXELS = 12_000_000
 

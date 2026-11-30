@@ -21,21 +21,23 @@ function release(image) {
     if (image.src.startsWith("blob:")) URL.revokeObjectURL(image.src);
 }
 
-function prepare(id, original = false) {
+function prepare(id, original = false, psd = false) {
     const abort = new AbortController();
     const entry = {abort};
     entry.promise = (async () => {
         const variant = original ? "original" : "detail";
-        const url = "/media/" + encodeURIComponent(id) + "/" + variant;
+        const regular = "/media/" + encodeURIComponent(id) + "/" + variant;
+        const url = psd ? psdCompositeUrl(id) : regular;
         let response = await fetch(url, {signal: abort.signal});
         for (const delay of [120, 240]) {
             if (response.status !== 429) break;
             await new Promise(resolve => setTimeout(resolve, delay));
             response = await fetch(url, {signal: abort.signal});
         }
+        if (!response.ok && psd) response = await fetch(regular, {signal: abort.signal});
         if (!response.ok) throw new Error("目标图片暂不可读");
         const blob = await response.blob();
-        if (!original && blob.size > maxEncodedBytes) throw new Error("详情预览超出大小限制");
+        if (!original && blob.size > (psd ? 32 * 1024 * 1024 : maxEncodedBytes)) throw new Error("详情预览超出大小限制");
         const image = new Image();
         image.src = URL.createObjectURL(blob);
         try {
@@ -52,11 +54,17 @@ function prepare(id, original = false) {
     return entry;
 }
 
-function take(scope, id, original) {
+function take(scope, id, original, psd = false) {
     const key = scope + ":" + id;
-    const entry = !original && prepared.get(key);
+    const entry = !original && !psd && prepared.get(key);
     if (entry) prepared.delete(key);
-    const task = entry || prepare(id, original);
+    if (psd && prepared.has(key)) {
+        const regular = prepared.get(key);
+        prepared.delete(key);
+        regular.abort.abort();
+        regular.promise.then(release, () => {});
+    }
+    const task = entry || prepare(id, original, psd);
     activeEntry = task;
     return task.promise;
 }
@@ -108,10 +116,14 @@ function opening(label) {
     activeIndicator = indicator;
     return indicator;
 }
+function psdCompositeUrl(id) {
+    return "/media/" + encodeURIComponent(id) + "/psd-composite";
+}
+
 function originalSupported(post) {
     const budget = 32 * 1024 * 1024;
     const browserFormats = ["image/jpeg", "image/png", "image/webp", "image/bmp", "image/x-icon", "image/avif"];
     return browserFormats.includes(post.mimeType) && post.canvasWidth * post.canvasHeight * 4 <= budget && post.fileSize <= budget;
 }
 
-module.exports = {take, warm, clear, release, prepare, opening, originalSupported};
+module.exports = {take, warm, clear, release, prepare, opening, originalSupported, psdCompositeUrl};

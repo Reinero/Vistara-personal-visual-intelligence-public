@@ -2,7 +2,8 @@
 
 const {element, button} = require("./pvi_browse.js");
 const {inspector} = require("./pvi_psd_inspector.js");
-const {viewport, pictures} = require("./pvi_psd_render.js");
+const {viewport, pictures, fullScreen} = require("./pvi_psd_render.js");
+const {psdCompositeUrl} = require("./pvi_detail_preview.js");
 const router = require("./router.js");
 
 let active;
@@ -24,8 +25,9 @@ function open(asset, opener) {
     const heading = element("div", "", {class:"pvi-psd-name"});
     heading.append(name, dimensions);
     const head = element("header");
+    const screen = fullScreen(dialog);
     const close = button("关闭", () => dialog.close());
-    head.append(heading, element("span", "只读", {class:"pvi-psd-readonly"}), close);
+    head.append(heading, screen.toggle, close);
     const footer = element("div", "", {class:"pvi-psd-status"});
     footer.append(progress, note);
     const panel = element("section", "", {class:"pvi-psd-view"});
@@ -53,9 +55,15 @@ function open(asset, opener) {
         if (loading) progress.setAttribute("aria-label", message);
     }
     async function request(action, payload, image = false) {
-        const response = await fetch(api + action, {
-            method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload), signal:abort.signal,
-        });
+        let response;
+        if (action === "original") {
+            response = await fetch(psdCompositeUrl(asset), {signal:abort.signal});
+            if (!response.ok) response = await fetch(original, {signal:abort.signal});
+        } else {
+            response = await fetch(api + action, {
+                method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload), signal:abort.signal,
+            });
+        }
         if (!response.ok) {
             const error = await response.json().catch(() => ({}));
             throw new Error(error.description || "PSD 图层预览暂不可用。");
@@ -82,6 +90,7 @@ function open(asset, opener) {
         if (closed) return;
         closed = true;
         clearInterval(refresh);
+        screen.close();
         view.close();
         frames.close();
         abort.abort();
@@ -99,7 +108,7 @@ function open(asset, opener) {
     active = dialog;
     dialog.showModal();
     close.focus();
-    view.show(original, "PSD 适屏合成图");
+    view.show("/media/" + encodeURIComponent(asset) + "/thumbnail", "PSD 缩略图");
     request("open", {asset_id:asset}).then(data => {
         if (closed) return;
         name.textContent = data.name;

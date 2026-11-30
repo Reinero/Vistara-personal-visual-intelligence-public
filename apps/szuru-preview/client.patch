@@ -292,7 +292,7 @@ index fdb7b84..1590526 100644
                  view.addEventListener("untag", (e) => this._evtUntag(e));
                  view.addEventListener("changeSafety", (e) =>
 diff --git a/client/js/controllers/post_main_controller.js b/client/js/controllers/post_main_controller.js
-index ebb079e..144bcc9 100644
+index ebb079e..4c5e9a7 100644
 --- a/client/js/controllers/post_main_controller.js
 +++ b/client/js/controllers/post_main_controller.js
 @@ -11,59 +11,63 @@ const PostList = require("../models/post_list.js");
@@ -301,11 +301,11 @@ index ebb079e..144bcc9 100644
  const EmptyView = require("../views/empty_view.js");
 +const preview = require("../pvi_detail_preview.js");
 +const detailWorkspace = require("../vistara_detail.js");
- 
+
  class PostMainController extends BasePostController {
      constructor(ctx, editMode) {
          super(ctx);
- 
+
 -        let parameters = ctx.parameters;
 -        Promise.all([
 -            Post.get(ctx.parameters.id),
@@ -364,11 +364,11 @@ index ebb079e..144bcc9 100644
 +        const navigation = measure("adjacent", PostList.getAround(parameters.id, parameters, {noProgress: true}))
 +            .catch(() => null);
 +        let decoded;
-+        const image = measure("image", preferOriginal ? postRequest.then(post => {
++        const image = measure("image", postRequest.then(post => {
 +            if (router.ctx !== ctx) throw new Error("预览加载已取消");
-+            original = preview.originalSupported(post);
-+            return preview.take(scope, parameters.id, original);
-+        }) : preview.take(scope, parameters.id, false)).then(ready => {
++            original = preferOriginal && preview.originalSupported(post);
++            return preview.take(scope, parameters.id, original, post.assetFormat === "PSD");
++        })).then(ready => {
 +            if (router.ctx !== ctx) {
 +                preview.release(ready);
 +                throw new Error("预览加载已取消");
@@ -405,7 +405,7 @@ index ebb079e..144bcc9 100644
 @@ -72,6 +76,15 @@ class PostMainController extends BasePostController {
                      parameters: parameters,
                  });
- 
+
 +                timings.replace = performance.now() - replaceStarted;
 +                if (decoded) decoded.dataset.pviNavigationTimings = JSON.stringify(timings);
 +                image.finally(loading.done).catch(() => {});
@@ -437,7 +437,7 @@ index ebb079e..144bcc9 100644
              }
 @@ -289,18 +312,7 @@ class PostMainController extends BasePostController {
  }
- 
+
  module.exports = (router) => {
 -    router.enter(["post", ":id", "edit"], (ctx, next) => {
 -        // restore parameters from history state

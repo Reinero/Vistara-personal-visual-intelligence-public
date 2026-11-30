@@ -110,8 +110,8 @@ def test_large_rgb_preview_preserves_clipping_groups_and_out_of_canvas_layers():
 
     from pvi_core.assets.adapters.psd_render import LayerRenderer
 
-    psd = PSDImage.new("RGBA", (1900, 400))
-    psd.create_pixel_layer(Image.new("RGB", (1950, 400), "white"), name="Background", left=-50)
+    psd = PSDImage.new("RGBA", (2400, 400))
+    psd.create_pixel_layer(Image.new("RGB", (2450, 400), "white"), name="Background", left=-50)
     group = psd.create_group(name="Clips", blend_mode=BlendMode.NORMAL)
     group.create_pixel_layer(Image.new("RGB", (800, 200), "red"), name="Base", left=100, top=100)
     clipped = group.create_pixel_layer(Image.new("RGB", (1200, 200), "blue"), name="Clip",
@@ -129,3 +129,32 @@ def test_large_rgb_preview_preserves_clipping_groups_and_out_of_canvas_layers():
         assert image.getpixel((260, 150))[:3] == (255, 0, 0)
     with renderer.render({"visibility": {group_index: False}}) as image:
         assert image.getpixel((260, 150))[:3] == (255, 255, 255)
+
+
+
+def test_navigation_psd_composite_keeps_native_pixels_and_rechecks_source(container, client, source):
+    from shutil import which
+
+    from test_browse_navigation import media, nav
+    from test_local_browse import browse, setup
+
+    if not which("magick"):
+        pytest.skip("Requires ImageMagick")
+    container.assets.files.limits.max_bytes = 32 * 1024**2
+    image = Image.new("RGB", (2400, 1200), "white")
+    image.paste((50, 97, 181), (1201, 0, 1202, 1200))
+    path = source / "detail.psd"
+    PSDImage.frompil(image).save(path)
+    setup(container, client, source)
+    rows = browse(client)["items"]
+    pid = next(r["asset_id"] for r in rows if r["display_name"] == "detail.psd")
+    ticket = nav(client, pid)["current"]
+    response = media(client, ticket, "psd-composite")
+    assert response.status_code == 200, response.text if response.status_code != 200 else None
+    with Image.open(BytesIO(response.content)) as full:
+        assert full.size == (2400, 1200)
+        assert full.convert("RGB").tobytes() == image.tobytes()
+    regular = next(r["asset_id"] for r in rows if r["display_name"] == "blue.png")
+    assert media(client, nav(client, regular)["current"], "psd-composite").status_code == 403
+    path.write_bytes(path.read_bytes() + b"changed")
+    assert media(client, ticket, "psd-composite").status_code != 200

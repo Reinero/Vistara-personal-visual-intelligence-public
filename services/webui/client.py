@@ -877,7 +877,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         return pvi.read(path, body, timeout=45 if action == "open" else 8)
 
     @app.get("/media/{aid}/{variant}")
-    def media(aid: UUID, variant: Literal["thumbnail", "original", "detail"]):
+    def media(aid: UUID, variant: Literal["thumbnail", "original", "detail", "psd-composite"]):
         if variant == "thumbnail":
             try:
                 raw, mime = (read_thumbnail(str(aid)) if read_thumbnail else
@@ -886,7 +886,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 raise PreviewError(exc.status, exc.message, exc.code) from exc
         else:
             result = pvi.read(
-                "/api/browse/navigation/detail" if variant == "detail" else "/api/browse/navigation",
+                "/api/browse/navigation/detail" if variant in {"detail", "psd-composite"} else "/api/browse/navigation",
                 {
                     "version": 1,
                     "action": "OPEN",

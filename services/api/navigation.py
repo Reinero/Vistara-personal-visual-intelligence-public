@@ -156,7 +156,7 @@ def register_navigation(app, c, mutate):
     @app.head("/api/browse/media", include_in_schema=False)
     def media(
         ticket: str = Query(max_length=16384),
-        variant: Literal["preview", "fit1600", "fit2560", "original", "detail"] = "preview",
+        variant: Literal["preview", "fit1600", "fit2560", "original", "detail", "psd-composite"] = "preview",
     ):
         raw, mime, metadata = navigation.media(ticket, variant)
         return Response(

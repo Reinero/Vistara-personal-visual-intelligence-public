@@ -3,12 +3,12 @@
 import hashlib
 import io
 import time
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 
 from PIL import Image, ImageOps
 
 from pvi_core.assets.query_types import BrowseFilters, uses_people_order
-from pvi_core.assets.raster import BROWSER_ORIGINAL_FORMATS, MIME, raster_source
+from pvi_core.assets.raster import BROWSER_ORIGINAL_FORMATS, MIME, psd_display_composite, raster_source
 from pvi_core.collections.mixed_rule import base_only
 from pvi_core.kernel.navigation import NavigationTokens, film_neighbors
 from pvi_core.kernel.tag_types import canonical, checksum, require
@@ -24,6 +24,8 @@ class BrowseNavigation:
         self.store, self.assets, self.manual, self.albums = store, assets, manual, albums
         self.tokens = NavigationTokens()
         self.slots = BoundedSemaphore(2)
+        self.psd_lock = Lock()
+        self.psd_cached = None
 
     def stamp(self, tx, origin, *, detail=False):
         value = {k: self.store.revision(tx, k) for k in ("catalog", "asset_user", "capability")}
@@ -380,12 +382,25 @@ class BrowseNavigation:
         self.assets.navigation_file(tx, value["file"], value["sha256"])
         return value["file"], value["sha256"]
 
+    def _psd_composite(self, binding, digest):
+        # Retain one verified encoded frame in memory for repeated detail/fullscreen visits.
+        with self.psd_lock:
+            if self.psd_cached is not None and self.psd_cached[0] == digest:
+                self.assets.verify_navigation_source(binding)
+                return self.psd_cached[1]
+            with self.assets.navigation_source(binding) as source:
+                data = psd_display_composite(source, 32 * 1024**2)
+            self.describe(data)
+            self.psd_cached = digest, data
+            return data
+
     def media(self, ticket, variant):
         value = self.open_media(ticket)
-        require(variant in value["variants"] or (variant == "detail" and "fit1600" in value["variants"]),
-                "NAVIGATION_CONTEXT_INVALID", status=403)
-        require(not value["stamp"].get("detail") or variant == "detail", "NAVIGATION_CONTEXT_INVALID", status=403)
         item = value["file"]
+        detail = variant == "detail" or (variant == "psd-composite" and item["format"] == "PSD")
+        require(variant in value["variants"] or (detail and "fit1600" in value["variants"]),
+                "NAVIGATION_CONTEXT_INVALID", status=403)
+        require(not value["stamp"].get("detail") or detail, "NAVIGATION_CONTEXT_INVALID", status=403)
         require(self.slots.acquire(blocking=False), "MEDIA_BUSY", status=429)
         try:
             with self.store.read() as tx:
@@ -398,6 +413,8 @@ class BrowseNavigation:
             # Verify precisely this source copy even for a cached thumbnail. No invalidation writes.
             if variant == "original":
                 raw = self.assets.navigation_content(binding)
+            elif variant == "psd-composite":
+                raw = self._psd_composite(binding, value["sha256"])
             elif variant != "detail":
                 self.assets.verify_navigation_source(binding)
             if variant == "preview":
@@ -447,7 +464,7 @@ class BrowseNavigation:
                 current
                 if variant in {"fit1600", "fit2560"}
                 else description  # preview bytes already matched the signed digest
-                if variant in {"preview", "detail"}
+                if variant in {"preview", "detail", "psd-composite"}
                 else item
             )
             # Original EXIF orientation can swap display dimensions; pixel count remains identical.

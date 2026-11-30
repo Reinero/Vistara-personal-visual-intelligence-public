@@ -2,7 +2,7 @@
 
 const PostList = require("./models/post_list.js");
 const Post = require("./models/post.js");
-const { originalSupported } = require("./pvi_detail_preview.js");
+const { originalSupported, psdCompositeUrl } = require("./pvi_detail_preview.js");
 const router = require("./router.js");
 const { call } = require("./pvi_workstation.js");
 
@@ -81,22 +81,35 @@ function register() {
             previous.disabled = next.disabled = true;
             status.textContent = "正在读取原图…";
             try {
-                const [around, post] = await Promise.all([PostList.getAround(asset, params), Post.get(asset, {noProgress: true})]);
+                const adjacent = PostList.getAround(asset, params, {noProgress: true}).catch(() => null);
+                const post = await Post.get(asset, {noProgress: true});
                 if (ticket !== sequence) return;
                 const original = originalSupported(post);
                 const replacement = new Image();
                 pendingImage = replacement;
-                replacement.alt = original ? "原图" : "适屏预览";
-                replacement.src = "/media/" + encodeURIComponent(asset) + (original ? "/original" : "/detail");
-                await replacement.decode();
+                const psd = post.assetFormat === "PSD";
+                const regular = "/media/" + encodeURIComponent(asset) + (original ? "/original" : "/detail");
+                replacement.alt = psd ? "PSD 原始合成" : original ? "原图" : "适屏预览";
+                replacement.src = psd ? psdCompositeUrl(asset) : regular;
+                let high = psd;
+                try {
+                    await replacement.decode();
+                } catch (error) {
+                    if (!psd || ticket !== sequence) throw error;
+                    high = false;
+                    replacement.src = regular;
+                    await replacement.decode();
+                }
                 if (ticket !== sequence) return;
                 replacement.dataset.assetId = asset;
                 image.replaceWith(replacement);
                 image.removeAttribute("src");
                 image = replacement;
-                prevId = around.prev && around.prev.id;
-                nextId = around.next && around.next.id;
-                status.textContent = original ? "" : "正在全屏显示适屏预览";
+                status.textContent = high ? "PSD 高清原始合成" : original ? "" : "正在全屏显示适屏预览";
+                const around = await adjacent;
+                if (ticket !== sequence) return;
+                prevId = around && around.prev && around.prev.id;
+                nextId = around && around.next && around.next.id;
             } catch (error) {
                 if (ticket === sequence)
                     status.textContent = "无法显示此原图：" + error.message;
@@ -269,7 +282,7 @@ function register() {
                 if (event.key === "ArrowLeft") viewer.previous.click();
                 else if (event.key === "ArrowRight") viewer.next.click();
                 else viewer.dialog.close();
-            } else if (event.key === "F11") {
+            } else if (event.key === "F11" && !document.querySelector(".pvi-psd-dialog[open]")) {
                 const node =
                     document.querySelector(".pvi-library-tile:hover") ||
                     document.activeElement.closest(".pvi-library-tile") ||
