@@ -199,6 +199,18 @@
         select, input
             width: auto
             min-width: 0
+    .people-group-name-form
+        > input, > small:not([hidden])
+            display: block
+            box-sizing: border-box
+            width: calc(100% - .5rem)
+        .people-group-name-matches:not([hidden])
+            display: grid
+            max-height: 10rem
+            overflow-y: auto
+            button
+                text-align: left
+                overflow-wrap: anywhere
     .people-batch button
         display: grid
 

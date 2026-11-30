@@ -832,11 +832,47 @@ function render(layout,panel,expand,ctx,galleryState){
         }
     }
     function nameGroup(g){
-        const input=element("input","",{"aria-label":"组名",maxlength:"120"});input.value=g.name;
-        const v=state.version;
-        dialog.replaceChildren(element("h2",g.saved&&g.name?"重命名聚类组":"保存整理组"),input,button("保存",()=>{
-            if(input.value.trim())edit("save-group",{group:g.key,name:input.value.trim()},v).catch(dialogError);
-        }),button("取消",()=>dialog.close()));
+        const input=element("input","",{"aria-label":"组名",maxlength:"120",autocomplete:"off"});
+        input.value=g.name;
+        const version=state.version, sourceMode=appliedMode;
+        const targets=g.saved?[]:state.groups.filter(group=>group.saved&&group.name);
+        const form=element("form","",{class:"people-group-name-form"});
+        const matches=element("div","",{class:"people-group-name-matches",hidden:"",role:"group",
+            "aria-label":"已保存人物组候选"});
+        const feedback=element("small","",{role:"status",hidden:""});
+        const save=element("button","保存",{type:"submit"});
+        save.disabled=!input.value.trim();
+        let target=null;
+        input.addEventListener("input",()=>{
+            target=null;
+            feedback.hidden=true;
+            const q=input.value.trim().toLowerCase();
+            const names=q?targets.filter(group=>group.name.toLowerCase().includes(q)).slice(0,20):[];
+            matches.replaceChildren(...names.map(group=>button(group.name,()=>{
+                target=group;
+                input.value=group.name;
+                matches.hidden=true;
+                feedback.textContent="保存后并入「"+group.name+"」";
+                feedback.hidden=false;
+                save.disabled=false;
+                input.focus();
+            })));
+            matches.hidden=!names.length;
+            save.disabled=!q;
+        });
+        form.addEventListener("submit",event=>{
+            event.preventDefault();
+            const name=input.value.trim();
+            if(!name||save.disabled)return;
+            const merge=target&&target.name===name;
+            save.disabled=true;
+            const args={group:g.key,mode:sourceMode};
+            if(merge)args.target_group=target.key;
+            else args.name=name;
+            edit(merge?"merge-group":"save-group",args,version).catch(dialogError);
+        });
+        form.append(input,matches,feedback,save,button("取消",()=>dialog.close()));
+        dialog.replaceChildren(element("h2",g.saved&&g.name?"重命名聚类组":"保存整理组"),form);
         dialog.showModal();input.focus();
     }
     function mergeGroup(candidate){
