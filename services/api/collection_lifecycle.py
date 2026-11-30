@@ -17,7 +17,7 @@ from pvi_core.platform.config import StrictModel
 from pvi_core.workflows.collection_lifecycle import CollectionLifecycle
 from pvi_core.workflows.collection_missing_cleanup import apply_missing, finish_missing, plan_missing
 from pvi_core.workflows.collection_scan_cleanup import apply_cleanup, plan_cleanup, reclaim_loose_predictions
-from pvi_core.workflows.collection_storage import collection_storage
+from pvi_core.workflows.collection_storage import collection_scan_coverage, collection_storage
 
 
 class Selection(StrictModel):
@@ -57,6 +57,10 @@ class CleanupConfirmation(CleanupSelection):
 
 def register_collection_lifecycle(app, c, mutate, token):
     owner = CollectionLifecycle(c)
+
+    @app.get("/api/collections/scan-coverage")
+    def scan_coverage():
+        return collection_scan_coverage(c)
 
     @app.get("/api/collections/{library_id}/storage")
     def storage(library_id: UUID):

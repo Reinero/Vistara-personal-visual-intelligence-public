@@ -23,7 +23,7 @@ function format(bytes){
     while(bytes>=1024 && unit<units.length-1){bytes/=1024;unit++;}
     return number.format(bytes)+" "+units[unit];
 }
-function storageDetails(libraryId, openLoaders){
+function storageDetails(libraryId, openLoaders, readCoverage){
     const details=element("details","",{class:"collection-storage"});
     const status=element("p","",{role:"status"});
     const values=element("dl");
@@ -49,7 +49,7 @@ function storageDetails(libraryId, openLoaders){
         }catch(e){status.textContent="无法获取空间占用。收起后再展开可重试。";}
         finally{loading=false;}
     }
-    details.append(cleanupActions(libraryId,status,load));
+    details.append(cleanupActions(libraryId,status,()=>Promise.all([load(),readCoverage()])));
     openLoaders.push(()=>details.open?load():undefined);
     details.addEventListener("toggle",()=>{if(details.open)load();});
     return details;
@@ -148,8 +148,47 @@ function setting(){
     const bulk=element("section","",{"aria-labelledby":"pvi-all-cleanup"});
     const bulkStatus=element("p","",{role:"status"});
     const openLoaders=[];
+    const coverageCards=new Map();
+    const coverageStatus=element("small","",{role:"status"}), coverageProgress=element("progress","",{
+        hidden:"","aria-label":"正在核对扫描完成度",
+    });
+    const coverageRefresh=safe("检查扫描完成度",readCoverage,coverageStatus);
+    const coverageControls=element("div","",{class:"collection-actions"});
+    coverageControls.append(coverageRefresh,coverageProgress,coverageStatus);
+    let coverageRequest=0;
+    async function readCoverage(){
+        if(!coverageCards.size)return;
+        const request=++coverageRequest;
+        coverageProgress.hidden=false;
+        coverageStatus.textContent="正在核对已入库图片…";
+        try{
+            const {items}=await call("collection_scan_coverage");
+            if(request!==coverageRequest||!page.isConnected)return;
+            for(const entry of items){
+                const card=coverageCards.get(entry.library_id);
+                if(!card)continue;
+                const total=entry.total;
+                const status=(count)=>total===0?"暂无已入库图片":count===total?"已完成":count===0?"未完成":"部分完成";
+                const line=(label,count)=>{
+                    const row=element("div");
+                    row.append(element("span",label+" · "+status(count)+" · "+number.format(count)+" / "+number.format(total)));
+                    if(total)row.append(element("progress","",{max:total,value:count,"aria-label":label+"完成度"}));
+                    return row;
+                };
+                card.replaceChildren(line("人脸扫描",entry.people_completed));
+                if(entry.models.length){
+                    card.append(line("标签预测（当前模型）",entry.tags_completed));
+                    if(entry.models.length>1)for(const model of entry.models)
+                        card.append(element("small",model.name+" "+number.format(model.completed)+" / "+number.format(total)));
+                }else card.append(element("span","标签预测 · 尚未发布模型"));
+            }
+            coverageStatus.textContent="按已入库的去重图片统计。扫过但无人脸的图片也计入完成。";
+        }catch(error){
+            if(request===coverageRequest&&page.isConnected)coverageStatus.textContent="无法核对扫描完成度："+error.message;
+        }finally{if(request===coverageRequest)coverageProgress.hidden=true;}
+    }
     bulk.append(element("h2","清理所有合集",{id:"pvi-all-cleanup"}),
-        cleanupActions("all",bulkStatus,()=>Promise.all(openLoaders.map(load=>load()))),bulkStatus);
+        cleanupActions("all",bulkStatus,()=>Promise.all([readCoverage(),...openLoaders.map(load=>load())])),bulkStatus);
     function showSystem(filter, severity) {
         router.show("/system?" + new URLSearchParams({module: filter, level: severity}));
     }
@@ -163,7 +202,8 @@ function setting(){
     async function refresh(){
         const libs=(await call("libraries")).items;
         openLoaders.length=0;
-        bulk.hidden=!libs.length;
+        coverageCards.clear();
+        bulk.hidden=coverageControls.hidden=!libs.length;
         list.replaceChildren(...libs.map(l=>{
             const rowStatus=element("p","",{role:"status",class:"collection-status"});
             const line=element("div","",{class:"collection-row"});
@@ -171,11 +211,14 @@ function setting(){
             if(!l.enabled)controls.append(safe("重新启用",()=>showPreview({action:"add",root:l.root}),status));
             else controls.append(safe("重新扫描",()=>showPreview({action:"rescan",library_id:l.library_id}),status));
             controls.append(safe("移除",()=>showPreview({action:"remove",library_id:l.library_id}),rowStatus));
+            const coverage=element("div","",{class:"pvi-collection-coverage","aria-label":"扫描完成度"});
+            coverageCards.set(l.library_id,coverage);
             line.append(element("strong",l.display_name+(l.enabled?"":"（已停用）")),element("span",l.root),controls,
-                storageDetails(l.library_id,openLoaders));
+                coverage,storageDetails(l.library_id,openLoaders,readCoverage));
             return line;
         }));
         if(!libs.length)list.append(element("p","尚未添加本地合集。"));
+        else void readCoverage();
     }
     async function readReceipts(){
         const {items}=await call("collection_receipts");
@@ -314,7 +357,7 @@ function setting(){
     actions.append(input,add,status);
     const header=element("header");
     header.append(element("h1","本地合集"),element("p","登记本地图片目录，查看入库进度和最近操作。"));
-    page.append(header,element("h2","添加本地合集"),actions,element("h2","已配置合集"),list,bulk,history);
+    page.append(header,element("h2","添加本地合集"),actions,element("h2","已配置合集"),coverageControls,list,bulk,history);
     document.getElementById("content-holder").replaceChildren(page);
     (async()=>{
         const pending=JSON.parse(localStorage.getItem(pendingName)||"null");

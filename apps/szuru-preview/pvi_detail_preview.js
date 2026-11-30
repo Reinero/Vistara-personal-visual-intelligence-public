@@ -3,6 +3,8 @@
 const router = require("./router.js");
 
 const prepared = new Map();
+let activeEntry;
+let activeIndicator;
 const maxEncodedBytes = 12 * 1024 * 1024;
 
 function clear(except = []) {
@@ -16,7 +18,7 @@ function clear(except = []) {
 }
 
 function release(image) {
-    URL.revokeObjectURL(image.src);
+    if (image.src.startsWith("blob:")) URL.revokeObjectURL(image.src);
 }
 
 function prepare(id, original = false) {
@@ -54,7 +56,9 @@ function take(scope, id, original) {
     const key = scope + ":" + id;
     const entry = !original && prepared.get(key);
     if (entry) prepared.delete(key);
-    return (entry || prepare(id, original)).promise;
+    const task = entry || prepare(id, original);
+    activeEntry = task;
+    return task.promise;
 }
 
 function warm(scope, ids) {
@@ -70,15 +74,44 @@ function warm(scope, ids) {
     }
 }
 
+router.exit(null, (_, next) => {
+    if (activeIndicator) activeIndicator.done();
+    if (activeEntry) {
+        activeEntry.abort.abort();
+        activeEntry = null;
+    }
+    next();
+});
 router.enter(null, (ctx, next) => {
     if (!ctx.path.startsWith("/post/")) clear();
     next();
 });
 
+function opening(label) {
+    const status = document.createElement("div");
+    status.className = "pvi-detail-loading";
+    status.setAttribute("role", "status");
+    const text = document.createElement("span");
+    const bar = document.createElement("progress");
+    status.append(text, bar);
+    const update = value => {
+        text.textContent = value;
+        bar.setAttribute("aria-label", value);
+    };
+    update(label);
+    const timer = setTimeout(() => document.body.append(status), 160);
+    const indicator = {update, done: () => {
+        clearTimeout(timer);
+        status.remove();
+        if (activeIndicator === indicator) activeIndicator = null;
+    }};
+    activeIndicator = indicator;
+    return indicator;
+}
 function originalSupported(post) {
     const budget = 32 * 1024 * 1024;
     const browserFormats = ["image/jpeg", "image/png", "image/webp", "image/bmp", "image/x-icon", "image/avif"];
     return browserFormats.includes(post.mimeType) && post.canvasWidth * post.canvasHeight * 4 <= budget && post.fileSize <= budget;
 }
 
-module.exports = {take, warm, clear, release, prepare, originalSupported};
+module.exports = {take, warm, clear, release, prepare, opening, originalSupported};

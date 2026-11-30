@@ -64,3 +64,23 @@ def test_prediction_storage_counts_loose_and_packed_results(tmp_path):
     with closing(sqlite3.connect(pack_dir / "index.sqlite3")) as db:
         frame_bytes = db.execute("SELECT compressed_bytes FROM frames").fetchone()[0]
     assert _prediction_bytes(tmp_path, {f"{PACK_ROOT}/{pack_id}/{digest}.json"}) == frame_bytes
+
+
+
+def test_collection_coverage_includes_zero_faces_and_deduplicates_same_content(container, client, source):
+    (source / "duplicate.png").write_bytes((source / "blue.png").read_bytes())
+    response = client.post(
+        "/api/collections/local",
+        json={"display_name": "coverage", "root": str(source)},
+        headers={"Idempotency-Key": "coverage"},
+    )
+    assert response.status_code == 202, response.text
+    run_worker(container, once=True)
+    with container.store.write() as tx:
+        asset_id = tx.connection.execute(text("SELECT asset_id FROM assets")).scalar_one()
+        tx.connection.execute(text("INSERT INTO people_scans VALUES(:a,'fixture')"), {"a": asset_id})
+    response = client.get("/api/collections/scan-coverage")
+    assert response.status_code == 200, response.text
+    row, = response.json()["items"]
+    assert row["total"] == row["people_completed"] == 1
+    assert row["tags_completed"] == 0 and row["models"] == []

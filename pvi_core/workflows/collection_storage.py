@@ -120,3 +120,66 @@ def collection_storage(container, library_id):
         "preview_bytes": _preview_bytes(root / "renditions-cache", {sha for sha, _ in assets}),
         "tag_result_bytes": _prediction_bytes(root, predictions),
     }
+
+
+
+def collection_scan_coverage(container):
+    """Count cataloged images and current-scope scan receipts in one snapshot."""
+    with container.store.read() as tx:
+        db = tx.connection
+        members = container.tags.sources.pointer(tx)["members"] if container.tags.enabled else []
+        sources = [
+            member | {
+                "name": container.tags.sources.get(tx, member["source_id"])["model_family_key"],
+                "fingerprint": container.tags.profile(tx, member["profile_id"])["fingerprint"],
+            }
+            for member in members
+        ]
+        coverage = db.execute(text("""
+            WITH registered AS MATERIALIZED (
+                SELECT DISTINCT f.library_id,f.asset_id
+                FROM asset_files f JOIN libraries l USING(library_id) JOIN assets a USING(asset_id)
+                WHERE l.retired_at IS NULL AND a.retired_at IS NULL
+                AND (f.status='AVAILABLE' OR (f.status='DISABLED' AND f.status_before_disable='AVAILABLE'))
+            ), source AS (
+                SELECT json_extract(value,'$.profile_id') AS profile_id,
+                       json_extract(value,'$.fingerprint') AS fingerprint
+                FROM json_each(:sources)
+            ), completed AS (
+                SELECT r.library_id,r.asset_id,source.profile_id,
+                       CASE WHEN p.prediction_id IS NOT NULL THEN 1
+                            WHEN NOT EXISTS (
+                                SELECT 1 FROM app_state WHERE name='tag-cleanup:'||r.asset_id
+                            ) AND EXISTS (
+                                SELECT 1 FROM tag_prediction_artifacts old
+                                WHERE old.asset_id=r.asset_id AND old.fingerprint=source.fingerprint
+                                  AND old.execution_recipe_id IS NULL
+                            ) THEN 1 ELSE 0 END AS ready
+                FROM registered r CROSS JOIN source
+                LEFT JOIN tag_prediction_assignments a ON a.profile_id=source.profile_id
+                    AND a.asset_id=r.asset_id AND a.state='READY'
+                LEFT JOIN tag_prediction_artifacts p ON p.prediction_id=a.prediction_id
+                    AND p.asset_id=r.asset_id AND p.fingerprint=source.fingerprint
+            ), model_counts AS (
+                SELECT library_id,profile_id,sum(ready) AS completed
+                FROM completed GROUP BY library_id,profile_id
+            ), all_models AS (
+                SELECT library_id,asset_id FROM completed GROUP BY library_id,asset_id HAVING min(ready)=1
+            )
+            SELECT l.library_id, count(r.asset_id) AS total, count(s.asset_id) AS people_completed,
+                   (SELECT count(*) FROM all_models m WHERE m.library_id=l.library_id) AS tags_completed,
+                   (SELECT json_group_object(profile_id,completed) FROM model_counts m
+                    WHERE m.library_id=l.library_id) AS model_counts
+            FROM libraries l LEFT JOIN registered r USING(library_id)
+            LEFT JOIN people_scans s USING(asset_id)
+            WHERE l.retired_at IS NULL GROUP BY l.library_id
+        """), {"sources": json.dumps(sources)}).mappings().all()
+    return {"items": [
+        {key: row[key] for key in ("library_id", "total", "people_completed", "tags_completed")} |
+        {"models": [
+            {"source_id": model["source_id"], "name": model["name"],
+             "completed": json.loads(row["model_counts"]).get(model["profile_id"], 0)}
+            for model in sources
+        ]}
+        for row in coverage
+    ]}

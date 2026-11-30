@@ -292,10 +292,10 @@ index fdb7b84..1590526 100644
                  view.addEventListener("untag", (e) => this._evtUntag(e));
                  view.addEventListener("changeSafety", (e) =>
 diff --git a/client/js/controllers/post_main_controller.js b/client/js/controllers/post_main_controller.js
-index ebb079e..863f986 100644
+index ebb079e..144bcc9 100644
 --- a/client/js/controllers/post_main_controller.js
 +++ b/client/js/controllers/post_main_controller.js
-@@ -11,56 +11,44 @@ const PostList = require("../models/post_list.js");
+@@ -11,59 +11,63 @@ const PostList = require("../models/post_list.js");
  const PostMainView = require("../views/post_main_view.js");
  const BasePostController = require("./base_post_controller.js");
  const EmptyView = require("../views/empty_view.js");
@@ -352,59 +352,78 @@ index ebb079e..863f986 100644
 +        const currentImage = document.querySelector(".post-view .post-content img");
 +        const preferOriginal = settings.get().fitMode === "fit-original";
 +        let original = false;
++        const loading = preview.opening("正在打开图片…");
 +        const started = performance.now();
 +        const timings = {};
 +        const measure = (name, pending) => pending.then(value => {
 +            timings[name] = performance.now() - started;
++            if (decoded) decoded.dataset.pviNavigationTimings = JSON.stringify(timings);
 +            return value;
 +        });
 +        const postRequest = measure("visibility", Post.get(parameters.id, {noProgress: true}));
-+        const access = Promise.all([postRequest, measure("adjacent", PostList.getAround(parameters.id, parameters, {noProgress: true}))]);
++        const navigation = measure("adjacent", PostList.getAround(parameters.id, parameters, {noProgress: true}))
++            .catch(() => null);
++        let decoded;
 +        const image = measure("image", preferOriginal ? postRequest.then(post => {
++            if (router.ctx !== ctx) throw new Error("预览加载已取消");
 +            original = preview.originalSupported(post);
 +            return preview.take(scope, parameters.id, original);
-+        }) : preview.take(scope, parameters.id, false));
-+        Promise.all([access, image]).then(
-+            ([[post, around], loadedImage]) => {
-+                if (router.ctx !== ctx) {
-+                    preview.release(loadedImage);
-+                    return;
++        }) : preview.take(scope, parameters.id, false)).then(ready => {
++            if (router.ctx !== ctx) {
++                preview.release(ready);
++                throw new Error("预览加载已取消");
++            }
++            ready.dataset.pviNavigationTimings = JSON.stringify(timings);
++            decoded = ready;
++            return ready;
++        });
++        image.catch(() => {});
++        postRequest.then(
++            post => {
++                if (router.ctx !== ctx) return;
++                const loadedImage = decoded || new Image();
++                if (!decoded) {
++                    loadedImage.dataset.pviPreviewPlaceholder = "true";
++                    loadedImage.alt = "";
++                    loadedImage.src = post.thumbnailUrl;
++                    loading.update("正在加载清晰预览…");
                  }
 -
-+                const prevPostId = around.prev && around.prev.id;
-+                const nextPostId = around.next && around.next.id;
                  this._post = post;
 +                const replaceStarted = performance.now();
                  this._view = new PostMainView({
                      post: post,
 +                    loadedImage,
                      editMode: editMode,
-                     prevPostId: prevPostId,
-                     nextPostId: nextPostId,
-@@ -70,8 +58,18 @@ class PostMainController extends BasePostController {
-                     canListComments: api.hasPrivilege("comments:list"),
-                     canCreateComments: api.hasPrivilege("comments:create"),
+-                    prevPostId: prevPostId,
+-                    nextPostId: nextPostId,
++                    image,
++                    navigation,
+                     canEditPosts: api.hasPrivilege("posts:edit"),
+                     canDeletePosts: api.hasPrivilege("posts:delete"),
+                     canFeaturePosts: api.hasPrivilege("posts:feature"),
+@@ -72,6 +76,15 @@ class PostMainController extends BasePostController {
                      parameters: parameters,
-+                    projection: around.projection,
-+                    position: around.position,
-+                    totalCount: around.total_count,
-+                    filmstrip: around.filmstrip,
-+                    filmstripStart: around.filmstrip_start,
                  });
  
 +                timings.replace = performance.now() - replaceStarted;
-+                loadedImage.dataset.pviNavigationTimings = JSON.stringify(timings);
-+                if (!original) preview.warm(scope, [prevPostId, nextPostId]);
-+                else preview.clear();
++                if (decoded) decoded.dataset.pviNavigationTimings = JSON.stringify(timings);
++                image.finally(loading.done).catch(() => {});
++                Promise.all([navigation, image]).then(([around]) => {
++                    if (router.ctx !== ctx) return;
++                    if (!original && around) preview.warm(scope, [around.prev && around.prev.id, around.next && around.next.id]);
++                    else preview.clear();
++                }).catch(() => {});
 +
                  if (this._view.sidebarControl) {
                      this._view.sidebarControl.addEventListener(
                          "favorite",
-@@ -131,6 +129,15 @@ class PostMainController extends BasePostController {
+@@ -131,6 +144,16 @@ class PostMainController extends BasePostController {
                  }
              },
              (error) => {
 +                image.then(preview.release, () => {});
++                loading.done();
 +                if (router.ctx !== ctx) return;
 +                detailWorkspace.cancelRelative();
 +                if (currentImage && currentImage.isConnected) {
@@ -416,7 +435,7 @@ index ebb079e..863f986 100644
                  this._view = new EmptyView();
                  this._view.showError(error.message);
              }
-@@ -289,18 +296,7 @@ class PostMainController extends BasePostController {
+@@ -289,18 +312,7 @@ class PostMainController extends BasePostController {
  }
  
  module.exports = (router) => {
@@ -730,7 +749,7 @@ index 390994d..7a9a5e5 100644
          );
      }
 diff --git a/client/js/views/post_main_view.js b/client/js/views/post_main_view.js
-index 5ef7f61..83193a4 100644
+index 5ef7f61..6195a07 100644
 --- a/client/js/views/post_main_view.js
 +++ b/client/js/views/post_main_view.js
 @@ -1,6 +1,5 @@
@@ -750,7 +769,7 @@ index 5ef7f61..83193a4 100644
  
  class PostMainView {
      constructor(ctx) {
-@@ -24,25 +26,30 @@ class PostMainView {
+@@ -24,27 +26,41 @@ class PostMainView {
          const sidebarNode = sourceNode.querySelector(".sidebar");
          views.replaceContent(this._hostNode, sourceNode);
          views.syncScrollPosition();
@@ -770,7 +789,7 @@ index 5ef7f61..83193a4 100644
 +            });
 +        });
 +        sourceNode.addEventListener("error", (event) => {
-+            if (event.target.matches(".post-content img")) {
++            if (event.target.matches(".post-content img:not([data-pvi-preview-placeholder])")) {
 +                sourceNode.querySelector(".pvi-image-error").hidden = false;
 +            }
 +        }, true);
@@ -795,12 +814,23 @@ index 5ef7f61..83193a4 100644
 +            ctx.loadedImage
          );
  
++        if (ctx.loadedImage.dataset.pviPreviewPlaceholder) {
++            const fallback = ctx.loadedImage;
++            ctx.image.then(image => this._postContentControl.replacePrepared(fallback, image)).catch(() => {
++                if (!sourceNode.isConnected) return;
++                const message = sourceNode.querySelector(".pvi-image-error");
++                message.hidden = false;
++                message.textContent = fallback.naturalWidth ? "清晰预览暂不可读，当前显示缩略图。" : "图片暂不可读。";
++            });
++        }
          this._postNotesOverlayControl = new PostNotesOverlayControl(
-@@ -55,37 +62,28 @@ class PostMainView {
+             postContainerNode.querySelector(".post-overlay"),
+             ctx.post
+@@ -55,37 +71,28 @@ class PostMainView {
          }
  
          this._installSidebar(ctx);
-+        pvi.postTags(sidebarNode, ctx.parameters, ctx.post.id, ctx.projection, detailWorkspace.fileInfo(ctx.post));
++        pvi.postTags(sidebarNode, ctx.parameters, ctx.post.id, ctx.navigation, detailWorkspace.fileInfo(ctx.post));
          this._installCommentForm();
          this._installComments(ctx.post.comments);
  
@@ -845,7 +875,7 @@ index 5ef7f61..83193a4 100644
          keyboard.bind("e", () => {
              if (ctx.editMode) {
                  router.show(uri.formatClientLink("post", ctx.post.id));
-@@ -93,8 +91,10 @@ class PostMainView {
+@@ -93,8 +100,10 @@ class PostMainView {
                  router.show(uri.formatClientLink("post", ctx.post.id, "edit"));
              }
          });
@@ -858,7 +888,7 @@ index 5ef7f61..83193a4 100644
          keyboard.bind("del", (e) => {
              if (ctx.editMode) {
                  this.sidebarControl._evtDeleteClick(e);
-@@ -104,12 +104,12 @@ class PostMainView {
+@@ -104,12 +113,12 @@ class PostMainView {
          new Touch(
              postContainerNode,
              () => {
@@ -975,7 +1005,7 @@ index fd5b094..46def5d 100644
      <% } else if (ctx.post.type === 'flash') { %>
 
 diff --git a/client/js/controls/post_content_control.js b/client/js/controls/post_content_control.js
-index 8cbd5d8..1be99e2 100644
+index 8cbd5d8..98e781a 100644
 --- a/client/js/controls/post_content_control.js
 +++ b/client/js/controls/post_content_control.js
 @@ -3,9 +3,11 @@
@@ -991,9 +1021,21 @@ index 8cbd5d8..1be99e2 100644
          this._post = post;
          this._viewportSizeCalculator = viewportSizeCalculator;
          this._hostNode = hostNode;
-@@ -74,8 +76,35 @@ class PostContentControl {
+@@ -73,9 +75,47 @@ class PostContentControl {
+         }
      }
  
++    replacePrepared(displayed, image) {
++        if (!displayed.isConnected) {
++            preview.release(image);
++            return;
++        }
++        image.className = "resize-listener";
++        displayed.replaceWith(image);
++        views.monitorNodeRemoval(image, () => preview.release(image));
++        this._refreshSize();
++    }
++
      fitOriginal() {
 +        if (!preview.originalSupported(this._post)) {
 +            const message = this._hostNode.closest(".post-view").querySelector(".pvi-image-error");
@@ -1027,7 +1069,7 @@ index 8cbd5d8..1be99e2 100644
      }
  
      get _viewportWidth() {
-@@ -132,7 +161,8 @@ class PostContentControl {
+@@ -132,7 +172,8 @@ class PostContentControl {
  
      _install() {
          this._reinstall();
@@ -1037,7 +1079,7 @@ index 8cbd5d8..1be99e2 100644
          views.monitorNodeRemoval(this._hostNode, () => {
              this._uninstall();
          });
-@@ -141,8 +171,16 @@ class PostContentControl {
+@@ -141,8 +182,16 @@ class PostContentControl {
      _reinstall() {
          const newNode = this._template({
              post: this._post,
@@ -1054,7 +1096,7 @@ index 8cbd5d8..1be99e2 100644
          if (settings.get().transparencyGrid) {
              newNode.classList.add("transparency-grid");
          }
-@@ -156,7 +194,8 @@ class PostContentControl {
+@@ -156,7 +205,8 @@ class PostContentControl {
      }
  
      _uninstall() {

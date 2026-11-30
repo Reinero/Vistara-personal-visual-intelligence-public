@@ -469,9 +469,15 @@ function feedback(host, assetId) {
     load();
 }
 
-function postTags(host, parameters, assetId, projection, metadata) {
+function postTags(host, parameters, assetId, navigation, metadata) {
     feedback(host, assetId);
     host.append(metadata);
+    navigation.then(around => {
+        if (host.isConnected) mountPostTags(host, parameters, assetId, around && around.projection);
+    });
+}
+
+function mountPostTags(host, parameters, assetId, projection) {
     const tagsPanel = detailTags(host, parameters, assetId, projection);
     const panel = element("details", "", {class: "pvi-provenance", "aria-label": "逐模型发布标签"});
     panel.append(element("summary", "模型来源与分数"));

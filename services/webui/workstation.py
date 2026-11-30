@@ -49,6 +49,7 @@ ROUTES = {
     "alias_add": ("WRITE", "/api/tags/user-aliases"),
     "alias_retract": ("WRITE", "/api/tags/user-aliases/{id}/retract"),
     "libraries": ("GET", "/api/libraries"),
+    "collection_scan_coverage": ("GET", "/api/collections/scan-coverage"),
     "collection_storage": ("GET", "/api/collections/{id}/storage"),
     "collection_cleanup_preview": ("POST", "/api/collections/{id}/storage/cleanup/preview"),
     "collection_cleanup_confirm": ("WRITE", "/api/collections/{id}/storage/cleanup/confirm"),

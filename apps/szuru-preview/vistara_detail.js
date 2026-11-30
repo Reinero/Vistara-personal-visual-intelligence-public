@@ -184,9 +184,8 @@ function structure(root, ctx) {
         .then(() => { feedback.textContent = "已复制文件名"; })
         .catch(() => { feedback.textContent = "无法访问剪贴板"; }), "复制文件名"), "copy");
     headLeft.append(back, title, copy);
-    if (Number.isInteger(ctx.position) && ctx.totalCount > 0) {
-        headLeft.append(element("span", (ctx.position + 1) + " / " + ctx.totalCount, {class: "vistara-detail-index"}));
-    }
+    const positionBadge = element("span", "", {class: "vistara-detail-index", hidden:""});
+    headLeft.append(positionBadge);
     if (originalSupported(ctx.post)) {
         const original = element("a", "查看原图", {href: ctx.post.contentUrl, target: "_blank", rel: "noreferrer",
             class: "vistara-detail-original"});
@@ -227,7 +226,7 @@ function structure(root, ctx) {
             sessionStorage.setItem("pvi-detail-inspector", inspector.hidden ? "closed" : "open");
         }
     });
-    return {stage, viewport, film, inspectorToggle, back, dimensions};
+    return {stage, viewport, film, inspectorToggle, back, dimensions, positionBadge};
 }
 
 let relativeNavigation = null;
@@ -296,15 +295,8 @@ function cancelRelative() {
 }
 
 function connect(root, layout, control, ctx, previous, next) {
-    relativeView = ctx.editMode ? null : ctx;
-    const intent = relativeNavigation;
-    if (intent && intent.route === router.ctx && intent.loading) {
-        intent.view = ctx;
-        intent.position = ctx.position;
-        intent.loading = false;
-        queueMicrotask(() => advanceRelative(intent));
-    }
-    const {stage, viewport, film, inspectorToggle, back, dimensions} = layout;
+    const route = router.ctx;
+    const {stage, viewport, film, inspectorToggle, back, dimensions, positionBadge} = layout;
     const supported = originalSupported(ctx.post);
     const fitModes = {"fit-both": "适应全图", "fit-width": "适宽", "fit-height": "适高", "fit-original": "1:1 原图"};
     const fitActions = {"fit-both": "fitBoth", "fit-width": "fitWidth", "fit-height": "fitHeight", "fit-original": "fitOriginal"};
@@ -348,24 +340,33 @@ function connect(root, layout, control, ctx, previous, next) {
         sessionStorage.setItem("pvi-detail-film", open ? "open" : "closed");
     }
     showFilm(sessionStorage.getItem("pvi-detail-film") !== "closed");
-    const strip = ctx.filmstrip && ctx.filmstrip.length ? ctx.filmstrip : [ctx.post.id];
     const items = element("div", "", {class:"vistara-detail-film-items"});
-    strip.forEach((id, index) => {
-        const current = id === ctx.post.id;
-        const position = (ctx.filmstripStart || 0) + index + 1;
-        const label = "第 " + position + " 张" + (current ? " · 当前图片" : "");
-        const navigate = ctx.editMode ? ctx.getPostEditUrl : ctx.getPostUrl;
-        const item = current ? element("div", "", {"aria-current":"true", title:label})
-            : button("", () => router.show(navigate(id, ctx.parameters)), "底片 · " + label);
-        const thumbnail = element("img", "", {src:"/media/" + encodeURIComponent(id) + "/thumbnail", alt:"", decoding:"async"});
-        thumbnail.addEventListener("load", () => {
-            const ratio = thumbnail.naturalWidth / thumbnail.naturalHeight;
-            item.style.setProperty("--film-width", Math.round(51 * Math.max(.78, Math.min(1.8, ratio))) + "px");
+    const loading = element("p", "", {class:"pvi-detail-neighbor-progress", role:"status"});
+    loading.append(element("span","正在加载相邻图片…"),
+        element("progress","",{"aria-label":"正在加载相邻图片"}));
+    film.append(loading, items);
+    function showNeighbors() {
+        const strip = ctx.filmstrip && ctx.filmstrip.length ? ctx.filmstrip : [ctx.post.id];
+        strip.forEach((id, index) => {
+            const current = id === ctx.post.id;
+            const position = (ctx.filmstripStart || 0) + index + 1;
+            const label = "第 " + position + " 张" + (current ? " · 当前图片" : "");
+            const navigate = ctx.editMode ? ctx.getPostEditUrl : ctx.getPostUrl;
+            const item = current ? element("div", "", {"aria-current":"true", title:label})
+                : button("", () => router.show(navigate(id, ctx.parameters)), "底片 · " + label);
+            const thumbnail = element("img", "", {src:"/media/" + encodeURIComponent(id) + "/thumbnail", alt:"", decoding:"async"});
+            thumbnail.addEventListener("load", () => {
+                const ratio = thumbnail.naturalWidth / thumbnail.naturalHeight;
+                item.style.setProperty("--film-width", Math.round(51 * Math.max(.78, Math.min(1.8, ratio))) + "px");
+            });
+            item.append(thumbnail, element("span", position, {class:"vistara-film-number"}));
+            items.append(item);
         });
-        item.append(thumbnail, element("span", position, {class:"vistara-film-number"}));
-        items.append(item);
-    });
-    film.append(items);
+        requestAnimationFrame(() => {
+            const item = items.querySelector("[aria-current]");
+            if (film.scrollWidth > film.clientWidth && item) film.scrollLeft = item.offsetLeft - (film.clientWidth - item.offsetWidth) / 2;
+        });
+    }
     if (!ctx.editMode) {
         let distance = 0;
         film.addEventListener("wheel", event => {
@@ -382,17 +383,42 @@ function connect(root, layout, control, ctx, previous, next) {
             distance = 0;
         }, {passive:false});
     }
-    requestAnimationFrame(() => {
-        const item = items.querySelector("[aria-current]");
-        if (film.scrollWidth > film.clientWidth && item) film.scrollLeft = item.offsetLeft - (film.clientWidth - item.offsetWidth) / 2;
-    });
     const left = withIcon(button("", previous, "上一张"), "angle-left");
     const right = withIcon(button("", next, "下一张"), "angle-right");
     left.className = "vistara-detail-arrow detail-previous";
     right.className = "vistara-detail-arrow detail-next";
-    left.disabled = !ctx.prevPostId;
-    right.disabled = !ctx.nextPostId;
+    left.disabled = right.disabled = true;
     stage.append(left, right);
+    ctx.navigation.then(around => {
+        if (!root.isConnected || router.ctx !== route) return;
+        if (!around) {
+            loading.textContent = "相邻图片暂不可用。";
+            cancelRelative();
+            return;
+        }
+        loading.remove();
+        ctx.prevPostId = around.prev && around.prev.id;
+        ctx.nextPostId = around.next && around.next.id;
+        ctx.position = around.position;
+        ctx.totalCount = around.total_count;
+        ctx.filmstrip = around.filmstrip;
+        ctx.filmstripStart = around.filmstrip_start;
+        if (Number.isInteger(ctx.position) && ctx.totalCount > 0) {
+            positionBadge.textContent = (ctx.position + 1) + " / " + ctx.totalCount;
+            positionBadge.hidden = false;
+        }
+        left.disabled = !ctx.prevPostId;
+        right.disabled = !ctx.nextPostId;
+        showNeighbors();
+        relativeView = ctx.editMode ? null : ctx;
+        const intent = relativeNavigation;
+        if (intent && intent.route === route && intent.loading) {
+            intent.view = ctx;
+            intent.position = ctx.position;
+            intent.loading = false;
+            queueMicrotask(() => advanceRelative(intent));
+        }
+    });
     hud.append(button("−", () => zoomBy(1 / 1.2), "缩小"), zoom, button("+", () => zoomBy(1.2), "放大"),
         fits, backdrop, filmToggle);
     stage.append(hud);

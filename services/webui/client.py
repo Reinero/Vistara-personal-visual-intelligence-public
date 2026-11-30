@@ -358,9 +358,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
 
     def asset(aid):
         result = pvi.read(f"/api/assets/{aid}")
-        enabled = libraries()
-        files = [file for file in result["files"] if file["enabled"] and file["library_id"] in enabled
-                 and file["status"] == "AVAILABLE"]
+        files = [file for file in result["files"] if file["enabled"] and file["status"] == "AVAILABLE"]
         if result["hidden"] or not files:
             raise PreviewError(404, "图像不在当前图库。")
         return result, files[0]
@@ -784,7 +782,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             return detail_around(pvi.read("/api/browse/personal?" + urlencode(params)))
         rule = home_rule(state) if state else posts_rule(query, source, terms, mode, sort)
         uses_tags = rule["filter_query"] or rule.get("tag_status") or rule.get("order_by_tags")
-        page = read_page(rule, snapshot)[0] if snapshot or uses_tags else None
+        page = read_page(rule, snapshot)[0] if uses_tags else None
         origin = {"kind": "CATALOG", "filters": rule["filters"]}
         if uses_tags:
             origin = {

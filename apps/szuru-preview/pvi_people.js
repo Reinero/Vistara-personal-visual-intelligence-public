@@ -518,6 +518,7 @@ function render(layout,panel,expand,ctx,galleryState){
             if(!picked.size)return;
             const selection=photoSelection(g);
             const actions=[["命名并保存人物组",()=>organizePhotos(selection).catch(msg)]];
+            if(a)actions.unshift(["打开图片",()=>a.click()]);
             if(g&&g.saved&&view==="originals")actions.push(["移出已保存人物组",()=>removePhotos(selection,g)]);
             if(g&&g.saved&&g.name)actions.push(["按聚类组移动文件",()=>moveFiles(g,selection.assets).catch(msg)]);
             contextMenu(event,a||tiles()[0],actions);

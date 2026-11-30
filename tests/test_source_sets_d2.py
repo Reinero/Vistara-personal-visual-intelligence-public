@@ -1834,6 +1834,9 @@ def test_bulk_tag_cleanup_publishes_removals_without_model_jobs(dual):
     payload = {"filter_query": "raw_tag:test_shape",
                "prediction_scope": {"selection": "ALL_ACTIVE", "support": "ANY", "source_ids": []}}
     assert post(api, "/api/browse/home", payload)["total_count"] == len(ids)
+    before = api.get("/api/collections/scan-coverage").json()["items"][0]
+    assert before["total"] == before["tags_completed"] == len(ids)
+    assert [m["completed"] for m in before["models"]] == [len(ids), len(ids)]
     with c.store.read() as tx:
         jobs_before = set(tx.connection.execute(text(
             "SELECT job_id FROM jobs WHERE kind='workflows.tags.predict'"
@@ -1846,6 +1849,9 @@ def test_bulk_tag_cleanup_publishes_removals_without_model_jobs(dual):
     assert result["projection_job"]
     drain(c)
     assert post(api, "/api/browse/home", payload)["total_count"] == 0
+    after = api.get("/api/collections/scan-coverage").json()["items"][0]
+    assert after["total"] == len(ids) and after["tags_completed"] == 0
+    assert [m["completed"] for m in after["models"]] == [0, 0]
     with c.store.read() as tx:
         job = c.jobs.get(tx, result["projection_job"])
         assert job["state"] == "SUCCEEDED" and job["payload"]["purpose"] == "collection_tag_cleanup"

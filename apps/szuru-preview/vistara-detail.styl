@@ -628,3 +628,39 @@ body[data-mode] #content-holder > .vistara-detail
         height: 32px
     .vistara-detail-hud
         font-size: 11px
+
+
+.pvi-detail-loading
+    position fixed
+    z-index 10
+    inset auto auto 3rem 50%
+    transform translateX(-50%)
+    display grid
+    gap .3rem
+    padding .6rem .85rem
+    border-radius .65rem
+    background #1c2638
+    color #fff
+    box-shadow 0 .3rem 1.2rem #0006
+    text-align center
+    pointer-events none
+
+.pvi-detail-neighbor-progress
+    display flex
+    gap .6rem
+    align-items center
+    margin .35rem .6rem
+
+.pvi-collection-coverage
+    display grid
+    gap .35rem
+    grid-column 1 / -1
+
+    div
+        display flex
+        flex-wrap wrap
+        gap .5rem
+        align-items center
+
+    progress
+        max-width 10rem

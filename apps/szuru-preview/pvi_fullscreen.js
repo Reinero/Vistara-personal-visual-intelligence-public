@@ -218,6 +218,11 @@ function register() {
                 name.select();
             }
         }
+        const link = event.target.closest("a.pvi-library-tile");
+        if (link) add("打开图片", () => {
+            menu.close();
+            link.click();
+        });
         add("全屏查看原图", () => {
             menu.close();
             open(...args);
