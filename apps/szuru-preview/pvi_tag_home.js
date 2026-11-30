@@ -50,7 +50,10 @@ function storageDetails(libraryId){
         finally{loading=false;}
     }
     async function confirmCleanup(kind,title,opener){
-        const selection=await call("collection_cleanup_preview",libraryId,{kind});
+        status.textContent="正在核对清理范围…";
+        let selection;
+        try{selection=await call("collection_cleanup_preview",libraryId,{kind});}
+        finally{status.textContent="";}
         const {d,body,status:message}=popup(title);
         d.setAttribute("aria-label",title);
         body.append(element("strong",selection.library));
@@ -59,6 +62,14 @@ function storageDetails(libraryId){
                 selection.removable_results+" 条，带历史引用或共享存储的预测保留。"));
             if(selection.legacy_files)body.append(element("p","现有 "+selection.legacy_files+" 个旧版明文预测文件，占 "+
                 format(selection.legacy_bytes)+"。清理时会无损压缩其中需要保留的历史预测。"));
+        }else if(kind==="missing"){
+            body.append(element("p","确认缺失 "+selection.missing_files+" 个图片路径，涉及 "+
+                selection.retired_assets+" 张没有其他登记副本的图片。"+
+                (selection.shared_assets?"另有 "+selection.shared_assets+" 张图片保留共享数据。":"")));
+            if(selection.cache_files)body.append(element("p","预计可清理 "+selection.cache_files+
+                " 个缓存文件，约 "+format(selection.cache_bytes)+"。"));
+            if(selection.unknown_files)body.append(element("p","有 "+selection.unknown_files+
+                " 个路径无法确认，已跳过。"));
         }else if(kind==="previews"){
             body.append(element("p","可清理 "+selection.preview_entries+" 项预览，共 "+format(selection.preview_bytes)+"。"));
         }else{
@@ -67,22 +78,33 @@ function storageDetails(libraryId){
         }
         body.append(element("p",kind==="previews"
             ?"共享图片的预览、原图、缩略图和扫描结果会保留。再次查看时可重建预览。"
-            :"共享图片保留扫描结果。原图、缩略图和预览缓存保留。"));
-        const affected=kind==="previews"?selection.preview_entries:kind==="tags"?selection.tagged_assets:selection.scanned_assets;
+            :kind==="missing"
+                ?"清理图库登记和独占缩略图、预览缓存。磁盘上的原图和历史标签记录保留。"
+                :"共享图片保留扫描结果。原图、缩略图和预览缓存保留。"));
+        const affected={previews:selection.preview_entries,tags:selection.tagged_assets,
+            people:selection.scanned_assets,missing:selection.missing_files+selection.cache_files}[kind];
         if(selection.blocked){message.textContent="相关任务仍在排队或运行。任务完成后可重新预览。";}
-        else if(!affected){message.textContent=kind==="previews"?"没有可清理的独占预览缓存。":"没有可清理的独占扫描结果。";}
+        else if(!affected){message.textContent={
+            previews:"没有可清理的独占预览缓存。",missing:"没有确认缺失的图片或待清理缓存。",
+        }[kind]||"没有可清理的独占扫描结果。";}
         else{
             const key=crypto.randomUUID();
             const close=d.lastElementChild;
             const confirm=safe("确认"+title,async()=>{
                 close.disabled=true;
                 if(kind==="tags")message.textContent="正在清理标签预测和压缩旧文件…";
+                if(kind==="missing")message.textContent="正在复核缺失路径并清理缓存…";
                 try{
                     const result=await call("collection_cleanup_confirm",libraryId,{kind,preview:selection.preview},{},key);
                     confirm.remove();
                     await load();
                     message.textContent=kind==="previews"
                         ?"已清理预览缓存，释放 "+format(result.released_bytes)+"。"
+                        :kind==="missing"
+                        ?"已清理 "+result.missing_files+" 个缺失图片登记，删除 "+result.removed_cache_files+
+                         " 个缓存文件，释放 "+format(result.released_bytes)+"。详情见系统日志。"+
+                         (result.pending_cache_files?"还有 "+result.pending_cache_files+" 个缓存文件待清理，可稍后重试。":"")+
+                         (result.projection_job?"正在更新标签索引。":"")
                         :kind==="people"
                         ?"已清理人脸记录。已释放的数据库页可供图库复用。"
                         :"已清理当前预测，净释放 "+format(result.released_bytes)+"。"+
@@ -99,7 +121,7 @@ function storageDetails(libraryId){
         d.addEventListener("close",()=>{if(opener.isConnected)opener.focus();});
     }
     const actions=element("div","",{class:"collection-actions"});
-    for(const [kind,title] of [["tags","清理标签预测"],["people","清理人脸数据"],["previews","清理预览缓存"]]){
+    for(const [kind,title] of [["tags","清理标签预测"],["people","清理人脸数据"],["previews","清理预览缓存"],["missing","清理缺失图片"]]){
         const opener=safe(title,()=>confirmCleanup(kind,title,opener),status);
         actions.append(opener);
     }

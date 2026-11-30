@@ -100,7 +100,9 @@ def collection_storage(container, library_id):
                 status='AVAILABLE' OR (status='DISABLED' AND status_before_disable='AVAILABLE')
             )
         """), params).scalar_one()
-        asset_ids = "SELECT DISTINCT asset_id FROM asset_files WHERE library_id=:library_id AND asset_id IS NOT NULL"
+        asset_ids = """SELECT DISTINCT asset_id FROM asset_files
+            WHERE library_id=:library_id AND asset_id IS NOT NULL AND error_code IS NOT 'COLLECTION_MISSING_CLEANED'
+        """
         assets = connection.execute(text(f"""
             SELECT sha256, thumbnail_ref FROM assets
             WHERE asset_id IN ({asset_ids}) AND retired_at IS NULL

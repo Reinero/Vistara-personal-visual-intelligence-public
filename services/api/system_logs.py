@@ -6,6 +6,8 @@ from typing import Literal
 from fastapi import Query
 from sqlalchemy import text
 
+from pvi_core.workflows.collection_missing_cleanup import ACTION as MISSING_CLEANUP
+
 REASONS = {
     "PIXEL_LIMIT_EXCEEDED": "图片像素超过本项目的入库上限，请检查图像尺寸或项目限额。",
     "IMAGE_DECODE_FAILED": "图片无法解码，请确认原图能正常打开，再重试失败项。",
@@ -45,6 +47,7 @@ ACTIONS = {
     "people.edit": "调整人物组",
     "people.move_files": "按人物组移动文件",
     "libraries.rename": "重命名合集",
+    MISSING_CLEANUP: "清理缺失图片",
     "assets.rename": "重命名原图",
     "assets.organization": "更新图片收藏、评分或备注",
     "assets.root_relocation": "更新图库登记路径",
@@ -233,15 +236,17 @@ def register_system_logs(app, container):
                            CASE WHEN kind='worker.state' THEN json_extract(data_json,'$.kind') ELSE kind END AS action,
                            entity_id, json_extract(data_json,'$.state') AS status,
                            json_extract(data_json,'$.code') AS error_code,
-                           CASE WHEN kind='worker.state' AND json_extract(data_json,'$.state')='FAILED' THEN 'ERROR'
+                           CASE WHEN kind=:cleanup THEN data_json END AS cleanup,
+                           CASE WHEN kind=:cleanup AND json_extract(data_json,'$.state')='PARTIAL' THEN 'WARNING'
+                                WHEN kind='worker.state' AND json_extract(data_json,'$.state')='FAILED' THEN 'ERROR'
                                 WHEN kind='worker.state' AND json_extract(data_json,'$.code')='SUPERSEDED' THEN 'INFO'
                                 WHEN kind='worker.state' AND json_extract(data_json,'$.state') IN ('PARTIAL','CANCELLED') THEN 'WARNING'
                                 ELSE 'INFO' END AS severity
                     FROM audit_events WHERE local_user_id=:user
                     UNION ALL
-                    SELECT created_at,'q:'||job_id,kind,job_id,'QUEUED',NULL,'INFO' FROM jobs
+                    SELECT created_at,'q:'||job_id,kind,job_id,'QUEUED',NULL,NULL,'INFO' FROM jobs
                     UNION ALL
-                    SELECT updated_at,'j:'||j.job_id,kind,j.job_id,state,json_extract(error_json,'$.code'),
+                    SELECT updated_at,'j:'||j.job_id,kind,j.job_id,state,json_extract(error_json,'$.code'),NULL,
                            CASE WHEN state='FAILED' THEN 'ERROR'
                                 WHEN json_extract(error_json,'$.code')='SUPERSEDED' THEN 'INFO'
                                 WHEN state IN ('PARTIAL','CANCELLED') THEN 'WARNING' ELSE 'INFO' END
@@ -263,7 +268,7 @@ def register_system_logs(app, container):
             """), {"user": container.store.local_user(tx), "module": module,
                    "level": level, "before": before, "size": limit + 1, "keyword": keyword,
                    "actions": json.dumps(actions), "statuses": json.dumps(statuses),
-                   "reasons": json.dumps(reason_codes)}).mappings().all()
+                   "reasons": json.dumps(reason_codes), "cleanup": MISSING_CLEANUP}).mappings().all()
             job_ids = json.dumps(list({row["entity_id"] for row in rows[:limit]}))
             jobs = {row.job_id: row for row in tx.connection.execute(text("""
                 SELECT j.job_id,j.state,j.checkpoint_json,l.display_name AS collection
@@ -290,7 +295,21 @@ def register_system_logs(app, container):
                 work = _work_summary(r["action"], r["status"], _checkpoint(job.checkpoint_json)) if (
                     job and r["status"] == job.state and job.state in {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"}
                 ) else {}
+                cleanup = _checkpoint(r["cleanup"])
+                collection = job.collection if job else cleanup.get("collection")
+                if cleanup:
+                    result = cleanup["result"]
+                    work = {
+                        "counts": [
+                            {"label": "清理缺失图片登记", "value": cleanup["missing_files"]},
+                            {"label": "删除缓存文件", "value": result["removed_cache_files"]},
+                        ],
+                        "outcome": f"实际释放缓存空间 {result['released_bytes']:,} 字节。"
+                                   + (f" 还有 {result['pending_cache_files']} 个缓存文件待清理。"
+                                      if result["pending_cache_files"] else ""),
+                        "released_bytes": result["released_bytes"],
+                    }
                 items.append({"at": r["at"], "module": r["module"], "level": r["severity"], "title": title,
                               "action": r["action"], "id": r["entity_id"], "errors": errors,
-                              "collection": job.collection if job else None, **work})
+                              "collection": collection, **work})
         return {"items": items, "modules": MODULES, "next": rows[limit-1]["cursor"] if len(rows)>limit else None}

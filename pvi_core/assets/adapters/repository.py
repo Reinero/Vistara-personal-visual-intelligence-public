@@ -246,7 +246,9 @@ class SQLAssets:
             tx.connection.execute(
                 text(
                     "UPDATE asset_files SET status=CASE WHEN status_before_disable='MISSING' "
-                    "THEN 'MISSING' ELSE 'UNREADABLE' END,error_code='REVERIFY_REQUIRED',revision=revision+1 "
+                    "THEN 'MISSING' ELSE 'UNREADABLE' END,"
+                    "error_code=CASE WHEN error_code='COLLECTION_MISSING_CLEANED' THEN error_code "
+                    "ELSE 'REVERIFY_REQUIRED' END,revision=revision+1 "
                     "WHERE library_id=:id"
                 ),
                 {"id": library_id},

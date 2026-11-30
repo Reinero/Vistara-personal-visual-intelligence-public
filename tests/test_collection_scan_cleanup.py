@@ -1,4 +1,5 @@
 from array import array
+from pathlib import Path
 from uuid import uuid4
 
 from PIL import Image
@@ -132,3 +133,212 @@ def test_installed_default_storage_follows_installation_and_preserves_legacy(mon
     config.parent.mkdir(parents=True)
     config.touch()
     assert default_data_dir() == root / "library-data"
+
+
+def test_cleanup_compacts_published_loose_files_and_allows_same_selection_rescan(tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    from fastapi.testclient import TestClient
+    from test_annotations_api import post
+    from test_tag_projection import query
+
+    from pvi_core.bootstrap.container import build, maintenance
+    from pvi_core.platform.config import Settings
+    from pvi_core.vision.prediction_storage import read_frame
+    from services.api.app import create_app
+
+    class Model:
+        def __init__(self, manifest):
+            self.size = manifest["output_dimension"]
+
+        def predict(self, raw):
+            return [0.2, 0.9] + [0.123456789] * (self.size - 2)
+
+    source = tmp_path / "images"
+    other = tmp_path / "shared"
+    source.mkdir()
+    other.mkdir()
+    shared = source / "shared.png"
+    sole = source / "sole.png"
+    Image.new("RGB", (80, 60), "blue").save(shared)
+    Image.new("RGB", (80, 60), "red").save(sole)
+    (other / "shared.png").write_bytes(shared.read_bytes())
+    data = tmp_path / "library"
+    c = build(Settings(data_dir=data, modules={"taxonomy": True, "vision_tagger": True}),
+              initialize=True, tagger_factory=Model)
+    try:
+        with TestClient(create_app(c, "isolated")) as api:
+            api.headers["Authorization"] = "Bearer isolated"
+            library = register(api, c, source, "legacy-predictions")
+            register(api, c, other, "shared-fixture")
+            model, *_ = register_synthetic_tagger(c, tmp_path, label_count=1200)
+            profile = post(api, "/api/tags/prediction-profiles", {
+                "tagger_fingerprint": model["fingerprint"],
+                "vocabulary_pack_version": "synthetic-v1",
+                "policy": {"thresholds": {"general": 0.5}, "enabled_categories": ["general"],
+                           "mutual_exclusions": [], "margin": 0},
+            }, status=201)
+            pid = profile["profile_id"]
+            with c.store.read() as tx:
+                ids = [row[0] for row in tx.connection.execute(text("SELECT asset_id FROM assets ORDER BY asset_id"))]
+
+            def selection():
+                return api.post("/api/tags/predictions/preview-selection", json={
+                    "asset_ids": ids, "profile_id": pid, "include_hidden": False,
+                }).json()
+
+            def scan_labels(key):
+                chosen = selection()
+                run = post(api, "/api/tags/prediction-runs", {
+                    "selection_id": chosen["selection_id"], "profile_id": pid,
+                    "expected_catalog_revision": chosen["catalog_revision"],
+                }, key=key, status=202)
+                run_worker(c, once=True)
+                assert api.get(f"/api/tags/prediction-runs/{run['run_id']}").json()["state"] == "SUCCEEDED"
+                return run
+
+            with monkeypatch.context() as old:
+                old.setattr("pvi_core.vision.tagging.encode_output", lambda raw: (raw, ".json"))
+                before = scan_labels("old-format")
+            post(api, f"/api/tags/prediction-profiles/{pid}/activate", {
+                "selection_id": selection()["selection_id"], "expected_activation_revision": 0,
+                "confirm_partial": False,
+            }, status=202)
+            run_worker(c, once=True)
+            assert query(api, "raw_tag:test_shape")["count"] == 2
+            with c.store.read() as tx:
+                old = c.taggers.cached(tx, sha256(sole.read_bytes()).hexdigest(), model["fingerprint"])
+                shared_row = c.taggers.cached(tx, sha256(shared.read_bytes()).hexdigest(), model["fingerprint"])
+            raw = (data / old["output_ref"]).read_bytes()
+            assert len(raw) > 8192 and old["output_ref"].endswith(".json")
+
+            preview = api.post(cleanup_url(library, "preview"), json={"kind": "tags"}).json()
+            assert preview["legacy_files"] == 1 and preview["legacy_bytes"] == len(raw)
+            assert preview["shared_assets"] == 1 and preview["retained_results"] == 1
+            body = {"kind": "tags", "preview": preview["preview"]}
+            result = post(api, cleanup_url(library, "confirm"), body, key="compressed-cleanup")
+            frame = data / (old["output_ref"] + ".zst")
+            assert result["compacted_files"] == 1
+            assert result["released_bytes"] == len(raw) - frame.stat().st_size > 0
+            assert result["pending_reclaim_bytes"] == 0
+            assert not (data / old["output_ref"]).exists()
+            assert (data / shared_row["output_ref"]).is_file()
+            assert read_frame(frame, old["checksum"]) == raw
+            assert c.taggers.output(old)["scores"][1] == 0.9  # A read already holding the old filename.
+            assert post(api, cleanup_url(library, "confirm"), body, key="compressed-cleanup") == result
+            run_worker(c, once=True)
+            assert query(api, "raw_tag:test_shape")["count"] == 1
+            backup = tmp_path / "backed-up"
+            maintenance().backup(c.store, data, backup)
+            maintenance().restore(backup, tmp_path / "restored")
+            assert (tmp_path / "restored" / frame.relative_to(data)).is_file()
+
+            after = scan_labels("same-selection-after-cleanup")
+            assert after["run_id"] != before["run_id"]
+            assert query(api, "raw_tag:test_shape")["count"] == 2
+            assert not (data / old["output_ref"]).exists()
+            assert sole.is_file() and shared.is_file()
+    finally:
+        c.store.engine.dispose()
+
+
+
+def test_missing_cleanup_rechecks_originals_preserves_shared_and_logs_reclaimed_space(
+    container, client, source, tmp_path
+):
+    deleted = source / "deleted.png"
+    Image.new("RGB", (80, 60), "red").save(deleted)
+    original = deleted.read_bytes()
+    shared = source / "blue.png"
+    other = tmp_path / "other-copy"
+    other.mkdir()
+    (other / shared.name).write_bytes(shared.read_bytes())
+    library = register(client, container, source, "missing-target")
+    register(client, container, other, "missing-other")
+    with container.store.read() as tx:
+        db = tx.connection
+        rows = {Path(p).name: (asset, sha, ref) for p, asset, sha, ref in db.execute(text("""
+            SELECT f.normalized_path,a.asset_id,a.sha256,a.thumbnail_ref FROM asset_files f
+            JOIN assets a USING(asset_id) WHERE f.library_id=:id
+        """), {"id": library})}
+    removed_asset, digest, ref = rows[deleted.name]
+    cache = container.assets.files.renditions
+    cache.generate(original, digest, "fit1600", lambda: None)
+    thumb = container.settings.data_dir / "thumbnails" / ref
+    shared_thumb = container.settings.data_dir / "thumbnails" / rows[shared.name][2]
+    pairs = cache.cache_pairs({digest})
+    assert len(pairs) == 1
+    cache_files = [cache.root / name for name in pairs[0][1:3]]
+    expected = sum(p.stat().st_size for p in [thumb, *cache_files])
+
+    def preview():
+        response = client.post(cleanup_url(library, "preview"), json={"kind": "missing"})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def confirm(plan, key):
+        return client.post(cleanup_url(library, "confirm"), json={"kind": "missing", "preview": plan["preview"]},
+                           headers={"Idempotency-Key": key})
+
+    deleted.unlink()
+    shared.unlink()
+    plan = preview()
+    assert (plan["missing_files"], plan["retired_assets"], plan["shared_assets"]) == (2, 1, 1)
+    assert plan["cache_files"] == 3 and plan["cache_bytes"] == expected
+    assert thumb.is_file()
+    deleted.write_bytes(original)
+    assert confirm(plan, "restored").status_code == 409
+    assert thumb.is_file()
+
+    deleted.unlink()
+    done = confirm(preview(), "confirmed")
+    assert done.status_code == 200, done.text
+    result = done.json()
+    assert result["missing_files"] == 2 and result["removed_cache_files"] == 3
+    assert result["released_bytes"] == expected and not result["pending_cache_files"]
+    assert not any(p.exists() for p in [thumb, *cache_files])
+    assert shared_thumb.is_file() and (other / shared.name).is_file()
+    with container.store.read() as tx:
+        assert tx.connection.execute(text("SELECT retired_at FROM assets WHERE asset_id=:id"),
+                                     {"id": removed_asset}).scalar_one()
+        assert not tx.connection.exec_driver_sql("PRAGMA foreign_key_check").all()
+    again = preview()
+    assert not again["missing_files"] and not again["cache_files"]
+    events = client.get("/api/system/logs", params={"module": "library", "q": "清理缺失图片"}).json()["items"]
+    assert len(events) == 1
+    assert events[0]["collection"] == "missing-target" and events[0]["released_bytes"] == expected
+    assert [item["value"] for item in events[0]["counts"]] == [2, 3]
+
+    source.rename(tmp_path / "offline")
+    offline = client.post(cleanup_url(library, "preview"), json={"kind": "missing"})
+    assert offline.status_code == 409
+
+
+def test_missing_cleanup_retries_locked_cache_without_double_counting(container, client, source, monkeypatch):
+    library = register(client, container, source, "locked-missing")
+    with container.store.read() as tx:
+        ref = tx.connection.execute(text("SELECT thumbnail_ref FROM assets")).scalar_one()
+    thumb = container.settings.data_dir / "thumbnails" / ref
+    size = thumb.stat().st_size
+    (source / "blue.png").unlink()
+    unlink = Path.unlink
+    with monkeypatch.context() as patch:
+        def locked(path, *args, **kwargs):
+            if path == thumb:
+                raise PermissionError(path)
+            return unlink(path, *args, **kwargs)
+        patch.setattr(Path, "unlink", locked)
+        plan = client.post(cleanup_url(library, "preview"), json={"kind": "missing"}).json()
+        body = {"kind": "missing", "preview": plan["preview"]}
+        headers = {"Idempotency-Key": "locked"}
+        reply = client.post(cleanup_url(library, "confirm"), json=body, headers=headers)
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["pending_cache_files"] == 1 and reply.json()["released_bytes"] == 0
+    assert client.post(cleanup_url(library, "confirm"), json=body, headers=headers).json() == reply.json()
+    plan = client.post(cleanup_url(library, "preview"), json={"kind": "missing"}).json()
+    assert plan["missing_files"] == 0 and plan["cache_files"] == 1
+    retry = client.post(cleanup_url(library, "confirm"), json={"kind": "missing", "preview": plan["preview"]},
+                        headers={"Idempotency-Key": "unlocked"})
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["released_bytes"] == size and retry.json()["pending_cache_files"] == 0
+    assert not thumb.exists()

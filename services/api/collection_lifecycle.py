@@ -15,6 +15,7 @@ from pvi_core.kernel.tag_types import canonical
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.config import StrictModel
 from pvi_core.workflows.collection_lifecycle import CollectionLifecycle
+from pvi_core.workflows.collection_missing_cleanup import apply_missing, finish_missing, plan_missing
 from pvi_core.workflows.collection_scan_cleanup import apply_cleanup, plan_cleanup, reclaim_loose_predictions
 from pvi_core.workflows.collection_storage import collection_storage
 
@@ -47,7 +48,7 @@ class DesktopRetry(Retry):
 
 
 class CleanupSelection(StrictModel):
-    kind: Literal["tags", "people", "previews"]
+    kind: Literal["tags", "people", "previews", "missing"]
 
 
 class CleanupConfirmation(CleanupSelection):
@@ -68,7 +69,10 @@ def register_collection_lifecycle(app, c, mutate, token):
     @app.post("/api/collections/{library_id}/storage/cleanup/preview")
     def cleanup_preview(library_id: UUID, body: CleanupSelection):
         with c.store.read() as tx:
-            view, fingerprint, *_ = plan_cleanup(c, tx, str(library_id), body.kind)
+            if body.kind == "missing":
+                view, fingerprint, *_ = plan_missing(c, tx, str(library_id))
+            else:
+                view, fingerprint, *_ = plan_cleanup(c, tx, str(library_id), body.kind)
         expires = int(time.time()) + 600
         signed = cleanup_signature(library_id, body.kind, expires, fingerprint)
         return dict(view, preview=f"{expires}.{fingerprint}.{signed}")
@@ -82,12 +86,16 @@ def register_collection_lifecycle(app, c, mutate, token):
                 signed, cleanup_signature(library_id, body.kind, expiry, fingerprint)
             ):
                 raise PVIError("COLLECTION_PREVIEW_STALE", "清理预览已失效，请重新预览。", 409)
+            if body.kind == "missing":
+                return 200, apply_missing(c, tx, str(library_id), fingerprint)
             return 200, apply_cleanup(c, tx, str(library_id), body.kind, fingerprint)
 
         _, result = c.store.mutate(
             request.method, request.url.path, request.headers.get("idempotency-key", ""),
             request.state.payload, action,
         )
+        if body.kind == "missing":
+            return finish_missing(c, str(library_id), result)
         if body.kind == "previews":
             return result
         files = result.pop("reclaim_files")

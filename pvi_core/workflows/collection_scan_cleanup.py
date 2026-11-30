@@ -57,9 +57,10 @@ def plan_cleanup(c, tx, library_id, kind):
         SELECT a.asset_id, a.sha256, EXISTS (
             SELECT 1 FROM asset_files other JOIN libraries l USING(library_id)
             WHERE other.asset_id=a.asset_id AND l.retired_at IS NULL AND other.library_id<>:id
+              AND other.error_code IS NOT 'COLLECTION_MISSING_CLEANED'
         ) AS shared
         FROM assets a WHERE a.retired_at IS NULL AND a.asset_id IN (
-            SELECT asset_id FROM asset_files WHERE library_id=:id
+            SELECT asset_id FROM asset_files WHERE library_id=:id AND error_code IS NOT 'COLLECTION_MISSING_CLEANED'
         ) ORDER BY a.asset_id
     """), {"id": library_id}).all()
     exclusive = [row.asset_id for row in ownership if not row.shared]

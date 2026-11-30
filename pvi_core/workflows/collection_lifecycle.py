@@ -306,7 +306,8 @@ class CollectionLifecycle:
             if kind == "takeover":
                 db.execute(
                     text("""UPDATE asset_files SET library_id=:library,revision=revision+1,
-                    error_code=CASE WHEN status='DISABLED' THEN 'REVERIFY_REQUIRED' ELSE error_code END,
+                    error_code=CASE WHEN status='DISABLED' AND error_code IS NOT 'COLLECTION_MISSING_CLEANED'
+                                    THEN 'REVERIFY_REQUIRED' ELSE error_code END,
                     status=CASE WHEN status='DISABLED' AND status_before_disable='MISSING' THEN 'MISSING'
                                 WHEN status='DISABLED' THEN 'UNREADABLE' ELSE status END
                     WHERE library_id IN :ids""").bindparams(bindparam("ids", expanding=True)),
