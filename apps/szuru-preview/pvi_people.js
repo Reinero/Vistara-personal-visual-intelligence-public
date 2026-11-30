@@ -1,5 +1,6 @@
 "use strict";
-const {element,button,select,get}=require("./pvi_browse.js");
+const {element,button,select,get,homeUrl}=require("./pvi_browse.js");
+const router=require("./router.js");
 const {call}=require("./pvi_workstation.js");
 const uri=require("./util/uri.js");
 const {galleryControls,watchContinuation}=require("./vistara_gallery_controls.js");
@@ -18,7 +19,7 @@ function render(layout,panel,expand,ctx,galleryState){
     const photoWall=element("div","",{class:"people-photo-wall","aria-label":"人物图库"});
     const photoControls=element("div","",{class:"people-photo-controls"});
     const {modes,sizeLabel}=galleryControls(photoWall,{scrollRoot:photoWall,tileSelector:".people-photo-tile"});
-    const {galleryOrdering,gallerySections}=require("./pvi_library.js");
+    const {folderScopes,mountFolderScope,galleryOrdering,gallerySections}=require("./pvi_library.js");
     const orderHost=element("div","",{class:"people-photo-order"});
     photoControls.append(orderHost,modes,sizeLabel);
     function installOrder(resume){
@@ -30,7 +31,8 @@ function render(layout,panel,expand,ctx,galleryState){
             if(state)show(state.groups.find(g=>g.key===selected));
         },resume);
     }
-    const filtered=()=>Boolean(galleryState.terms&&galleryState.terms!=="[]");
+    const filtered=()=>Boolean(folderScopes(galleryState).length||
+        (galleryState.terms&&galleryState.terms!=="[]"));
     const ordered=()=>Boolean(filtered()||(galleryState.sort_keys||[]).length||
         galleryState.group_by&&galleryState.group_by!=="none");
 
@@ -77,13 +79,15 @@ function render(layout,panel,expand,ctx,galleryState){
     const form=element("form","",{class:"pvi-lib-search"});
     const draft=element("input","",{type:"text"});
     const conditions=element("div","",{class:"pvi-library-result-bar"});
-    form.append(expand,draft,element("button","搜索",{type:"submit"}));
+    const scope=element("div","",{class:"pvi-library-scope"});
+    function applyFilters(change){
+        const next=Object.assign({},galleryState,change,{person:undefined,offset:0});
+        router.show(homeUrl(next),{peopleBrowse:browseState()});
+    }
+    mountFolderScope(scope,galleryState,applyFilters,status);
+    form.append(expand,scope,draft,element("button","搜索",{type:"submit"}));
     search.append(form,conditions);
-    installHomeSearch(search,form,draft,galleryState,change=>{
-        const peopleBrowse=Object.assign(browseState(),change,{match:change.mode,mode:appliedMode});
-        require("./router.js").show(require("./pvi_browse.js").homeUrl(
-            Object.assign({},galleryState,change,{offset:0})),{peopleBrowse});
-    },()=>null,conditions,null);
+    installHomeSearch(search,form,draft,galleryState,applyFilters,()=>null,conditions,null);
     let mode=/^(standard|hdb|step-\d+)$/.test(restored.mode)?restored.mode:"standard";
     let view=["faces","distribution"].includes(restored.view)?restored.view:"originals";
     let state,lastTree=mode==="hdb"?"standard":mode,selected=restored.group||null,sequence=0,timer;
@@ -748,9 +752,10 @@ function render(layout,panel,expand,ctx,galleryState){
         orbits.replaceChildren(fragment);orbits.scrollTop=0;orbitKey=key;orbits.dataset.mode=appliedMode;
     }
     function browseState(){
-        return {view,mode:appliedMode,group:selected,
+        return {view,mode:state?appliedMode:mode,group:selected,
             sort_keys:galleryState.sort_keys||[],group_by:galleryState.group_by||"none",
-            terms:galleryState.terms,source:galleryState.source,match:galleryState.mode};
+            terms:galleryState.terms,source:galleryState.source,match:galleryState.mode,
+            folder_scopes:folderScopes(galleryState),recursive:galleryState.recursive};
     }
     function imageLink(asset,attributes){
         const href=uri.formatClientLink("post",asset,{people:JSON.stringify(browseState())});

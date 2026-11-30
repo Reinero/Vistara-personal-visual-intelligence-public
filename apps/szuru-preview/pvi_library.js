@@ -57,7 +57,8 @@ function returnFromDetail(parameters, assetId) {
             const people = parseRecord(parameters.people);
             if (!people) return false;
             router.show(homeUrl({tab:"people", sort_keys:people.sort_keys, group_by:people.group_by,
-                terms:people.terms,source:people.source,mode:people.match}), {peopleBrowse: people, selectedAsset: assetId});
+                terms:people.terms,source:people.source,mode:people.match,
+                folder_scopes:people.folder_scopes,recursive:people.recursive}), {peopleBrowse: people, selectedAsset: assetId});
             return true;
         } catch (_) {
             return false;
@@ -147,6 +148,21 @@ function dateControls(host, start, end, onApply) {
 function folderScopes(state) {
     return state.folder_scopes&&state.folder_scopes.length ? state.folder_scopes :
         state.library ? [{library: state.library, directory: state.directory || ""}] : [];
+}
+
+function mountFolderScope(host, state, go, status, location = null) {
+    const scopes = folderScopes(state);
+    const apply = folder_scopes => go({library: null, directory: null, folder_scopes});
+    host.append(icon("folder-o"));
+    if (location) host.append(location);
+    else {
+        const picker = require("./pvi_album_scope.js").albumScope(null, element("p","",{role:"status"}), true, {
+            paths: scopes, apply,
+        });
+        host.append(picker.host);
+        picker.load().catch(error => { status.textContent = error.message; });
+    }
+    if (scopes.length) host.append(button("×", () => apply([]), "移除目录范围"));
 }
 
 function folderPanel(host, state, go) {
@@ -606,19 +622,7 @@ function render(ctx) {
     layout.append(panel, content);
     document.getElementById("content-holder").replaceChildren(layout);
     if (state.tab !== "mine") {
-        const scopes = folderScopes(state);
-        current.append(icon("folder-o"));
-        if (isTags) {
-            const picker = require("./pvi_album_scope.js").albumScope(null, element("p","",{role:"status"}), true, {
-                paths: scopes,
-                apply: folder_scopes => go({library: null, directory: null, folder_scopes}),
-            });
-            current.append(picker.host);
-            picker.load().catch(error => { status.textContent = error.message; });
-        } else current.append(location);
-        if (scopes.length) current.append(button("×", () => go({
-            library: null, directory: null, folder_scopes: [],
-        }), "移除目录范围"));
+        mountFolderScope(current, state, go, status, isTags ? null : location);
         if (state.start || state.unknown) {
             current.append(element("span", state.unknown ? "导入日期未知" : "导入日期 " + day(state.start) + " 至 " + dayBefore(state.before)));
             current.append(button("移除日期范围", () => go({start: null, before: null, unknown: false})));
@@ -1100,4 +1104,4 @@ function register(appRouter) {
     appRouter.enter([], render);
 }
 
-module.exports = {galleryOrdering, gallerySections, register, returnFromDetail};
+module.exports = {folderScopes, mountFolderScope, galleryOrdering, gallerySections, register, returnFromDetail};

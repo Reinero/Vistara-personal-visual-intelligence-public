@@ -570,8 +570,9 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             if not isinstance(selection, dict):
                 raise ValueError("invalid selection")
             scope = HomeState.model_validate({
-                **{key: selection[key] for key in ("sort_keys", "group_by", "terms", "source")
-                   if key in selection},
+                **{key: selection[key] for key in (
+                    "sort_keys", "group_by", "terms", "source", "folder_scopes", "recursive",
+                ) if key in selection},
                 "mode": selection.get("match", "AND"),
             })
             keys = scope.sort_keys or []
@@ -751,7 +752,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 params = {"mode": selection.get("mode") or "standard", "group": selection.get("group") or ""}
             except (ValueError, AttributeError):
                 raise PreviewError(422, "人物浏览参数无效。") from None
-            filtered = selection.get("terms") not in (None, "", "[]")
+            filtered = selection.get("folder_scopes") or selection.get("terms") not in (None, "", "[]")
             sorted_originals = selection.get("view") == "originals" and (
                 selection.get("sort_keys") or selection.get("group_by", "none") != "none"
             )
