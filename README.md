@@ -7,7 +7,7 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机打标和整理。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.2"><strong>⬇ 下载 0.2.2 Early Access · Windows 11 x64</strong></a>
+  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.3"><strong>⬇ 下载 0.2.3 Early Access · Windows 11 x64</strong></a>
 </p>
 
 ## 快速上手
@@ -29,6 +29,10 @@
 | **空间占用**     | 在 **合集 → 已配置合集 → 空间占用** 查看原图、缩略图、预览缓存和标签结果。可按单个或所有合集清理标签预测、人脸数据、预览缓存与缺失图片。清理标签后更新搜索索引，重新打标由用户发起。                   |
 
 「系统日志」显示正在执行的后台步骤和清理结果。
+
+## PSD 交互预览
+
+右键 PSD 图片选择「PSD 交互式预览」。图层检查器可展开组、切换显隐、调整预览不透明度或独览图层。点眼睛会切到图层合成，新的清晰画面就绪后才替换旧帧。支持全屏。普通详情和 F11 共用 PSD 内嵌的高清合成图。支持分区的文件放大后按视野读取原生像素。图层调整只用于当前预览会话。
 
 ## 界面预览
 
