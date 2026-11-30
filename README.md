@@ -4,38 +4,53 @@
 
 <h1 align="center">Vistara-pvi</h1>
 
-<p align="center">Personal Visual Intelligence · 面向个人插画收藏的本地图库</p>
+<p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机打标和整理。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.1"><strong>⬇ 下载 Windows 11 x64 桌面版 · Early Access</strong></a>
+  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.1"><strong>⬇ 下载 0.2.1 Early Access · Windows 11 x64</strong></a>
 </p>
 
-从上方发行页的 Assets 下载 Setup 后双击安装。首次安装需联网准备 Python、WebView2 和模型。安装后从开始菜单打开 **Vistara-pvi** 启动 Tauri 桌面应用，或选择 **Vistara-pvi Web** 使用同一图库。**Vistara-pvi 安装维护**提供程序回退和卸载。验收范围及尚待验证的系统工况见发行说明。
+## 快速上手
+
+1. 在发行页的 **Assets** 下载 Setup。首次安装需联网准备 Python、WebView2 和模型。
+2. 从开始菜单打开 **Vistara-pvi** 桌面版，或选择 **Vistara-pvi Web** 在浏览器里使用同一个图库。
+3. 在左栏 **合集** 添加本机图片目录，开始浏览。需要自动标签或人物推荐时，再到 **标签** 或 **人物** 发起扫描。
+
+安装版新建图库默认将数据保存在安装根目录下的 `library-data`。已有图库继续使用原配置。开始菜单的 **Vistara-pvi 安装维护** 提供回退和卸载。
+
+## 核心工作流
+
+| 入口             | 用法                                                                                                                                                         |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **合集与文件夹** | 添加目录并查看入库进度。右键合集可以改 PVI 显示名。文件夹、标签和人物页可按目录筛选，支持多选合集或子目录。                                                  |
+| **看图器与我的** | 用适屏预览、缩放和平移仔细看图。鼠标悬停在底片条上可以用滚轮翻图，也能收藏、评分或加入精选集。                                                               |
+| **标签**         | 按合集启动本地打标，用已发布的标签查图。支持组合条件，也可维护中文候选词和别名。                                                                             |
+| **人物**         | 扫描动漫插画中的人脸，在原图、人脸和聚类分布之间切换。多选原图可拖入已保存人物组，也可以移出。打开 **整理新人** 比对候选，复核后批量确认归组，支持整批撤销。 |
+| **空间占用**     | 在 **合集 → 已配置合集 → 空间占用** 查看原图、缩略图、预览缓存和标签结果。可按合集清理标签预测、人脸数据或独占的预览缓存，共享预览会保留。                   |
 
 ## 界面预览
 
 ![Vistara-pvi 浅色通透琉璃图库的文件夹导航、搜索栏和示例插画](docs/visuals/readme/home.png)
 
-| 图片详情 | 标签工作区 |
-| --- | --- |
-| [![Vistara-pvi 看图器的适屏预览、底片条和信息栏](docs/visuals/readme/detail.png)](docs/visuals/readme/detail.png) | [![Vistara-pvi 标签工作区中的模型标签和图库筛选](docs/visuals/readme/tags.png)](docs/visuals/readme/tags.png) |
+| 图片详情                                                                                                | 标签工作区                                                                                        |
+| ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| [![适屏看图、底片条和人物及标签信息栏](docs/visuals/readme/detail.png)](docs/visuals/readme/detail.png) | [![标签工作区中的模型标签和图库筛选](docs/visuals/readme/tags.png)](docs/visuals/readme/tags.png) |
 
-截图采自 Vistara-pvi v0.2.0 的实际界面，使用「浅色 · 通透琉璃」。图库使用自制示例插画，标签由 WD 实际生成，目录路径已替换为示例名称。
+首页与标签工作区沿用 0.2.0 的示例图库截图。图片详情与下方人物功能使用实机截图。
 
-### 人脸扫描与聚类分布
+### 人物组与整理新人
 
-[![浅色通透琉璃主题下的聚类分布，界面显示扫描 12 张插画和 4 个候选组](docs/visuals/readme/people.png)](docs/visuals/readme/people.png)
+[![已保存人物组的人脸视图和组内原图](docs/visuals/readme/people1.png)](docs/visuals/readme/people1.png)
 
-使用 12 张虚构角色插画进行实际扫描，检出 12 张人脸。图示粒度下得到 4 个候选组，每组 3 张。
+[![整理新人中的建议并入、候选比较和确认按钮](docs/visuals/readme/people.png)](docs/visuals/readme/people.png)
 
-## 能做什么
+从已保存组查看组内人脸，也可以在「整理新人」比较候选和改变目标组。归组结果在确认时写入图库。
 
-| 入口 | 用法 |
-| --- | --- |
-| **合集与文件夹** | 添加本机图片目录，查看后台入库进度。按目录、文件属性和标签筛选，支持规整、原图比例、瀑布流及详情列表。 |
-| **看图器与我的** | 缩放、平移、适屏，使用底片条连续看图，并收藏、评分或加入精选集。 |
-| **标签** | 在选定合集运行本地打标，用已发布的标签搜索，并在词表里维护中文候选词和别名。 |
-| **人物** | 检测动漫插画中的人物，按外观相似度生成候选组，支持人工确认和命名。 |
+## 外部 Agent 接入
+
+Vistara-pvi 提供只读 Streamable HTTP MCP 接口。支持该协议的 Agent 可使用地址和凭据接入授权的图库，列出合集、解析标签名、搜索、核对图片信息和取得原文件。在 Windows 托盘的 **后台状态与任务** 中可按图库开启，默认关闭。
+
+以 **AuraBot** 为例，独立安装接入模块后，在 DSH Web 扩展 **pvi · Vistara 图库** （向DSH说做扩展）中填入 MCP 地址和该图库凭据。在 Windows Docker Desktop 环境下，容器使用 `http://host.docker.internal:47861/mcp`。QQ 工具沿用 AuraBot 的群聊与私聊白名单，发送原文件需启用 AuraBot 的发文件功能。
 
 ## 技术原理
 
@@ -48,11 +63,12 @@ flowchart LR
     M --> C
     C --> E["本机 FastAPI 服务"]
     D --> E
-    E --> F["浏览器界面"]
-    E --> G["CLI / MCP"]
+    E --> F["桌面与 Web 界面"]
+    E --> G["CLI"]
+    E --> H["授权后可用的外部 MCP"]
 ```
 
-入库作业读取本地文件、按哈希去重，并生成供浏览使用的缩略图。WD SwinV2 生成标签，DeepGHS 与 CCIP 分别提供动漫人物检测和相似度特征。标签发布后可在图库检索，候选人物组可在界面确认。Python 后端在本机运行，网页、CLI 和可选的 MCP 共用同一图库。
+后台按哈希复用相同内容的资产，并生成浏览用缩略图。WD SwinV2 和可选的 PixAI 提供标签预测。动漫人物检测与相似度聚类使用 DeepGHS 和 CCIP。桌面与浏览器共用同一个本地后台。
 
 ## 从源码运行
 
@@ -108,12 +124,12 @@ Copy-Item ./configs/wd-swinv2.example.json -Destination $manifest -ErrorAction S
 
 把下列文件下载到 `%LOCALAPPDATA%\PVI-models\people\weights\`，以右栏路径保存。程序只接受这组固定版本，配置时会校验四个权重的 SHA-256。
 
-| 来源文件 | 相对保存路径 |
-| --- | --- |
-| [动漫脸检测 v1.4_s](https://huggingface.co/deepghs/anime_face_detection/blob/784dc4c0bb692351ddcdbe6131a050b17d3025d5/face_detect_v1.4_s/model.onnx) | `face_detect_v1.4_s/model.onnx` |
+| 来源文件                                                                                                                                                   | 相对保存路径                        |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| [动漫脸检测 v1.4_s](https://huggingface.co/deepghs/anime_face_detection/blob/784dc4c0bb692351ddcdbe6131a050b17d3025d5/face_detect_v1.4_s/model.onnx)       | `face_detect_v1.4_s/model.onnx`     |
 | [动漫人物检测 v1.3_s](https://huggingface.co/deepghs/anime_person_detection/blob/e39c744c22432ad01f91dd254fe2b02c8d878b8c/person_detect_v1.3_s/model.onnx) | `anime_person_detection/model.onnx` |
-| [CCIP 特征模型](https://huggingface.co/deepghs/ccip_onnx/blob/eb2acdd29af1703388d3d0c04221add322bc9110/ccip-caformer-24-randaug-pruned/model_feat.onnx) | `ccip_onnx/model_feat.onnx` |
-| [CCIP 距离模型](https://huggingface.co/deepghs/ccip_onnx/blob/eb2acdd29af1703388d3d0c04221add322bc9110/ccip-caformer-24-randaug-pruned/model_metrics.onnx) | `ccip_onnx/model_metrics.onnx` |
+| [CCIP 特征模型](https://huggingface.co/deepghs/ccip_onnx/blob/eb2acdd29af1703388d3d0c04221add322bc9110/ccip-caformer-24-randaug-pruned/model_feat.onnx)    | `ccip_onnx/model_feat.onnx`         |
+| [CCIP 距离模型](https://huggingface.co/deepghs/ccip_onnx/blob/eb2acdd29af1703388d3d0c04221add322bc9110/ccip-caformer-24-randaug-pruned/model_metrics.onnx) | `ccip_onnx/model_metrics.onnx`      |
 
 在仓库根目录执行：
 
@@ -127,7 +143,7 @@ uv pip install --python $peoplePython 'numpy==1.26.4' 'scipy==1.17.1' 'scikit-le
 & $peoplePython -m pvi_core.people.configure --weights $weights --face (Join-Path $weights 'face_detect_v1.4_s\model.onnx')
 ```
 
-从左栏 **人物** 扫描小合集，查看候选组并手动命名。功能面向动漫插画，按外观相似度分组。遮挡、画风变化或长相相似的不同角色都可能造成漏检、误分或合并。
+从左栏 **人物** 扫描小合集。在人脸视图查看候选，或打开 **整理新人** 比较候选后批量确认。遮挡、画风变化或长相相似的角色会影响检测和分组。
 
 </details>
 
@@ -142,8 +158,12 @@ uv run pytest tests/test_project_home.py tests/test_szuru_delivery.py
 
 前端源代码与构建脚本在 [apps/szuru-preview](apps/szuru-preview/)，应用加载 [services/webui/public](services/webui/public/) 中的静态资源。前端重建使用 Node.js 和 npm，Windows 安装包可用 `.\scripts\build_windows_release.ps1` 从已提交源码构建。
 
-本地配置参见 [示例配置](configs/local.example.toml)。对接 MCP 时用 `uv sync --locked --extra agent` 安装可选依赖；同时使用 WD 时加上 `--extra tagger`。启动 PVI 后用 `uv run --no-sync pvi agent connection --config <配置文件>` 获取连接配置。
+本地配置参见 [示例配置](configs/local.example.toml)。从源码使用 stdio MCP 时用 `uv sync --locked --extra agent` 安装可选依赖；同时使用 WD 时加上 `--extra tagger`。启动 PVI 后用 `uv run --no-sync pvi agent connection --config <配置文件>` 获取连接配置。
 
 ## 许可证
 
 PVI 项目代码采用 [GPL-3.0-only](LICENSE)。正式客户端修改自 [Szurubooru](https://github.com/rr-/szurubooru) 的 `2c4686b81c0787aa5bb6666e4fd3886a89af8705`，PVI 版加入了本地合集、浏览、标签和人物功能，改动整理于 2026-11-28，源代码与构建入口见上文。上游许可证保留在 [客户端源码](apps/szuru-preview/LICENSE.md) 和 [静态资源](services/webui/public/LICENSE.md) 中。内置 PixAI 适配涉及的上游代码及其 Apache-2.0 许可另见 [PixAI 来源说明](pvi_core/vision/adapters/NOTICE.pixai.md)。
+
+## 致谢
+
+感谢每一位无私分享代码、模型、文档和经验的开源贡献者。
