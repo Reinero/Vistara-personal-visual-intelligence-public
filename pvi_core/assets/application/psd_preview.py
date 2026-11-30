@@ -192,14 +192,14 @@ class PsdPreview:
             self.close(session.identity)
             raise
 
-    def render(self, identity, visibility=None, solo=None, opacity=None, *, original=False):
+    def render(self, identity, visibility=None, solo=None, opacity=None, *, original=False, viewport=None):
         session = self._find(identity)
         self._validate_current(session)
         if not session.requests.acquire(blocking=False):
             raise PVIError("PSD_PREVIEW_RENDERING", "正在生成上一张预览，请稍后。", 409)
         try:
             request = {"action": "original" if original else "render", "visibility": visibility or {},
-                       "solo": solo, "opacity": opacity or {}}
+                       "solo": solo, "opacity": opacity or {}, "viewport": viewport}
             result = self._exchange(session, request, 30)
             self._validate_current(session)
             return base64.b64decode(result["image"], validate=True)

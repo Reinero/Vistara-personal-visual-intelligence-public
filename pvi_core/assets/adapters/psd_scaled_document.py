@@ -11,11 +11,6 @@ PREVIEW_PIXELS = 32 * 1024**2
 CANVAS_PIXELS = 1_200_000
 
 
-def _bounds(layer, canvas):
-    left, top, right, bottom = layer.bbox
-    return max(0, left), max(0, top), min(canvas[0], right), min(canvas[1], bottom)
-
-
 def _sampled_channel(channel, width, height, xs, ys):
     import numpy as np
     from psd_tools.compression import rle_impl
@@ -83,29 +78,41 @@ def _rgba(layer, source, target):
         return image.resize(target, Image.Resampling.BOX)
 
 
-def scaled_document(psd, layers, edge):
-    from psd_tools import PSDImage
+def supports_regions(psd, layers):
     from psd_tools.constants import Compression, Resource, Tag
 
     if (psd.depth != 8 or psd.color_mode.name != "RGB" or Resource.ICC_PROFILE in psd.image_resources
-            or not layers or max(psd.size) <= edge):
-        return None
-    ids = {id(layer): key for key, layer in layers.items()}
-    areas = 0
+            or not layers):
+        return False
     for layer in layers.values():
         if (layer.kind not in {"pixel", "group"} or (layer.is_group() and layer.clipping) or layer.has_effects() or layer.has_vector_mask()
                 or layer.has_mask() or layer.fill_opacity != 255
                 or Tag.KNOCKOUT_SETTING in layer.tagged_blocks
                 or Tag.CHANNEL_BLENDING_RESTRICTIONS_SETTING in layer.tagged_blocks):
-            return None
+            return False
         if not layer.is_group():
             if any(ch.compression not in {Compression.RAW, Compression.RLE} for ch in layer._channels):
-                return None
-            left, top, right, bottom = _bounds(layer, psd.size)
-            areas += max(0, right - left) * max(0, bottom - top)
+                return False
+    return True
+
+
+def scaled_document(psd, layers, edge):
+    if max(psd.size) <= edge or not supports_regions(psd, layers):
+        return None
+    areas = area_for(layers, (0, 0, *psd.size))
     scale = min(edge / max(psd.size), math.sqrt(CANVAS_PIXELS / (psd.width * psd.height)),
                 math.sqrt(PREVIEW_PIXELS / max(1, areas)))
     size = tuple(max(1, round(side * scale)) for side in psd.size)
+    return region_document(psd, layers, (0, 0, *psd.size), size)
+
+
+def region_document(psd, layers, box, size):
+    from psd_tools import PSDImage
+    from psd_tools.constants import Compression, Tag
+
+    ids = {id(layer): key for key, layer in layers.items()}
+    x, y, right, bottom = box
+    sx, sy = size[0] / (right - x), size[1] / (bottom - y)
     proxy = PSDImage.new("RGBA", size)
     mapping = {}
 
@@ -116,11 +123,16 @@ def scaled_document(psd, layers, edge):
                 new = parent.create_group(opacity=layer.opacity, blend_mode=layer.blend_mode)
                 copy(layer, new)
             else:
-                box = _bounds(layer, psd.size)
-                left, top, right, bottom = (round(value * scale) for value in box)
-                target = max(1, right - left), max(1, bottom - top)
-                with _rgba(layer, box, target) as image:
-                    new = parent.create_pixel_layer(image, top=top, left=left, opacity=layer.opacity,
+                cropped = _intersect(layer.bbox, box)
+                left, top, right, bottom = cropped
+                x1, x2 = round((left - x)*sx), round((right - x)*sx)
+                y1, y2 = round((top - y)*sy), round((bottom - y)*sy)
+                # Keep transparent placeholders so clipping chains preserve their bases.
+                target = max(1, x2 - x1), max(1, y2 - y1)
+                from PIL import Image
+
+                with (_rgba(layer, cropped, target) if x2 > x1 and y2 > y1 else Image.new("RGBA", (1, 1))) as image:
+                    new = parent.create_pixel_layer(image, top=max(0, y1), left=max(0, x1), opacity=layer.opacity,
                                                     blend_mode=layer.blend_mode, compression=Compression.RAW)
             new.visible = layer.visible
             if layer.clipping:
@@ -132,3 +144,17 @@ def scaled_document(psd, layers, edge):
 
     copy(psd, proxy)
     return proxy, mapping
+
+
+def _intersect(first, second):
+    return (max(first[0], second[0]), max(first[1], second[1]),
+            min(first[2], second[2]), min(first[3], second[3]))
+
+
+def area_for(layers, box):
+    areas = 0
+    for layer in layers.values():
+        if not layer.is_group():
+            left, top, right, bottom = _intersect(layer.bbox, box)
+            areas += max(1, right - left) * max(1, bottom - top) if right > left and bottom > top else 1
+    return areas

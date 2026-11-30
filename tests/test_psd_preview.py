@@ -158,3 +158,34 @@ def test_navigation_psd_composite_keeps_native_pixels_and_rechecks_source(contai
     assert media(client, nav(client, regular)["current"], "psd-composite").status_code == 403
     path.write_bytes(path.read_bytes() + b"changed")
     assert media(client, ticket, "psd-composite").status_code != 200
+
+
+
+def test_viewport_keeps_native_crop_pixels_for_original_and_clipping():
+    from psd_tools.constants import BlendMode
+
+    from pvi_core.assets.adapters.psd_render import LayerRenderer
+    from pvi_core.assets.adapters.psd_viewport import original_region
+
+    original = Image.new("RGB", (1600, 80), "white")
+    original.paste("red", (1030, 3, 1031, 75))
+    crop = {"box": [1025, 4, 1050, 75], "size": [25, 71]}
+    with original_region(PSDImage.frompil(original), crop) as actual:
+        assert actual.tobytes() == original.crop(tuple(crop["box"])).tobytes()
+
+    psd = PSDImage.new("RGBA", (1600, 80))
+    group = psd.create_group(name="Clips", blend_mode=BlendMode.NORMAL)
+    group.create_pixel_layer(Image.new("RGB",(1100,80),"red"), name="Base")
+    clip = group.create_pixel_layer(Image.new("RGB",(1400,80),"blue"), name="Clip",
+                                    blend_mode=BlendMode.MULTIPLY)
+    clip.clipping = True
+    layers = dict(enumerate(psd.descendants()))
+    renderer = LayerRenderer(psd, layers)
+    index = next(key for key, layer in layers.items() if layer is clip)
+    region = {"box":[350,5,1550,75], "size":[1200,70]}
+    with renderer.render({"visibility":{}, "viewport":region}) as frame:
+        assert frame.size == (1200,70)
+        assert frame.getpixel((745,10)) == (0,0,0,255)
+        assert frame.getpixel((780,10))[3] == 0
+    with renderer.render({"visibility":{index:False}, "viewport":region}) as frame:
+        assert frame.getpixel((745,10)) == (255,0,0,255)

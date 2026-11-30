@@ -3,6 +3,8 @@
 import math
 from collections import OrderedDict
 
+from pvi_core.assets.adapters.psd_scaled_document import scaled_document, supports_regions
+from pvi_core.assets.adapters.psd_viewport import ViewportTiles
 from pvi_core.kernel.types import PVIError
 
 VIEW_EDGE = 2048
@@ -38,7 +40,10 @@ class LayerRenderer:
         self.bytes = 0
         self.proxy = None
         self.proxy_checked = False
+        self.viewport = None
         try:
+            if supports_regions(psd, layers):
+                self.viewport = ViewportTiles(psd, layers)
             self.fast = self._supports_scaled_composite()
         except (OSError, ValueError):
             self.fast = False
@@ -130,13 +135,15 @@ class LayerRenderer:
 
     def render(self, request):
         chosen = request.get("solo")
+        if request.get("viewport") is not None:
+            if self.viewport is None or chosen is not None:
+                raise PVIError("PSD_VIEWPORT_UNSUPPORTED", "此图层组合暂不支持分区重算。", 422)
+            return self.viewport.render(request["viewport"], lambda psd, layers: composite(psd, layers, request))
         # Preserve the detailed crop for ordinary single-layer previews. A large
         # crop uses the same bounded document as the composite.
         selected = self.layers.get(chosen)
         uses_proxy = chosen is None or (selected is not None and selected.width * selected.height > 12_000_000)
         if not self.fast and not self.proxy_checked and uses_proxy:
-            from pvi_core.assets.adapters.psd_scaled_document import scaled_document
-
             self.proxy_checked = True
             try:
                 self.proxy = scaled_document(self.psd, self.layers, VIEW_EDGE)

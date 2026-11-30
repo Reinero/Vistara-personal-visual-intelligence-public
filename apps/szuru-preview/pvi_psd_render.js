@@ -5,17 +5,44 @@ const {element, button} = require("./pvi_browse.js");
 function viewport() {
     const canvas = element("div", "", {class:"pvi-psd-canvas", tabindex:0, "aria-label":"PSD 预览画布"});
     const picture = element("img", "", {alt:"", draggable:"false", decoding:"async"});
+    const regionImage = element("img", "", {class:"pvi-psd-region", alt:"", draggable:"false", hidden:""});
     const tools = element("div", "", {class:"pvi-psd-tools"});
-    let scale = 1, x = 0, y = 0, drag;
+    let scale = 1, x = 0, y = 0, drag, documentSize, displayedRegion, changed;
     const zoom = button("适屏", reset, "复位缩放和平移");
     tools.append(button("−", () => zoomBy(1 / 1.25), "缩小"), zoom, button("+", () => zoomBy(1.25), "放大"));
-    canvas.append(picture);
+    canvas.append(picture, regionImage);
     function reset() {
         scale = 1;
         x = y = 0;
         paint();
+        if (changed) changed();
+    }
+    function geometry() {
+        const width = canvas.clientWidth, height = canvas.clientHeight;
+        if (!documentSize || !width || !height) return null;
+        const fit = Math.min(1, width * .96 / documentSize[0], height * .96 / documentSize[1]);
+        const ratio = fit * scale;
+        const maxX = Math.max(0, (documentSize[0] * ratio - width) / 2);
+        const maxY = Math.max(0, (documentSize[1] * ratio - height) / 2);
+        return {width, height, fit, ratio, maxX, maxY,
+            left:(width - documentSize[0] * ratio) / 2 + Math.max(-maxX, Math.min(maxX, x)),
+            top:(height - documentSize[1] * ratio) / 2 + Math.max(-maxY, Math.min(maxY, y))};
     }
     function paint() {
+        if (displayedRegion) {
+            const g = geometry();
+            if (!g) return;
+            const [left, top, right, bottom] = displayedRegion.box;
+            regionImage.style.left = (g.left + left * g.ratio) + "px";
+            regionImage.style.top = (g.top + top * g.ratio) + "px";
+            regionImage.style.width = ((right - left) * g.ratio) + "px";
+            regionImage.style.height = ((bottom - top) * g.ratio) + "px";
+            x = Math.max(-g.maxX, Math.min(g.maxX,x));
+            y = Math.max(-g.maxY, Math.min(g.maxY,y));
+            canvas.classList.toggle("can-pan", g.maxX > 0 || g.maxY > 0);
+            zoom.textContent = scale === 1 ? "适屏" : Math.round(scale * 100) + "%";
+            return;
+        }
         const maxX = Math.max(0, (picture.clientWidth * scale - canvas.clientWidth) / 2);
         const maxY = Math.max(0, (picture.clientHeight * scale - canvas.clientHeight) / 2);
         x = Math.max(-maxX, Math.min(maxX, x));
@@ -25,10 +52,15 @@ function viewport() {
         zoom.textContent = scale === 1 ? "适屏" : Math.round(scale * 100) + "%";
     }
     function zoomBy(factor) {
-        scale = Math.min(12, Math.max(1, scale * factor));
+        const g = geometry();
+        scale = Math.min(g ? Math.max(12, 2 / g.fit) : 12, Math.max(1, scale * factor));
         paint();
+        if (changed) changed();
     }
-    const observer = new ResizeObserver(paint);
+    const observer = new ResizeObserver(() => {
+        paint();
+        if (changed) changed();
+    });
     observer.observe(canvas);
     picture.addEventListener("load", paint);
     canvas.addEventListener("wheel", event => {
@@ -45,17 +77,47 @@ function viewport() {
         x = event.clientX - drag.x;
         y = event.clientY - drag.y;
         paint();
+        if (changed) changed();
     });
     canvas.addEventListener("lostpointercapture", () => { drag = null; });
     return {
         canvas, tools, reset,
-        show(url, alt) {
+        configure(width, height, listener) {
+            documentSize = [width,height];
+            changed = listener;
+        },
+        zoomed() { return scale > 1; },
+        region() {
+            const g = geometry();
+            if (!g) return null;
+            const box = [Math.max(0, Math.floor(-g.left / g.ratio)), Math.max(0, Math.floor(-g.top / g.ratio)),
+                Math.min(documentSize[0], Math.ceil((g.width - g.left) / g.ratio)),
+                Math.min(documentSize[1], Math.ceil((g.height - g.top) / g.ratio))];
+            const width = box[2] - box[0], height = box[3] - box[1];
+            if (width <= 0 || height <= 0) return null;
+            const density = Math.min(1, g.ratio * (window.devicePixelRatio || 1), Math.sqrt(9000000/(width*height)));
+            return {box, size:[Math.max(1, Math.floor(width * density)), Math.max(1, Math.floor(height * density))]};
+        },
+        show(url, alt, region) {
+            displayedRegion = region;
+            if (region) {
+                regionImage.alt = alt;
+                regionImage.src = url;
+                regionImage.hidden = false;
+                picture.hidden = true;
+                paint();
+                return;
+            }
+            regionImage.hidden = true;
+            regionImage.removeAttribute("src");
+            picture.hidden = false;
             picture.alt = alt;
             if (picture.getAttribute("src") !== url) picture.src = url;
         },
         close() {
             observer.disconnect();
             picture.removeAttribute("src");
+            regionImage.removeAttribute("src");
         },
     };
 }
@@ -65,7 +127,7 @@ function viewport() {
 function pictures(request, view, status) {
     const cache = new Map();
     const budget = 32 * 1024 * 1024;
-    let size = 0, desired, busy = false, ended = false, displayed;
+    let size = 0, desired, busy = false, ended = false, displayed, timer;
     function prune() {
         for (const [key, entry] of cache) {
             if (size <= budget && cache.size <= 7) break;
@@ -77,7 +139,7 @@ function pictures(request, view, status) {
     }
     function show(entry) {
         displayed = desired.key;
-        view.show(entry.url, desired.label);
+        view.show(entry.url, desired.label, desired.region);
         status(desired.label);
         prune();
     }
@@ -85,7 +147,8 @@ function pictures(request, view, status) {
         const candidate = desired;
         if (ended || busy || !candidate || cache.has(candidate.key)) return;
         busy = true;
-        status(candidate.action === "original" ? "正在读取高清原始合成图…" : "正在生成图层预览…", true);
+        status(candidate.region ? "正在更新视野高清画面…" :
+            candidate.action === "original" ? "正在读取高清原始合成图…" : "正在生成图层预览…", true);
         let url;
         try {
             const blob = await request(candidate.action, candidate.body, true);
@@ -105,12 +168,14 @@ function pictures(request, view, status) {
         } finally {
             if (url) URL.revokeObjectURL(url);
             busy = false;
-            if (!ended && desired.key !== candidate.key) void pump();
+            if (!ended && desired.key !== candidate.key && !timer) void pump();
         }
     }
     return {
-        load(next) {
+        load(next, delay = 0) {
             if (desired && desired.key === next.key && desired.label === next.label) return;
+            clearTimeout(timer);
+            timer = null;
             desired = next;
             const known = cache.get(next.key);
             if (known) {
@@ -118,12 +183,15 @@ function pictures(request, view, status) {
                 cache.set(next.key, known);
                 show(known);
             } else {
-                status(next.action === "original" ? "正在读取高清原始合成图…" : "正在生成图层预览…", true);
-                void pump();
+                status(next.region ? "正在更新视野高清画面…" :
+                    next.action === "original" ? "正在读取高清原始合成图…" : "正在生成图层预览…", true);
+                if (delay) timer = setTimeout(() => { timer = null; void pump(); }, delay);
+                else void pump();
             }
         },
         close() {
             ended = true;
+            clearTimeout(timer);
             for (const {url} of cache.values()) URL.revokeObjectURL(url);
             cache.clear();
         },

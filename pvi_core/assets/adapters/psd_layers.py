@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryFile
 
 from pvi_core.assets.adapters.psd_render import LayerRenderer, original
+from pvi_core.assets.adapters.psd_viewport import original_region, supports_original
 from pvi_core.kernel.types import PVIError
 
 SOURCE_PIXELS = 64_000_000
@@ -88,9 +89,14 @@ def main():
                     raise ValueError("session already open")
                 psd, layers, reply = inspect_document(request)
                 renderer = LayerRenderer(psd, layers)
+                reply.update(viewport_layers=renderer.viewport is not None, viewport_original=supports_original(psd))
             else:
                 is_original = request["action"] == "original"
-                with (original(psd) if is_original else renderer.render(request)) as output:
+                if is_original and request.get("viewport") is not None:
+                    image = original_region(psd, request["viewport"])
+                else:
+                    image = original(psd) if is_original else renderer.render(request)
+                with image as output:
                     encoded = BytesIO()
                     if is_original:
                         output.save(encoded, "WEBP", lossless=True, method=0, exact=True)

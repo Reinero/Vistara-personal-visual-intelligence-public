@@ -17,9 +17,19 @@ class Open(StrictModel):
     asset_id: UUID
 
 
+Coordinate = Annotated[int, Field(ge=0, le=30000)]
+OutputSide = Annotated[int, Field(gt=0, le=8192)]
+
+
+class Viewport(StrictModel):
+    box: tuple[Coordinate, Coordinate, Coordinate, Coordinate]
+    size: tuple[OutputSide, OutputSide]
+
+
 class Render(StrictModel):
     visibility: dict[LayerId, bool] = Field(default_factory=dict, max_length=MAX_LAYERS)
     solo: LayerId | None = None
+    viewport: Viewport | None = None
     opacity: dict[LayerId, Annotated[int, Field(ge=0, le=100)]] = Field(default_factory=dict, max_length=MAX_LAYERS)
 
 
@@ -32,7 +42,14 @@ def register_psd_preview(app, container):
 
     @app.post("/api/psd-preview/{session}/render")
     def render(session: UUID, body: Render):
-        return Response(preview.render(str(session), body.visibility, body.solo, body.opacity), media_type="image/png")
+        viewport = body.viewport.model_dump() if body.viewport else None
+        return Response(preview.render(str(session), body.visibility, body.solo, body.opacity, viewport=viewport),
+                        media_type="image/png")
+
+    @app.post("/api/psd-preview/{session}/original-region")
+    def native_region(session: UUID, body: Viewport):
+        return Response(preview.render(str(session), original=True, viewport=body.model_dump()),
+                        media_type="image/webp")
 
     @app.post("/api/psd-preview/{session}/original")
     def original(session: UUID):
