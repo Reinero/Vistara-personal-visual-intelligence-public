@@ -200,6 +200,7 @@ function structure(root, ctx) {
 
 let relativeNavigation = null;
 let relativeView = null;
+let filmWheelAt = -Infinity;
 
 router.exit(null, (_, next) => {
     if (!relativeNavigation || !relativeNavigation.dispatching) {
@@ -333,6 +334,22 @@ function connect(root, layout, control, ctx, previous, next) {
         items.append(item);
     });
     film.append(items);
+    if (!ctx.editMode) {
+        let distance = 0;
+        film.addEventListener("wheel", event => {
+            if (event.ctrlKey || !event.deltaY || Math.abs(event.deltaY) < Math.abs(event.deltaX)) return;
+            event.preventDefault();
+            const now = performance.now();
+            if (now - filmWheelAt < 130) return;
+            const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 120 : 1);
+            if (distance * delta < 0) distance = 0;
+            distance += delta;
+            if (Math.abs(distance) < 24) return;
+            filmWheelAt = now;
+            stepRelative(ctx, Math.sign(distance));
+            distance = 0;
+        }, {passive:false});
+    }
     requestAnimationFrame(() => {
         const item = items.querySelector("[aria-current]");
         if (film.scrollWidth > film.clientWidth && item) film.scrollLeft = item.offsetLeft - (film.clientWidth - item.offsetWidth) / 2;

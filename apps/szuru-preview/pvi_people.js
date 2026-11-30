@@ -298,6 +298,10 @@ function render(layout,panel,expand,ctx,galleryState){
         menu=dismiss;popup.firstElementChild.focus();
     }
     function groupMenu(event, node, g){
+        if(!g.saved){
+            contextMenu(event,node,[["并入已保存人物组",()=>mergeGroup(g)]]);
+            return;
+        }
         contextMenu(event,node,[
             ["重命名聚类组",()=>nameGroup(g)],
             ["按聚类组移动文件",()=>moveFiles(g,null).catch(msg)],
@@ -521,7 +525,7 @@ function render(layout,panel,expand,ctx,galleryState){
             for(const g of data.groups){
                 const b=button("",()=>pick(selected===g.key?null:g),title(g));b.dataset.group=g.key;
                 b.append(portrait(g.rep),element("span",title(g)),element("small",String(g.items.length)));
-                if(g.saved&&g.name){
+                if(!g.saved||(g.saved&&g.name)){
                     b.addEventListener("contextmenu",e=>groupMenu(e,b,g));
                     b.addEventListener("keydown",e=>groupMenu(e,b,g));
                 }
@@ -826,6 +830,29 @@ function render(layout,panel,expand,ctx,galleryState){
             if(input.value.trim())edit("save-group",{group:g.key,name:input.value.trim()},v).catch(dialogError);
         }),button("取消",()=>dialog.close()));
         dialog.showModal();input.focus();
+    }
+    function mergeGroup(candidate){
+        const version=state.version, sourceMode=mode;
+        const targets=state.groups.filter(group=>group.saved);
+        const titleNode=element("h2","并入已保存人物组");
+        const cancel=button(targets.length?"取消":"关闭",()=>dialog.close());
+        dialog.replaceChildren(titleNode);
+        if(!targets.length){
+            dialog.append(element("p","当前没有已保存人物组。"),cancel);
+            dialog.showModal();cancel.focus();
+            return;
+        }
+        const choice=element("select","",{"aria-label":"目标人物组"});
+        choice.add(new Option("选择目标人物组","",true,true));
+        for(const group of targets)choice.add(new Option(title(group)+" · "+group.items.length+" 张人脸",group.key));
+        const confirm=button("确认并入",()=>{
+            confirm.disabled=cancel.disabled=choice.disabled=true;
+            edit("merge-group",{group:candidate.key,target_group:choice.value,mode:sourceMode},version).catch(dialogError);
+        });
+        confirm.disabled=true;
+        choice.onchange=()=>confirm.disabled=!choice.value;
+        dialog.append(element("p","将此候选组的 "+candidate.items.length+" 张人脸并入所选人物组。"),choice,confirm,cancel);
+        dialog.showModal();choice.focus();
     }
     function dialogError(e){
         if(dialog.open)dialog.append(element("p",e.message,{role:"alert"}));else msg(e);

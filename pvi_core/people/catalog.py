@@ -305,6 +305,16 @@ class Catalog:
                     groups[selected_group] = dict(name=name, items=group["items"])
             marked = set(group["items"])
             state["skipped"] = [face for face in state["skipped"] if face not in marked]
+        elif req.action == "merge-group":
+            candidate = next((g for g in self.groups(req.mode, portraits=False)[0]
+                              if g["key"] == req.group and not g["saved"]), None)
+            target = groups.get(req.target_group)
+            if not candidate or not target or not any(face in self.assets for face in target["items"]):
+                raise PVIError("GROUP_CHANGED", "候选组或目标人物组已变化，请刷新后重试。", 409)
+            marked = set(candidate["items"])
+            target["items"].extend(candidate["items"])
+            state["skipped"] = [face for face in state["skipped"] if face not in marked]
+            selected_group = req.target_group
         elif req.action in {"assign", "unassign", "skip"}:
             if req.face not in self.assets:
                 raise PVIError("MEMBER_CHANGED", "此人物已不可用", 409)

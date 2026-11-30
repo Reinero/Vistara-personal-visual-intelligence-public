@@ -41,9 +41,10 @@ class Import(StrictModel):
 
 class Edit(StrictModel):
     version: str
-    action: Literal["save-group", "save-candidates", "assign", "unassign", "skip", "stash", "merge", "undo"]
+    action: Literal["save-group", "save-candidates", "assign", "unassign", "skip", "stash", "merge", "merge-group", "undo"]
     face: str = ""
     group: str = ""
+    target_group: str = ""
     name: str = Field(default="", max_length=120)
     mode: str = "standard"
     members: list[str] = Field(default_factory=list, max_length=33)
@@ -381,6 +382,6 @@ def register_people(app, c, mutate):
                 raise PVIError("GROUP_INVALID", "当前视图使用原有人物组操作。", 422)
             if body.action in {"assign", "unassign", "skip"}:
                 return 200, visible_face_edit(tx, body)
-            return 200, Catalog(tx).edit(tx, body)
+            return 200, Catalog(tx, membership_only=body.action == "merge-group").edit(tx, body)
 
         return mutate(request, action)
