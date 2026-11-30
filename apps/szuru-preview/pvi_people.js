@@ -93,7 +93,7 @@ function render(layout,panel,expand,ctx,galleryState){
     let state,lastTree=mode==="hdb"?"standard":mode,selected=restored.group||null,sequence=0,timer;
     let orbitKey="",appliedMode="standard",dragTimer;
     let returnAsset=ctx.state.selectedAsset;
-    let photoKey="",photoGrid=null;
+    let photoKey="",photoGrid=null,loadedIndexedGroup=null,lastFaceGroup=null;
     const photoBatchSize=42;
     let after=-1;
     const pageHistory=[];
@@ -467,6 +467,39 @@ function render(layout,panel,expand,ctx,galleryState){
         node.dataset.photoDropTarget="";
         dropTargets.set(node,group);
     }
+    function removePhotos(selection,group){
+        const feedback=element("p","",{role:"alert"});
+        const cancel=button("取消",()=>dialog.close());
+        const operation=crypto.randomUUID();
+        const confirm=button("确认移出",async()=>{
+            confirm.disabled=cancel.disabled=true;
+            feedback.textContent="";
+            let result;
+            try{
+                result=await call("people_photo_remove",null,selection,{},operation);
+            }catch(error){
+                feedback.textContent=error.message;confirm.disabled=cancel.disabled=false;
+                return;
+            }
+            dialog.close();
+            picked.clear();anchor=null;
+            await refresh(-1).catch(msg);
+            status.textContent="已从「"+title(group)+"」移出 "+result.removed_photos+" 张原图中的 "+
+                result.removed_faces+" 张人脸。可撤销本次操作。";
+        });
+        const cancelWhileSaving=event=>{if(cancel.disabled)event.preventDefault();};
+        dialog.addEventListener("cancel",cancelWhileSaving);
+        dialog.addEventListener("close",()=>{
+            dialog.removeEventListener("cancel",cancelWhileSaving);
+            dialog.removeAttribute("aria-label");
+        },{once:true});
+        dialog.setAttribute("aria-label","移出已保存人物组");
+        dialog.replaceChildren(element("h2","移出已保存人物组"),
+            element("p","将 "+selection.assets.length+" 张原图中属于「"+title(group)+"」的人脸移回待整理。"),
+            feedback,confirm,cancel);
+        dialog.showModal();
+        cancel.focus();
+    }
     function selectOriginals(photos, g){
         const selector="a[data-asset]";
         const tiles=()=>Array.from(photos.querySelectorAll(selector));
@@ -485,6 +518,7 @@ function render(layout,panel,expand,ctx,galleryState){
             if(!picked.size)return;
             const selection=photoSelection(g);
             const actions=[["命名并保存人物组",()=>organizePhotos(selection).catch(msg)]];
+            if(g&&g.saved&&view==="originals")actions.push(["移出已保存人物组",()=>removePhotos(selection,g)]);
             if(g&&g.saved&&g.name)actions.push(["按聚类组移动文件",()=>moveFiles(g,selection.assets).catch(msg)]);
             contextMenu(event,a||tiles()[0],actions);
         };
@@ -663,16 +697,15 @@ function render(layout,panel,expand,ctx,galleryState){
         if(data.indexed_page){
             saved.replaceChildren(...(data.saved_groups||[]).map(group=>{
                 const b=button(title(group)+" · "+group.size,()=>{
-                    selected=selected===group.key?null:group.key;
-                    pageHistory.length=0;
-                    refresh(-1).catch(msg);
+                    selectIndexedGroup(selected===group.key?null:group.key);
                 });
                 b.dataset.group=group.key;
                 groupDrop(b,group);
                 return b;
             }));
             if(data.after!==pageAfter)pageHistory.length=0;
-            if(data.after!==after)wall.scrollTop=0;
+            if(data.after!==after||loadedIndexedGroup!==selected)wall.scrollTop=0;
+            loadedIndexedGroup=selected;
             after=data.after;
             previousPage.disabled=pageHistory.length===0;
             nextPage.disabled=data.next_after===null;
@@ -796,6 +829,18 @@ function render(layout,panel,expand,ctx,galleryState){
             panel.querySelector(".vistara-sidebar-header button").click();
         }
     }
+    function selectIndexedGroup(key){
+        selected=key;
+        pageHistory.length=0;
+        picked.clear();anchor=null;
+        refresh(-1).catch(error=>{
+            if(selected===key){
+                selected=loadedIndexedGroup;
+                show(state.groups.find(g=>g.key===selected));
+                msg(error);
+            }
+        });
+    }
     function orderedOriginals(g,counts){
         const selection=browseState();
         const key=JSON.stringify([selection,state.version]);
@@ -824,11 +869,7 @@ function render(layout,panel,expand,ctx,galleryState){
             sentinel.hidden=!more;
         }
         sentinel.onclick=()=>load(next);
-        if(g&&state.indexed_page)photoWall.prepend(button("返回全部人物",()=>{
-            selected=null;
-            pageHistory.length=0;
-            refresh(-1).catch(msg);
-        }));
+        if(g&&state.indexed_page)photoWall.prepend(button("返回全部人物",()=>selectIndexedGroup(null)));
         photoWall.append(earlier,grid,sentinel,hint);
         function current(){return layout.isConnected&&photoKey===key&&view==="originals";}
         async function load(offset, prepend=false, initial=false){
@@ -894,15 +935,21 @@ function render(layout,panel,expand,ctx,galleryState){
         }catch(error){if(request===filterRun)msg(error);}
     }
     function show(g){
+        if(state.indexed_page&&selected!==loadedIndexedGroup)return;
         if(selectionEvents)selectionEvents.abort();
         pickViews=[];
         if(selected!==(g?g.key:null)){picked.clear();anchor=null;}
         selected=g?g.key:null;
+        if(state.indexed_page)loadedIndexedGroup=selected;
         for(const b of tree.querySelectorAll("button"))b.setAttribute("aria-pressed",String(b.dataset.group===selected));
         const distribution=view==="distribution";
         const browsing=view==="originals";
         if(!browsing&&ordered())photoKey="";
-        const faceScope=view==="faces"&&g&&!g.saved?new Set(g.items):null;
+        const faceScope=view==="faces"&&g?new Set(g.items):null;
+        if(view==="faces"&&lastFaceGroup!==selected){
+            lastFaceGroup=selected;
+            wall.scrollTop=0;
+        }
         const key=filtered()&&!browsing?JSON.stringify([state.version,after,Array.from(assets.keys())]):"";
         const waiting=Boolean(key&&key!==filterKey);
         if(waiting)filterFaces(key);
@@ -950,11 +997,7 @@ function render(layout,panel,expand,ctx,galleryState){
                 const entries=Array.from(counts);
                 const resumeIndex=returnAsset?entries.findIndex(([asset])=>asset===returnAsset):-1;
                 let loaded=0;
-                if(g&&state.indexed_page)photoWall.prepend(button("返回全部人物",()=>{
-                    selected=null;
-                    pageHistory.length=0;
-                    refresh(-1).catch(msg);
-                }));
+                if(g&&state.indexed_page)photoWall.prepend(button("返回全部人物",()=>selectIndexedGroup(null)));
                 if(entries.length){
                     const sentinel=element("div","",{class:"vistara-scroll-sentinel","aria-hidden":"true",hidden:""});
                     photoWall.append(photoGrid,sentinel);

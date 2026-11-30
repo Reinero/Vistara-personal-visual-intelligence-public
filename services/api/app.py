@@ -12,10 +12,16 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import Field
+from sqlalchemy import text
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from pvi_core.kernel.types import PVIError, uid
 from pvi_core.platform.config import StrictModel
+
+
+class LibraryDisplayName(StrictModel):
+    expected_name: str = Field(max_length=255)
+    display_name: str = Field(min_length=1, max_length=255)
 
 
 class LibraryCreate(StrictModel):
@@ -171,7 +177,7 @@ def create_app(container, token: str, *, request_shutdown=None):
                 parts = request.url.path.strip("/").split("/")
                 selection_route = request.url.path in {
                     "/api/asset-selections", "/api/people/organize-photos", "/api/people/organize-photos/preview",
-                    "/api/people/newcomers/organize",
+                    "/api/people/newcomers/organize", "/api/people/organize-photos/remove",
                 } or (
                     len(parts) == 4
                     and parts[:2] == ["api", "manual-albums"]
@@ -508,6 +514,27 @@ def create_app(container, token: str, *, request_shutdown=None):
     @app.post("/api/libraries")
     def register(body: LibraryCreate, request: Request):
         return mutate(request, lambda tx: (201, c.assets.register(tx, body.root, body.display_name)))
+
+    @app.post("/api/libraries/{library_id}/display-name")
+    def rename_collection(library_id: str, body: LibraryDisplayName, request: Request):
+        name = body.display_name.strip()
+        if not name or any(ord(character) < 32 or ord(character) == 127 for character in name):
+            raise PVIError("INVALID_DISPLAY_NAME", "请输入有效的合集显示名。", 422)
+
+        def write(tx):
+            library = c.assets.library(tx, library_id)
+            if library["retired_at"] is not None:
+                raise PVIError("LIBRARY_RETIRED", "合集登记已退役。", 409)
+            if library["display_name"] != body.expected_name:
+                raise PVIError("DISPLAY_NAME_CHANGED", "合集显示名已变化，请刷新后重试。", 409)
+            if library["display_name"] != name:
+                tx.connection.execute(text(
+                    "UPDATE libraries SET display_name=:name WHERE library_id=:id"
+                ), {"name": name, "id": library_id})
+                c.store.audit(tx, "libraries.rename", library_id, {"display_name": name})
+            return 200, {"library_id": library_id, "display_name": name}
+
+        return mutate(request, write)
 
     @app.post("/api/collections/local")
     def add_local_collection(body: LibraryCreate, request: Request):

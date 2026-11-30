@@ -203,8 +203,8 @@ function folderPanel(host, state, go, reveal) {
         const control = button(label, () => openFolder(lib.id, directory));
         control.setAttribute("aria-pressed", String(scopes.some(scope =>
             scope.library === lib.id && scope.directory === directory)));
-        for (const type of ["contextmenu", "keydown"]) {
-            control.addEventListener(type, event => openRename(event, control, lib, directory));
+        if (!directory) for (const type of ["contextmenu", "keydown"]) {
+            control.addEventListener(type, event => openRename(event, control, lib));
         }
         return control;
     }
@@ -229,15 +229,15 @@ function folderPanel(host, state, go, reveal) {
     }
     const show = e => { error.textContent = e.message; };
     const menu = element("div", "", {class: "people-context folder-context", popover: "auto",
-        "aria-label": "目录操作"});
-    const dialog = element("dialog", "", {class: "pvi-tag-dialog", "aria-label": "重命名目录"});
-    function openRename(event, control, lib, directory) {
+        "aria-label": "合集操作"});
+    const dialog = element("dialog", "", {class: "pvi-tag-dialog", "aria-label": "重命名合集"});
+    function openRename(event, control, lib) {
         if (event.type === "keydown" && event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
         event.preventDefault();
         if (menu.matches(":popover-open")) menu.hidePopover();
-        menu.replaceChildren(button("重命名目录", () => {
+        menu.replaceChildren(button("重命名合集", () => {
             menu.hidePopover();
-            renameDirectory(lib, directory).catch(show);
+            renameCollection(lib);
         }));
         menu.showPopover();
         const box = control.getBoundingClientRect();
@@ -248,16 +248,14 @@ function folderPanel(host, state, go, reveal) {
         menu.firstElementChild.focus();
     }
 
-    async function renameDirectory(lib, directory) {
-        const original = await call("folder_rename_info", lib.id, {}, {directory});
-        if (!host.isConnected) return;
+    function renameCollection(lib) {
         const form = element("form", "", {class: "pvi-lib-form"});
-        const name = element("input", "", {type: "text", required: "", maxlength: "255", "aria-label": "新目录名"});
+        const name = element("input", "", {type: "text", required: "", maxlength: "255", "aria-label": "合集显示名"});
         const feedback = element("p", "", {role: "alert"});
         const submit = element("button", "确认重命名", {type: "submit"});
         const cancel = button("取消", () => dialog.close());
         let inFlight = false, attemptedName, operation;
-        name.value = original.name;
+        name.value = lib.name;
         dialog.oncancel = event => { if (inFlight) event.preventDefault(); };
         form.onsubmit = async event => {
             event.preventDefault();
@@ -269,19 +267,11 @@ function folderPanel(host, state, go, reveal) {
             inFlight = submit.disabled = cancel.disabled = name.disabled = true;
             feedback.textContent = "";
             try {
-                const result = await call("folder_rename", lib.id, {
-                    directory, name: attemptedName, library_revision: original.library_revision,
-                    identity: original.identity,
+                await call("collection_rename", lib.id, {
+                    display_name: attemptedName, expected_name: lib.name,
                 }, {}, operation);
-                const next = scopes.map(item => {
-                    if (!directory || item.library !== lib.id ||
-                        (item.directory !== directory && !item.directory.startsWith(directory + "/"))) return item;
-                    return {library: item.library, directory: result.directory + item.directory.slice(directory.length)};
-                });
                 dialog.close();
-                go({library: null, directory: null, folder_scopes: next}, {
-                    folderReveal: {library: lib.id, directory: result.directory},
-                });
+                go({}, {folderReveal: {library: lib.id, directory: ""}});
             } catch (failure) {
                 feedback.textContent = failure.message;
                 inFlight = submit.disabled = cancel.disabled = name.disabled = false;
@@ -289,7 +279,7 @@ function folderPanel(host, state, go, reveal) {
             }
         };
         form.append(name, submit, cancel, feedback);
-        dialog.replaceChildren(element("h2", "重命名目录"), element("p", original.path), form);
+        dialog.replaceChildren(element("h2", "重命名合集"), form);
         dialog.showModal();
         name.select();
     }

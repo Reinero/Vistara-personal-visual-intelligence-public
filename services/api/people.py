@@ -213,7 +213,7 @@ def edit_indexed_people(tx, req, version):
     return {"revision": revision + 1, "group": group, "version": indexed_page_context(tx)[1]}
 
 
-def selected_photo_faces(tx, body):
+def selected_photo_faces(tx, body, *, saved_only=False):
     _, indexed_version = indexed_page_context(tx)
     revision, state, _, version = face_state(tx)
     if body.version != (indexed_version or version):
@@ -222,9 +222,11 @@ def selected_photo_faces(tx, body):
     if len(set(assets)) != len(assets):
         raise PVIError("GROUP_INVALID", "所选原图有重复项。", 422)
     source = None
+    if saved_only and not body.group:
+        raise PVIError("GROUP_INVALID", "请选择已保存的人物组。", 422)
     if body.group:
         source = state["groups"].get(body.group)
-        if source is None and not indexed_version:
+        if source is None and not indexed_version and not saved_only:
             source = next((g for g in Catalog(tx, membership_only=True).groups(body.mode, portraits=False)[0]
                            if g["key"] == body.group), None)
         if source is None:
@@ -278,6 +280,19 @@ def edit_photo_groups(tx, body):
     return save_edit(tx, revision + 1, state, revision, group)
 
 
+def remove_photo_group_members(tx, body):
+    revision, state, faces, _ = selected_photo_faces(tx, body, saved_only=True)
+    removed = {face for items in faces.values() for face in items}
+    group = state["groups"][body.group]
+    group["items"] = [face for face in group["items"] if face not in removed]
+    remaining = body.group if group["items"] else None
+    if remaining is None:
+        del state["groups"][body.group]
+    state["skipped"] = [face for face in state["skipped"] if face not in removed]
+    result = save_edit(tx, revision + 1, state, revision, remaining)
+    return result | {"removed_faces": len(removed), "removed_photos": len(body.assets)}
+
+
 def register_people(app, c, mutate):
     from services.api.people_newcomers import register_newcomers
 
@@ -294,6 +309,10 @@ def register_people(app, c, mutate):
     @app.post("/api/people/organize-photos")
     def organize_photos(body: PhotoGroupEdit, request: Request):
         return mutate(request, lambda tx: (200, edit_photo_groups(tx, body)))
+
+    @app.post("/api/people/organize-photos/remove")
+    def remove_photos(body: PhotoGroupSelection, request: Request):
+        return mutate(request, lambda tx: (200, remove_photo_group_members(tx, body)))
 
     @app.get("/api/people/group-names")
     def group_names(q: str = Query(min_length=1, max_length=120)):
