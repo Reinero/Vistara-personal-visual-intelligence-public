@@ -102,3 +102,30 @@ def test_ordinary_psd_decoder_receives_only_merged_pixels(tmp_path):
     assert b"Unique layer record" in raw and b"Unique layer record" not in stripped
     with pytest.raises(PVIError, match="合成图"):
         _write_psd_composite(raw[:after_layers], tmp_path / "missing")
+
+
+
+def test_large_rgb_preview_preserves_clipping_groups_and_out_of_canvas_layers():
+    from psd_tools.constants import BlendMode
+
+    from pvi_core.assets.adapters.psd_render import LayerRenderer
+
+    psd = PSDImage.new("RGBA", (1900, 400))
+    psd.create_pixel_layer(Image.new("RGB", (1950, 400), "white"), name="Background", left=-50)
+    group = psd.create_group(name="Clips", blend_mode=BlendMode.NORMAL)
+    group.create_pixel_layer(Image.new("RGB", (800, 200), "red"), name="Base", left=100, top=100)
+    clipped = group.create_pixel_layer(Image.new("RGB", (1200, 200), "blue"), name="Clip",
+                                       left=100, top=100, blend_mode=BlendMode.MULTIPLY)
+    clipped.clipping = True
+    layers = dict(enumerate(psd.descendants()))
+    renderer = LayerRenderer(psd, layers)
+    index = next(key for key, layer in layers.items() if layer is clipped)
+    group_index = next(key for key, layer in layers.items() if layer is group)
+    with renderer.render({"visibility": {}}) as image:
+        assert renderer.proxy is not None
+        assert image.getpixel((260, 150))[:3] == (0, 0, 0)
+        assert image.getpixel((840, 150))[:3] == (255, 255, 255)
+    with renderer.render({"visibility": {index: False}}) as image:
+        assert image.getpixel((260, 150))[:3] == (255, 0, 0)
+    with renderer.render({"visibility": {group_index: False}}) as image:
+        assert image.getpixel((260, 150))[:3] == (255, 255, 255)

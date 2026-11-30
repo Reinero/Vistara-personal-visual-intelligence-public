@@ -36,6 +36,8 @@ class LayerRenderer:
         self.keys = {id(layer): key for key, layer in layers.items()}
         self.cache = OrderedDict()
         self.bytes = 0
+        self.proxy = None
+        self.proxy_checked = False
         try:
             self.fast = self._supports_scaled_composite()
         except (OSError, ValueError):
@@ -127,6 +129,21 @@ class LayerRenderer:
         return canvas
 
     def render(self, request):
+        chosen = request.get("solo")
+        # Preserve the detailed crop for ordinary single-layer previews. A large
+        # crop uses the same bounded document as the composite.
+        selected = self.layers.get(chosen)
+        uses_proxy = chosen is None or (selected is not None and selected.width * selected.height > 12_000_000)
+        if not self.fast and not self.proxy_checked and uses_proxy:
+            from pvi_core.assets.adapters.psd_scaled_document import scaled_document
+
+            self.proxy_checked = True
+            try:
+                self.proxy = scaled_document(self.psd, self.layers, VIEW_EDGE)
+            except (OSError, ValueError):
+                pass
+        if self.proxy is not None and uses_proxy:
+            return composite(*self.proxy, request)
         return composite(self.psd, self.layers, request, fast=self._scaled if self.fast else None)
 
 
