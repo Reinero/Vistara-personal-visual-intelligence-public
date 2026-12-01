@@ -283,11 +283,6 @@ class BrowseNavigation:
                         or origin.get("label_presence")
                         or (origin.get("filter_query") or "").strip()
                     ),
-                    **(
-                        {"expected_tag_aliases_revision": stamp["tag_aliases"]}
-                        if "tag_aliases" in stamp
-                        else {}
-                    ),
                 }
                 if origin["kind"] == "QUERY"
                 else {k: v for k, v in origin.items() if k != "filters"}
