@@ -4,7 +4,7 @@
 
 <h1 align="center">Vistara-pvi</h1>
 
-<p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机打标和整理。</p>
+<p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机WD SwinV2和PixAI双模型标签预测打标和人物头像检测聚类整理。</p>
 
 <p align="center">
   <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.6"><strong>⬇ 下载 0.2.6 Early Access · Windows 11 x64</strong></a>
