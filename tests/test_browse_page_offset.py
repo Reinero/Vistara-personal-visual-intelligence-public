@@ -130,3 +130,36 @@ def test_direct_personal_empty_page_clamps(client):
     assert client.get("/api/browse/personal", params={"view": "favorites", "page_offset": 42}).json()["page_offset"] == 0
     assert client.get("/api/browse/personal", params={"view": "favorites", "page_offset": 999978}).json()["page_offset"] == 0
     assert client.get("/api/browse/personal", params={"view": "favorites", "page_offset": 1}).status_code == 422
+
+def test_modified_id_stream_preserves_duplicate_file_choice_and_null_order(dual):
+    from sqlalchemy import text
+    from pvi_core.assets.query_types import BrowseFilters
+
+    container, _, _, ids, *_ = dual
+    with container.store.write() as tx:
+        first = ids[0]
+        tx.connection.execute(
+            text("UPDATE asset_files SET normalized_path='b.png',mtime_ns=999 WHERE asset_id=:id"),
+            {"id": first},
+        )
+        tx.connection.execute(
+            text("""
+            INSERT INTO asset_files(file_id,asset_id,library_id,normalized_path,status,mtime_ns)
+            SELECT 'preferred-copy', asset_id, library_id, 'a.png', 'AVAILABLE', NULL
+            FROM asset_files WHERE asset_id=:id
+            """),
+            {"id": first},
+        )
+        tx.connection.execute(
+            text("UPDATE asset_files SET mtime_ns=1 WHERE asset_id=:id"),
+            {"id": ids[1]},
+        )
+        container.store.bump(tx)
+    with container.store.read() as tx:
+        for name in ("modified_asc", "modified_desc"):
+            for filters in (BrowseFilters(sort=name), BrowseFilters(sort_keys=[name])):
+                body = filters.model_dump() | {"cursor": None, "limit": 42}
+                expected = container.assets.browse(tx, body)["items"]
+                actual = list(container.assets.stream_browse(tx, body))
+                assert actual == [{"asset_id": item["asset_id"]} for item in expected]
+                assert next(item for item in expected if item["asset_id"] == first)["mtime_ns"] is None

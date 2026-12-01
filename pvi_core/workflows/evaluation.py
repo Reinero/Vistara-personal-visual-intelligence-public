@@ -18,10 +18,16 @@ class EvaluationWorkflows:
             self.plans.governance.development_text(tx, text)
 
     def record_development_searches(self, texts):
-        # Check and record all exposed representations atomically, before HTTP returns.
-        with self.store.write() as tx:
-            for text in sorted({text for text in texts if text and text.strip()}):
-                self.plans.governance.development_text(tx, text)
+        unique = sorted({text for text in texts if text and text.strip()})
+        purpose = self.plans.governance
+        with self.store.read() as tx:
+            pending = [text for text in unique if not purpose.check_development_text(tx, text)]
+        # Purpose rows are permanent. Recheck missing rows in one write transaction
+        # so a concurrent registration still wins before any result is exposed.
+        if pending:
+            with self.store.write() as tx:
+                for text in pending:
+                    purpose.development_text(tx, text)
 
     def lock_retrieval_plan(self, tx, pid, revision):
         _, manifest = self.plans.data(tx, pid)

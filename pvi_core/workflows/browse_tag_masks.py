@@ -1,6 +1,7 @@
 """Rebuildable, process-local masks for the published Home tag index."""
 
 import sqlite3
+from array import array
 from collections import defaultdict
 from copy import copy
 from hashlib import file_digest
@@ -15,6 +16,8 @@ from pvi_core.taxonomy.candidate_counts import CandidateCounts
 from pvi_core.taxonomy.compact_masks import CompactMasks
 from pvi_core.taxonomy.multi_source_query import prepare
 from pvi_core.taxonomy.tag_index_storage import read_postings, reference
+
+MAX_SORT_POSTINGS = 4_000_000
 
 VISIBLE_IDS = """SELECT a.asset_id FROM assets a JOIN asset_visibility v USING(asset_id)
 WHERE v.hidden=0 AND a.retired_at IS NULL AND EXISTS (
@@ -31,6 +34,10 @@ class PublishedMasks:
         prediction = {"support": "ANY"}
         self.view = prepare(data, sources, prediction)
         self.scope_masks = {}
+        self._label_masks = None
+        self._label_lock = Lock()
+        self._order_lock = Lock()
+        self._label_order = None
         if packed is not None:
             self.positions, self.base, self.observed = read_postings(
                 packed, projection["projection_id"], self.view, projection["asset_count"]
@@ -83,6 +90,74 @@ class PublishedMasks:
                 scoped.memo = {}
                 self.scope_masks[key] = scoped
             return self.scope_masks[key]
+
+    def label_presence(self, prediction, ids, scope):
+        with self._label_lock:
+            if self._label_masks is None:
+                def union(postings):
+                    mask = 0
+                    for _, bits in postings.items():
+                        mask |= bits
+                    return mask
+
+                self._label_masks = union(self.base.facts), {
+                    sid: union(source["raw"])
+                    for sid, source in zip(self.view["source_views"], self.base.sources, strict=True)
+                }
+            confirmed, sources = self._label_masks
+        if ids and prediction["support"] == "ALL":
+            predicted = self.base.universe
+            for sid in ids:
+                predicted &= sources[sid]
+        else:
+            predicted = 0
+            for sid in ids:
+                predicted |= sources[sid]
+        return predicted | (0 if scope == "PREDICTED" else confirmed)
+
+    def label_order_keys(self, ids):
+        """Reuse compact per-image lexicographic ranks within one published generation."""
+        key = tuple(ids)
+        with self._order_lock:
+            if self._label_order is None or self._label_order[0] != key:
+                self._label_order = key, self._build_label_order(ids)
+            return self._label_order[1]
+
+    def _build_label_order(self, ids):
+        lanes = {sid: source["raw"].entries for sid, source in
+                 zip(self.view["source_views"], self.base.sources, strict=True)}
+        by_label = defaultdict(list)
+        total = 0
+        for sid in ids:
+            for label, postings in lanes[sid].items():
+                total += postings.bit_count() if isinstance(postings, int) else len(postings)
+                if total > MAX_SORT_POSTINGS:
+                    return None
+                by_label[label.casefold()].append(postings)
+
+        def positions(postings):
+            if not isinstance(postings, int):
+                yield from postings
+                return
+            for byte_position, bits in enumerate(postings.to_bytes((postings.bit_length() + 7) // 8, "little")):
+                while bits:
+                    bit = bits & -bits
+                    yield byte_position * 8 + bit.bit_length() - 1
+                    bits ^= bit
+
+        keys = {}
+        for label in sorted(by_label):
+            for postings in by_label[label]:
+                for position in positions(postings):
+                    sequence = keys.setdefault(position, [])
+                    if not sequence or sequence[-1] != label:
+                        sequence.append(label)
+        distinct = sorted({tuple(sequence) for sequence in keys.values()})
+        rank = {sequence: i for i, sequence in enumerate(distinct, start=1)}
+        ordered = array("I", [0]) * self.base.total
+        for position, sequence in keys.items():
+            ordered[position] = rank[tuple(sequence)]
+        return ordered
 
     def visible(self, tx):
         bits = bytearray((len(self.positions) + 7) // 8)

@@ -4,12 +4,13 @@ import time
 from collections import deque
 from itertools import islice
 
-from pvi_core.kernel.navigation import clamped_page_offset
+from pvi_core.kernel.navigation import FILM_WINDOW_SIZE, clamped_page_offset, film_window, target_position
 from pvi_core.kernel.tag_types import require
 from pvi_core.taxonomy.candidate_counts import CandidateCounts
 from pvi_core.taxonomy.multi_source_query import expression_atoms, statistics
 
 CHUNK_SIZE = 4096
+MAX_CACHED_HITS = 32768
 
 
 def filter_status(context, data, assets, scope):
@@ -101,7 +102,21 @@ def stream_page(
     return page, offset, count, unknown, coverage
 
 
-def indexed_stream_page(ordered_assets, index, data, expression, scope, *, offset, limit, clamp, deadline):
+def navigation_slice(position, count, navigation):
+    require(position is not None, "NAVIGATION_CURRENT_UNAVAILABLE")
+    target = target_position(position, count, navigation["action"])
+    if navigation.get("filmstrip"):
+        start, size = film_window(count, target)
+    else:
+        start = max(0, target - 1)
+        size = min(count, target + 2) - start
+    return target, start, size
+
+
+def indexed_stream_page(
+    ordered_assets, index, data, expression, scope, *, offset, limit, clamp, deadline,
+    navigation=None, collect=True, presence=None, readiness=None,
+):
     """Apply generation-local truth masks in catalog order; verify evidence only for the final page."""
     ids = data["resolved_source_ids"]
     counts = index.scoped(data["prediction_scope"], ids)
@@ -109,34 +124,87 @@ def indexed_stream_page(ordered_assets, index, data, expression, scope, *, offse
     allowed = bytearray((counts.total + 7) // 8)
     positive = true.to_bytes(len(allowed), "little")
     known = (true | false).to_bytes(len(allowed), "little")
+    eligible_mask = counts.universe
+    implicit_eligible = True
+    if presence is not None:
+        present = index.label_presence(data["prediction_scope"], ids, scope)
+        eligible_mask &= present if presence == "has_tags" else ~present
+        implicit_eligible = presence == "no_tags"
+    if readiness is not None:
+        require_all = data["prediction_scope"]["support"] == "ALL"
+        ready = counts.universe if require_all else 0
+        for source in counts.sources:
+            if require_all:
+                ready &= source["ready"]
+            else:
+                ready |= source["ready"]
+        eligible_mask &= ready if readiness == "ready" else ~ready
+        implicit_eligible &= (require_all and not ids) == (readiness == "ready")
+    eligible = eligible_mask.to_bytes(len(allowed), "little") if presence or readiness else None
     # Unpublished assets are still part of the catalog and may satisfy a confirmed query.
     implicit_true, implicit_false = CandidateCounts(data, [{"asset_id": None}]).expression(
         expression["root"], scope
     )
-    page, tail = [], deque(maxlen=limit)
+    # At most eight images can be needed on either side of the anchor.
+    # FIRST/LAST can instead use the retained head/tail of the result.
+    radius = FILM_WINDOW_SIZE
+    page, tail = [], deque(maxlen=radius if navigation else limit)
+    head, around = [], []
+    anchor = navigation["current_asset_id"] if navigation else None
+    ordered_ids = [] if collect else None
+    position = target = None
     count = unknown = total = 0
-    for total, asset in enumerate(ordered_assets, start=1):
-        if deadline is not None and total % 128 == 1:
+    for scanned, asset in enumerate(ordered_assets, start=1):
+        if deadline is not None and scanned % 128 == 1:
             require(time.monotonic() < deadline, "COUNT_BUDGET_EXCEEDED")
         i = index.positions.get(asset["asset_id"])
+        bit = 1 << (i % 8) if i is not None else 0
+        if eligible is not None and not (implicit_eligible if i is None else eligible[i // 8] & bit):
+            continue
+        total += 1
         if i is None:
             hit, definite = implicit_true, implicit_true | implicit_false
         else:
-            bit = 1 << (i % 8)
             allowed[i // 8] |= bit
             hit, definite = positive[i // 8] & bit, known[i // 8] & bit
         if hit:
-            if offset <= count < offset + limit:
+            identity = asset["asset_id"]
+            if navigation:
+                if count < radius:
+                    head.append(asset)
+                if identity == anchor:
+                    position = count
+                    around.extend(tail)
+                if position is not None and count <= position + radius:
+                    around.append(asset)
+            if ordered_ids is not None:
+                if count == MAX_CACHED_HITS:
+                    ordered_ids = None
+                else:
+                    ordered_ids.append(identity)
+            if navigation is None and offset <= count < offset + limit:
                 page.append(asset)
             tail.append(asset)
             count += 1
         unknown += not definite
     if deadline is not None:
         require(time.monotonic() < deadline, "COUNT_BUDGET_EXCEEDED")
-    if clamp and (last := clamped_page_offset(offset, count, limit)) != offset:
+    if navigation and position is not None:
+        target, offset, limit = navigation_slice(position, count, navigation)
+        if navigation["action"] == "FIRST":
+            window, start = head, 0
+        elif navigation["action"] == "LAST":
+            window, start = list(tail), count - len(tail)
+        else:
+            window, start = around, max(0, position - radius)
+        page = window[offset - start : offset - start + limit]
+    elif clamp and (last := clamped_page_offset(offset, count, limit)) != offset:
         page, offset = list(tail)[-(count - last) :], last
-    coverage = _indexed_coverage(counts, ids, expression, int.from_bytes(allowed, "little"), total)
-    return page, offset, count, unknown, coverage
+    coverage = (
+        _indexed_coverage(counts, ids, expression, int.from_bytes(allowed, "little"), total)
+        if expression["root"] is not None else None
+    )
+    return page, offset, count, unknown, coverage, ordered_ids, target
 
 
 def _indexed_coverage(index, ids, expression, allowed, total):

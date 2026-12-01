@@ -3,6 +3,7 @@
 import json
 from collections import defaultdict
 from pathlib import Path
+from threading import Lock
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -23,6 +24,7 @@ from pvi_core.people.catalog import (
     current,
     edit_face_assignment,
     face_state,
+    gallery_revision,
     restrict_state,
     save_edit,
     visible_face_edit,
@@ -297,6 +299,16 @@ def register_people(app, c, mutate):
     from services.api.people_newcomers import register_newcomers
 
     candidates = PeopleCandidates(c.settings.data_dir)
+    exact_view_lock = Lock()
+    exact_view_cache = None
+
+    def exact_view(tx, mode):
+        nonlocal exact_view_cache
+        key = (mode, *gallery_revision(tx), c.store.revision(tx), c.store.revision(tx, "asset_user"))
+        with exact_view_lock:
+            if exact_view_cache is None or exact_view_cache[0] != key:
+                exact_view_cache = (key, Catalog(tx).view(mode))
+            return dict(exact_view_cache[1])
     register_newcomers(app, c, mutate, candidates, indexed_page_context)
 
     @app.post("/api/people/organize-photos/preview")
@@ -345,14 +357,14 @@ def register_people(app, c, mutate):
                 if face:
                     return out
             else:
-                data = Catalog(tx)
                 if face:
+                    data = Catalog(tx)
                     return dict(
                         version=data.version,
                         choices=data.recommendations(face),
                         candidate_index_available=indexed,
                     )
-                out = data.view(mode)
+                out = exact_view(tx, mode)
             latest = tx.connection.execute(
                 text(
                     "SELECT job_id FROM jobs WHERE kind='people.scan' ORDER BY created_at DESC,job_id DESC LIMIT 1"
@@ -373,7 +385,9 @@ def register_people(app, c, mutate):
                             text("SELECT asset_id FROM people_scans WHERE job_id=:j"), {"j": latest}
                         ).scalars()
                     )
-                    out["batch"] = [i for i in out["pending"] if data.assets[i] in ids]
+                    pending = set(out["pending"])
+                    out["batch"] = [row["id"] for row in out["faces"]
+                                    if row["id"] in pending and row["asset"] in ids]
             else:
                 out.update(job=None, batch=[])
             batch = tx.connection.execute(
@@ -396,7 +410,7 @@ def register_people(app, c, mutate):
         with c.store.read() as tx:
             _, version = indexed_page_context(tx)
             if not version:
-                return Catalog(tx).around(mode, group, anchor)
+                return Catalog(tx, membership_only=True).around(mode, group, anchor)
             _, state, _ = current(tx)
             selected = state["groups"].get(group)
             scope = "AND p.id IN (SELECT value FROM json_each(:members))" if selected else ""

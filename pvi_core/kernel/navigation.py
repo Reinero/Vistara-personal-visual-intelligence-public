@@ -12,6 +12,7 @@ from pvi_core.kernel.types import PVIError
 
 
 MAX_CATALOG_OFFSET = 2_000_000
+FILM_WINDOW_SIZE = 8
 
 
 def clamped_page_offset(requested, total, limit):
@@ -30,8 +31,8 @@ def target_position(position, count, action):
 
 
 def film_window(count, position):
-    start = max(0, min(position - 3, count - 8))
-    return start, min(8, count - start)
+    start = max(0, min(position - 3, count - FILM_WINDOW_SIZE))
+    return start, min(FILM_WINDOW_SIZE, count - start)
 
 
 def film_neighbors(ids, position, total, start):

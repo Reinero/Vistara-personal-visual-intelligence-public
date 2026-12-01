@@ -1,6 +1,9 @@
 """Frozen projection construction, atomic activation, correction and query workflows."""
 
 import time
+from collections import OrderedDict
+from itertools import chain
+from threading import Lock
 
 from pvi_core.assets.query_types import uses_people_order
 from pvi_core.kernel.tag_types import canonical, checked, checksum, require
@@ -21,6 +24,9 @@ class TagProjectionWorkflows:
             governance,
             tagging,
         )
+
+        self._ordered_hits = OrderedDict()
+        self._ordered_hits_lock = Lock()
 
     def freeze(self, tx, profile_id, activate=False, selection=None, confirm_partial=True):
         self.g.available()
@@ -467,15 +473,42 @@ class TagProjectionWorkflows:
         check_status = bool(tag_status)
         if tag_status in {"has_tags","no_tags"} and not self.tags.sources.pointer(tx)["projection_id"]:
             check_status = False
+        from pvi_core.taxonomy.multi_source_query import expression_atoms
+
+        atoms = expression_atoms(normalized["expression"]["root"])
+        presence = context.get("label_presence") or (
+            tag_status if tag_status in {"has_tags", "no_tags"} else None
+        )
+        readiness = tag_status if tag_status in {"ready", "not_ready"} else None
+        tag_order = bool(context.get("order_by_tags"))
+        simple_tag_order = (
+            tag_order and browse_filters is not None and browse_filters.group_by == "none"
+            and browse_filters.sort_keys in ([], ["tags_asc"], ["tags_desc"])
+        )
+        indexed = (
+            (not tag_status or presence is not None or readiness is not None)
+            and bool(atoms or presence or readiness or simple_tag_order)
+            and all(atom["field"] in {"raw_tag", "canonical"} for atom in atoms)
+        )
         streamed = (
-            version == 3 and read_cache is None and navigation is None and candidate_ids is None
-            and not context.get("order_by_tags")
+            version == 3 and read_cache is None and candidate_ids is None
+            and (not tag_order or simple_tag_order and indexed)
+            and (navigation is None or (indexed and browse_filters is not None))
         )
         projection, data, source_meta = self.query_data(
             tx, version, scope, prediction_scope,
             check_status or bool(context.get("order_by_tags")) or self.uses_model(normalized["expression"]["root"]),
             read_cache, paged=streamed,
         )
+        from pvi_core.workflows.browse_tag_masks import published_index
+
+        sort_index = None
+        if streamed and simple_tag_order:
+            if projection.get("prepare_assets"):
+                sort_index = published_index(self.g, tx, projection)
+            else:
+                streamed = False
+
         if version != 3:
             self.check_legacy_scope(tx, normalized["expression"]["root"], scope)
         basis = {
@@ -501,9 +534,24 @@ class TagProjectionWorkflows:
             basis["people"] = gallery_revision(tx)
         signature = checksum(basis)
         match_context = self.g.match_context(data) if explanations or version != 3 else None
-        from pvi_core.taxonomy.multi_source_query import expression_atoms
-        from pvi_core.workflows.browse_tag_masks import published_index
-        from pvi_core.workflows.tag_query_pages import filter_status, indexed_stream_page, stream_page
+        if navigation is not None and not projection.get("prepare_assets"):
+            streamed = False
+        from pvi_core.workflows.tag_query_pages import (
+            filter_status, indexed_stream_page, navigation_slice, stream_page,
+        )
+
+        order_keys = None
+        if sort_index is not None:
+            index_key = (signature, projection["checksum"], self.g.repo.read_integrity(tx))
+            with self._ordered_hits_lock:
+                have_order = index_key in self._ordered_hits
+            if not have_order:
+                order_keys = sort_index.label_order_keys(data["resolved_source_ids"])
+                if order_keys is None:
+                    streamed = False
+                    projection, data, _ = self.query_data(tx, version, scope, prediction_scope, True)
+                    if explanations:
+                        match_context = self.g.match_context(data)
 
         if streamed:
             offset = page_offset or 0
@@ -514,21 +562,69 @@ class TagProjectionWorkflows:
                     require(sig == signature and offset >= 0, "CURSOR_STALE")
                 except (ValueError, TypeError) as e:
                     raise PVIError("INVALID_CURSOR", "分页无效", 400) from e
-            ordered = iter(()) if empty_scope else self._ordered_query_assets(tx, context, browse_filters)
             expression = normalized["expression"]
-            atoms = expression_atoms(expression["root"])
-            if (
-                projection.get("prepare_assets") and not tag_status and atoms
-                and all(atom["field"] in {"raw_tag", "canonical"} for atom in atoms)
-            ):
+
+            def ordered():
+                if empty_scope:
+                    return iter(())
+                rows = self._ordered_query_assets(tx, context, browse_filters)
+                if sort_index is None:
+                    return rows
+                keys = order_keys if order_keys is not None else sort_index.label_order_keys(data["resolved_source_ids"])
+                reverse = browse_filters.sort_keys == ["tags_desc"]
+                assets = sorted((row["asset_id"] for row in rows), reverse=reverse)
+                def rank(aid):
+                    position = sort_index.positions.get(aid)
+                    return keys[position] if position is not None else 0
+
+                ordered_assets = [(aid, rank(aid)) for aid in assets]
+                tagged = sorted((pair for pair in ordered_assets if pair[1]), key=lambda pair: pair[1], reverse=reverse)
+                return ({"asset_id": aid} for aid, _ in chain(tagged, (pair for pair in ordered_assets if not pair[1])))
+
+            if projection.get("prepare_assets") and indexed and browse_filters is not None:
                 index = published_index(self.g, tx, projection)
-                page, offset, hit_count, unknown, coverage = indexed_stream_page(
-                    ordered, index, data, expression, scope, offset=offset,
-                    limit=limit, clamp=page_offset is not None, deadline=deadline,
+                key = (signature, projection["checksum"], self.g.repo.read_integrity(tx))
+                with self._ordered_hits_lock:
+                    cached = self._ordered_hits.get(key)
+                    if cached is not None:
+                        self._ordered_hits.move_to_end(key)
+                anchor = navigation["current_asset_id"] if navigation is not None else None
+                if cached is None:
+                    page, offset, hit_count, unknown, coverage, ordered_ids, target = indexed_stream_page(
+                        ordered(), index, data, expression, scope, offset=offset, limit=limit,
+                        clamp=page_offset is not None, deadline=deadline, navigation=navigation,
+                        presence=presence, readiness=readiness,
+                    )
+                    if ordered_ids is not None:
+                        with self._ordered_hits_lock:
+                            self._ordered_hits[key] = (tuple(ordered_ids), unknown, coverage)
+                            if len(self._ordered_hits) > 8:
+                                self._ordered_hits.popitem(last=False)
+                    if navigation is not None:
+                        require(target is not None, "NAVIGATION_CURRENT_UNAVAILABLE")
+                        limit = len(page)
+                else:
+                    ordered_ids, unknown, coverage = cached
+                    hit_count = len(ordered_ids)
+                    if navigation is not None:
+                        try:
+                            position = ordered_ids.index(anchor)
+                        except ValueError:
+                            position = None
+                        target, offset, limit = navigation_slice(position, hit_count, navigation)
+                    elif page_offset is not None:
+                        offset = clamped_page_offset(offset, hit_count, limit)
+                    page = [{"asset_id": aid} for aid in ordered_ids[offset : offset + limit]]
+            elif projection.get("prepare_assets") and indexed:
+                index = published_index(self.g, tx, projection)
+                page, offset, hit_count, unknown, coverage, *_ = indexed_stream_page(
+                    ordered(), index, data, expression, scope, offset=offset, limit=limit,
+                    clamp=page_offset is not None, deadline=deadline, collect=False,
+                    presence=presence, readiness=readiness,
                 )
             else:
                 page, offset, hit_count, unknown, coverage = stream_page(
-                    ordered, context, data, expression, scope, offset=offset,
+                    ordered(), context, data, expression, scope, offset=offset,
                     limit=limit, clamp=page_offset is not None, deadline=deadline,
                     model_atoms=self.uses_model(expression["root"]),
                     load_data=projection.get("prepare_assets"),
@@ -538,10 +634,12 @@ class TagProjectionWorkflows:
                     tx, browse_filters.model_dump() | {"cursor": None, "limit": len(page)},
                     [row["asset_id"] for row in page],
                 )["items"]
-                require(
-                    [row["asset_id"] for row in hydrated] == [row["asset_id"] for row in page],
-                    "QUERY_CONTEXT_CHANGED",
-                )
+                ordered_ids = [row["asset_id"] for row in page]
+                if sort_index is not None:
+                    by_id = {row["asset_id"]: row for row in hydrated}
+                    require(set(by_id) == set(ordered_ids), "QUERY_CONTEXT_CHANGED")
+                    hydrated = [by_id[aid] for aid in ordered_ids]
+                require([row["asset_id"] for row in hydrated] == ordered_ids, "QUERY_CONTEXT_CHANGED")
                 page = hydrated
         else:
             assets_key = ("assets", canonical(context), empty_scope, initial_catalog)
@@ -570,24 +668,6 @@ class TagProjectionWorkflows:
             if read_cache is not None:
                 read_cache[assets_key] = allowed
             allowed = filter_status(context, data, allowed, scope)
-            if context.get("order_by_tags"):
-                views = [view["assets"] for view in data["source_views"].values()]
-
-                def tags_for(asset):
-                    return tuple(sorted({
-                        tag["raw_tag"].casefold()
-                        for rows in views
-                        for tag in rows.get(asset["asset_id"], {}).get("predicted", [])
-                    }))
-
-                explicit = next((key for key in browse_filters.sort_keys if key.startswith("tags_")), None) if browse_filters else None
-                decorated = [(asset, tags_for(asset)) for asset in allowed]
-                if explicit:
-                    decorated.sort(key=lambda pair: pair[1], reverse=explicit == "tags_desc")
-                    decorated.sort(key=lambda pair: (pair[0].get("tag_sort_rank", 0), not pair[1]))
-                else:
-                    decorated.sort(key=lambda pair: (not pair[1], pair[1], pair[0]["asset_id"]))
-                allowed = [asset for asset, _ in decorated]
             hits = []
             unknown = 0
             if version == 3:
@@ -616,6 +696,24 @@ class TagProjectionWorkflows:
                     hits.append(asset)
                 elif value is None:
                     unknown += 1
+            if context.get("order_by_tags"):
+                views = [view["assets"] for view in data["source_views"].values()]
+
+                def tags_for(asset):
+                    return tuple(sorted({
+                        tag["raw_tag"].casefold()
+                        for rows in views
+                        for tag in rows.get(asset["asset_id"], {}).get("predicted", [])
+                    }))
+
+                explicit = next((key for key in browse_filters.sort_keys if key.startswith("tags_")), None) if browse_filters else None
+                decorated = [(asset, tags_for(asset)) for asset in hits]
+                if explicit:
+                    decorated.sort(key=lambda pair: pair[1], reverse=explicit == "tags_desc")
+                    decorated.sort(key=lambda pair: (pair[0].get("tag_sort_rank", 0), not pair[1]))
+                else:
+                    decorated.sort(key=lambda pair: (not pair[1], pair[1], pair[0]["asset_id"]))
+                hits = [asset for asset, _ in decorated]
             offset = clamped_page_offset(page_offset, len(hits), limit) if page_offset is not None else 0
             if cursor:
                 try:

@@ -40,6 +40,7 @@ class QueryPurpose:
             "QUERY_PURPOSE_CONFLICT",
             "封存查询不能通过普通搜索查看结果",
         )
+        return bool(rows)
 
     def development_text(self, tx, text):
         key = digest({"query_text": normalized(text)})

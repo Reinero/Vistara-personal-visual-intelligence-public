@@ -231,7 +231,7 @@ class Catalog:
 
     def around(self, mode, group, anchor):
         if group:
-            selected = next((item for item in self.groups(mode)[0] if item["key"] == group), None)
+            selected = next((item for item in self.groups(mode, portraits=False)[0] if item["key"] == group), None)
             if selected:
                 return people_filmstrip((self.assets[face] for face in selected["items"]), anchor)
         return people_filmstrip(self.assets.values(), anchor)

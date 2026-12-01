@@ -6,22 +6,31 @@ const {chromium, expect} = require(require.resolve("@playwright/test", {
 }));
 
 async function main() {
-    const {url, token} = JSON.parse(fs.readFileSync(process.argv[2]));
+    const {url, token, epoch} = JSON.parse(fs.readFileSync(process.argv[2]));
     const browser = await chromium.launch();
     try {
         const page = await browser.newPage({viewport: {width: 1200, height: 720}});
         const cdp = await page.context().newCDPSession(page);
-        let transientFailure = false;
+        let transientFailure = false, validating = false;
         await page.route("**/api/pvi/library-items?*", async route => {
             const state = JSON.parse(new URL(route.request().url()).searchParams.get("state") || "{}");
-            if (state.offset === 42 && !transientFailure) {
+            if (!state.offset && !validating) {
+                validating = true;
+                await route.fulfill({status: 503, json: {code: "TAG_PROJECTION_VALIDATING"}});
+            } else if (state.offset === 42 && !transientFailure) {
                 transientFailure = true;
                 await route.fulfill({status: 503, json: {description: "临时测试错误"}});
             } else {
                 await route.continue();
             }
         });
-        await page.goto(url + "/#token=" + token);
+        const launch = await fetch(url + "/api/runtime/ui-ticket", {
+            method: "POST",
+            headers: {Authorization: "Bearer " + token, "Content-Type": "application/json"},
+            body: JSON.stringify({epoch}),
+        });
+        assert.equal(launch.status, 201);
+        await page.goto(url + "/session#ticket=" + (await launch.json()).ticket);
         const tiles = page.locator(".pvi-library-tile");
         await expect(tiles).toHaveCount(42);
         const size = page.getByRole("slider", {name: "缩略图大小"});
@@ -56,6 +65,7 @@ async function main() {
         }
         assert.equal(new Set(ids).size, 92);
         assert.equal(transientFailure, true);
+        assert.equal(validating, true);
         await expect(page.getByRole("button", {name: "继续加载图片"})).toBeHidden();
         await expect(page.getByRole("button", {name: "下一页", exact:true})).toHaveCount(0);
         const mode = name => page.getByRole("group", {name:"预览布局"}).getByRole("button", {name});
@@ -141,7 +151,7 @@ async function main() {
         const down = await peopleOrder.locator("[data-direction=desc]").first().evaluate(node=>getComputedStyle(node).color);
         assert.notEqual(up,down);
         await peopleOrder.locator("summary").click();
-        await page.locator(".people-photo-wall .people-photo-tile").first().click();
+        await page.locator(".people-photo-wall .people-photo-tile").first().dblclick();
         await expect(page.locator(".vistara-detail-film img")).toHaveCount(2);
         const favorite = page.getByRole("button",{name:"收藏图片",exact:true});
         await favorite.click();

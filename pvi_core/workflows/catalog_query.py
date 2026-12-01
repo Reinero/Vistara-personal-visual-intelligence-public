@@ -20,6 +20,7 @@ class CatalogQuery:
         candidate_ids=None,
         empty_scope=False,
         deadline=None,
+        explanations=True,
     ):
         filters = BrowseFilters.model_validate(body["filters"])
         text = (body.get("filter_query") or "").strip()
@@ -50,6 +51,7 @@ class CatalogQuery:
                 body.get("cursor"),
                 body.get("limit", 50),
                 expression=expression,
+                explanations=explanations,
                 prediction_scope=body.get("prediction_scope"),
                 navigation=navigation,
                 candidate_ids=candidate_ids,

@@ -37,8 +37,13 @@ class HomeReadView:
         rows = dict(tx.connection.execute(text("""
             SELECT name,value FROM revisions WHERE name IN
             ('catalog','catalog_append','asset_user','taxonomy','capability',
-             'tag_aliases','source_registry','prediction')
+             'tag_aliases','source_registry')
         """)).all())
+        # Prediction workers stage observations before publication. Home reads the
+        # committed projection, so only changes to that view or its integrity revoke it.
+        rows["tag_integrity"] = tx.connection.execute(
+            text("SELECT revision FROM tag_read_integrity WHERE singleton=1")
+        ).scalar_one()
         rows["people_index"] = tx.connection.execute(text("SELECT revision FROM people_index")).scalar_one()
         rows["people_edits"] = tx.connection.execute(text("SELECT COALESCE(MAX(rev),0) FROM people_edits")).scalar_one()
         catalog = rows["catalog"]

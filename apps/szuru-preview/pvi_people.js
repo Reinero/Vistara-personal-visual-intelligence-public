@@ -3,6 +3,7 @@ const {element,button,select,get,homeUrl}=require("./pvi_browse.js");
 const router=require("./router.js");
 const {call}=require("./pvi_workstation.js");
 const uri=require("./util/uri.js");
+const {monitorNodeRemoval}=require("./util/views.js");
 const {galleryControls,watchContinuation}=require("./vistara_gallery_controls.js");
 const {choose}=require("./pvi_people_import.js");
 const {installHomeSearch}=require("./pvi_home_search.js");
@@ -13,6 +14,35 @@ function portrait(id){
 function title(g){return g.name||(g.saved?"匿名暂存 ":"候选组 ")+g.key.slice(0,8);}
 function render(layout,panel,expand,ctx,galleryState){
     layout.classList.add("people-layout");
+    const pendingPortraits=new Map();
+    const portraits=new IntersectionObserver(entries=>{
+        for(const {target,isIntersecting} of entries){
+            if(!isIntersecting||!target.isConnected)continue;
+            const entry=pendingPortraits.get(target);
+            if(!entry)continue;
+            entry.image.src="/api/pvi/portrait/"+entry.face;
+            portraits.unobserve(target);
+            pendingPortraits.delete(target);
+        }
+    },{rootMargin:"160px"});
+    function observePortrait(tile,face){
+        const image=tile.querySelector("img");
+        if(!image||image.hasAttribute("src")||pendingPortraits.has(tile))return;
+        pendingPortraits.set(tile,{image,face});
+        portraits.observe(tile);
+    }
+    function discardDetachedPortraits(){
+        for(const tile of pendingPortraits.keys()){
+            if(tile.isConnected)continue;
+            portraits.unobserve(tile);
+            pendingPortraits.delete(tile);
+        }
+    }
+    monitorNodeRemoval(layout,()=>{
+        portraits.disconnect();
+        pendingPortraits.clear();
+        if(filterController)filterController.abort();
+    });
     const center=element("section","",{class:"people-center","aria-label":"人物浏览"});
     const right=element("aside","",{class:"people-right","aria-label":"选中组的整图"});
     const dialog=element("dialog","",{class:"people-dialog"});
@@ -31,7 +61,7 @@ function render(layout,panel,expand,ctx,galleryState){
             if(state)show(state.groups.find(g=>g.key===selected));
         },resume);
     }
-    const filtered=()=>Boolean(folderScopes(galleryState).length||
+    const filtered=()=>Boolean(galleryState.presence||folderScopes(galleryState).length||
         (galleryState.terms&&galleryState.terms!=="[]"));
     const ordered=()=>Boolean(filtered()||(galleryState.sort_keys||[]).length||
         galleryState.group_by&&galleryState.group_by!=="none");
@@ -292,7 +322,7 @@ function render(layout,panel,expand,ctx,galleryState){
     algo.input.value=mode==="hdb"?"hdb":"tree";
     let picked=new Set(), anchor=null, menu=null, selectionEvents=null, pickViews=[], photoGesture=null;
     const dropTargets=new WeakMap();
-    let matchedAssets=null,filterKey="",filterRun=0;
+    let matchedAssets=null,filterKey="",pendingFilter="",filterRun=0,filterController=null;
     const paintPicks=()=>pickViews.forEach(fn=>fn());
     function contextMenu(event, opener, actions, asset){
         if(event.type==="keydown" && event.key!=="ContextMenu" && !(event.shiftKey&&event.key==="F10"))return;
@@ -668,7 +698,7 @@ function render(layout,panel,expand,ctx,galleryState){
                 b.setAttribute("aria-expanded","false");
                 b.dataset.face=f.id;b.dataset.asset=f.asset;
                 const media=element("span","",{class:"people-face-thumb"});
-                media.append(portrait(f.id));
+                media.append(element("img","",{alt:"",loading:"lazy"}));
                 if(f.format)media.append(element("span",f.format,{class:"people-face-ext"}));
                 b.append(media,element("span","",{class:"people-face-label"}));
                 frag.append(b);nodes.set(f.id,b);
@@ -728,7 +758,8 @@ function render(layout,panel,expand,ctx,galleryState){
             saved.replaceChildren();pending.replaceChildren();
             for(const g of data.groups){
                 const b=button("",()=>pick(selected===g.key?null:g),title(g));b.dataset.group=g.key;
-                b.append(portrait(g.rep),element("span",title(g)),element("small",String(g.items.length)));
+                b.append(element("img","",{alt:""}),element("span",title(g)),element("small",String(g.items.length)));
+                observePortrait(b,g.rep);
                 if(!g.saved||(g.saved&&g.name)){
                     b.addEventListener("contextmenu",e=>groupMenu(e,b,g));
                     b.addEventListener("keydown",e=>groupMenu(e,b,g));
@@ -743,6 +774,7 @@ function render(layout,panel,expand,ctx,galleryState){
             if(requestedMode===mode)level.value=data.step;
             stepText.textContent=level.value+" / "+data.steps;
         }
+        discardDetachedPortraits();
         grain.hidden=Boolean(data.indexed_page)||algo.input.value==="hdb";
         level.disabled=grain.hidden||!data.steps;
         undo.disabled=!data.canUndo;
@@ -800,7 +832,7 @@ function render(layout,panel,expand,ctx,galleryState){
     function browseState(){
         return {view,mode:state?appliedMode:mode,group:selected,
             sort_keys:galleryState.sort_keys||[],group_by:galleryState.group_by||"none",
-            terms:galleryState.terms,source:galleryState.source,match:galleryState.mode,
+            terms:galleryState.terms,presence:galleryState.presence,source:galleryState.source,match:galleryState.mode,
             folder_scopes:folderScopes(galleryState),recursive:galleryState.recursive};
     }
     function imageLink(asset,attributes){
@@ -934,19 +966,34 @@ function render(layout,panel,expand,ctx,galleryState){
         }
         load(0,false,true);
     }
-    async function filterFaces(key){
+    async function filterFaces(key, candidates, selection){
         const request=++filterRun;
+        pendingFilter=key;
+        const controller=new AbortController();
+        filterController=controller;
+        const matches=new Set();
         try{
-            const all=Array.from(new Set(assets.values())), matches=new Set();
-            for(let i=0;i<all.length;i+=96){
-                const page=await get("pvi/people-ordered",{state:JSON.stringify(browseState()),
-                    match_assets:all.slice(i,i+96).join(",")});
+            const state=JSON.parse(selection);
+            const batchSize=512;
+            for(let i=0;i<candidates.length;i+=batchSize){
+                const response=await fetch("/api/pvi/people-match",{
+                    method:"POST",
+                    headers:{"Content-Type":"application/json"},
+                    body:JSON.stringify({state,assets:candidates.slice(i,i+batchSize)}),
+                    signal:controller.signal,
+                });
+                const page=await response.json();
+                if(!response.ok)throw Error(page.description||"人物筛选暂不可用。");
                 if(!layout.isConnected||request!==filterRun)return;
                 for(const asset of page.assets)matches.add(asset);
             }
-            matchedAssets=matches;filterKey=key;
-            show(state.groups.find(group=>group.key===selected));
-        }catch(error){if(request===filterRun)msg(error);}
+        }catch(error){
+            if(request===filterRun&&layout.isConnected){pendingFilter="";filterController=null;msg(error);}
+            return;
+        }
+        if(request!==filterRun||!layout.isConnected)return;
+        matchedAssets=matches;filterKey=key;pendingFilter="";filterController=null;
+        show(state.groups.find(group=>group.key===selected));
     }
     function show(g){
         if(state.indexed_page&&selected!==loadedIndexedGroup)return;
@@ -964,12 +1011,24 @@ function render(layout,panel,expand,ctx,galleryState){
             lastFaceGroup=selected;
             wall.scrollTop=0;
         }
-        const key=filtered()&&!browsing?JSON.stringify([state.version,after,Array.from(assets.keys())]):"";
+        const selection=filtered()&&!browsing?JSON.stringify(browseState()):"";
+        const candidates=selection?Array.from(new Set(g
+            ?g.items.map(id=>assets.get(id)).filter(Boolean)
+            :assets.values())):[];
+        const key=selection?JSON.stringify([state.version,after,selection,candidates]):"";
+        if(pendingFilter&&pendingFilter!==key){
+            pendingFilter="";++filterRun;
+            if(filterController){filterController.abort();filterController=null;}
+        }
+        if(!key){matchedAssets=null;filterKey="";}
+        else if(!candidates.length){matchedAssets=new Set();filterKey=key;}
         const waiting=Boolean(key&&key!==filterKey);
-        if(waiting)filterFaces(key);
-        if(!key){matchedAssets=null;filterKey="";++filterRun;}
-        for(const [id,tile] of nodes)tile.hidden=waiting||Boolean(
-            (faceScope&&!faceScope.has(id))||(matchedAssets&&!matchedAssets.has(assets.get(id))));
+        if(waiting&&pendingFilter!==key)filterFaces(key,candidates,selection);
+        for(const [id,tile] of nodes){
+            tile.hidden=waiting||Boolean(
+                (faceScope&&!faceScope.has(id))||(matchedAssets&&!matchedAssets.has(assets.get(id))));
+            if(view==="faces"&&!tile.hidden)observePortrait(tile,id);
+        }
         layout.classList.toggle("people-show-inspector",!browsing);
         photoControls.hidden=!browsing;photoWall.hidden=!browsing;wall.hidden=view!=="faces";orbits.hidden=!distribution;
         right.hidden=browsing;

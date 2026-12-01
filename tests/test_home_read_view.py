@@ -161,8 +161,8 @@ def test_copy_can_change_file_choice_and_folder_membership(dual, tmp_path):
 def test_first_home_read_can_retry_after_live_change(client, container, monkeypatch):
     execute = CatalogQuery.execute
 
-    def change_capability(workflow, tx, body):
-        page = execute(workflow, tx, body)
+    def change_capability(workflow, tx, body, **kwargs):
+        page = execute(workflow, tx, body, **kwargs)
         with container.store.write() as writer:
             container.store.bump(writer, "capability")
         return page
@@ -221,3 +221,51 @@ def test_initial_home_refreshes_short_page_then_holds_full_snapshot(dual, tmp_pa
     held = api.post(endpoint, json={"limit": 42}).json()
     assert held["home_view"] == full["home_view"]
     assert added_after not in {item["asset_id"] for item in held["items"]}
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_home_uses_published_labels_during_background_prediction(dual, monkeypatch, tmp_path, pinned):
+    container, api, *_ = dual
+    predict(dual)
+    activate(dual)
+    if pinned:
+        root = tmp_path / "prediction-overlap"
+        root.mkdir()
+        with container.store.write() as tx:
+            library = container.assets.register(tx, str(root), "Incoming")
+            container.workflows.queue(tx, library["library_id"], catalog_only=True)
+
+    endpoint = "/api/browse/home?bootstrap=true&explanations=false"
+    rule = {
+        "filters": {"sort_keys": ["modified_desc"]},
+        "filter_query": "raw_tag:test_shape",
+        "prediction_scope": {"selection": "ALL_ACTIVE", "support": "ANY", "source_ids": []},
+        "limit": 2,
+        "page_offset": 0,
+    }
+    baseline = api.post(endpoint, json=rule)
+    assert baseline.status_code == 200, baseline.text
+    execute = CatalogQuery.execute
+
+    def advance_unpublished_predictions(workflow, tx, body, **kwargs):
+        page = execute(workflow, tx, body, **kwargs)
+        with container.store.write() as writer:
+            container.store.bump(writer, "prediction")
+        return page
+
+    monkeypatch.setattr(CatalogQuery, "execute", advance_unpublished_predictions)
+    first = api.post(endpoint, json=rule)
+    assert first.status_code == 200, first.text
+    assert first.json() == baseline.json()
+    view = first.json()["home_view"]["version"]
+    second = api.post("/api/browse/home", params={"view": view}, json=rule | {"page_offset": 2})
+    assert second.status_code == 200, second.text
+    assert set(item["asset_id"] for item in first.json()["items"]).isdisjoint(
+        item["asset_id"] for item in second.json()["items"]
+    )
+    with container.store.write() as tx:
+        if pinned:
+            tx.connection.execute(text("UPDATE tag_source_chunks SET data_json='{}'"))
+        else:
+            container.store.bump(tx, "taxonomy")
+    stale = api.get("/api/browse/home-view", params={"view": view})
+    assert stale.status_code == 409 and stale.json()["error"]["code"] == "HOME_VIEW_STALE"

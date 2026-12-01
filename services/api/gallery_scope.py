@@ -19,7 +19,7 @@ from pvi_core.workflows.catalog_query import CatalogQuery
 
 class GalleryScope(CatalogRule):
     area: Literal["people", "mine"]
-    match_assets: list[UUID] | None = Field(default=None, max_length=96)
+    match_assets: list[UUID] | None = Field(default=None, max_length=512)
     mode: str = "standard"
     group: str = Field(default="", max_length=128)
     view: Literal["favorites", "rated", "history"] = "favorites"
@@ -86,7 +86,7 @@ def register_gallery_scope(app, c):
                 if not body.match_assets:
                     return {"assets": []}
                 rule["filters"]["gallery_assets"] = list(dict.fromkeys(map(str, body.match_assets)))
-                matched = query.execute(tx, rule | {"limit": 96})
+                matched = query.execute(tx, rule | {"limit": len(rule["filters"]["gallery_assets"])}, explanations=False)
                 return {"assets": [row["asset_id"] for row in matched["items"]]}
             extra = {}
             if body.area == "people":
@@ -104,7 +104,7 @@ def register_gallery_scope(app, c):
                     return film_neighbors([str(asset)], 0, 1, 0)
                 result = query.execute(tx, rule, navigation={
                     "action": "OPEN", "current_asset_id": str(asset), "filmstrip": True,
-                })
+                }, explanations=False)
                 ids = [item["asset_id"] for item in result["items"]]
                 return film_neighbors(ids, result["position"], result["total_count"], result["window_start"])
 
@@ -136,7 +136,7 @@ def register_gallery_scope(app, c):
                 return extra | {"items": ordered[offset:offset + body.limit], "page_offset": offset,
                                 "total_count": len(ordered)}
 
-            page = query.execute(tx, rule | {"page_offset": offset})
+            page = query.execute(tx, rule | {"page_offset": offset}, explanations=False)
             return extra | {
                 "items": [decorate(row, records[row["asset_id"]][0]) for row in page["items"]],
                 "page_offset": page["page_offset"], "total_count": page["total_count"],

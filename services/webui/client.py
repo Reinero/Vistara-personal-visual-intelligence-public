@@ -6,8 +6,9 @@ import http.client
 import json
 import re
 import secrets
+from concurrent.futures import Future
 from pathlib import Path
-from threading import local
+from threading import Lock, local
 from time import monotonic
 from typing import Literal
 from unicodedata import normalize
@@ -25,6 +26,12 @@ from pvi_core.kernel.navigation import MAX_CATALOG_OFFSET
 from pvi_core.kernel.types import PVIError
 
 PAGE_SIZE = 42
+PEOPLE_MATCH_LIMIT = 512
+
+
+class PeopleMatch(BaseModel, extra="forbid"):
+    state: dict
+    assets: list[UUID] = Field(max_length=PEOPLE_MATCH_LIMIT)
 COOKIE = "pvi_szuru_m0"
 
 
@@ -286,10 +293,29 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         data = pvi.read("/api/tags/predictors?limit=200")
         return [{"key": MODEL_KEYS.get(row["tagger_id"], row["tagger_id"]), **row} for row in data["items"]]
 
+    publication_lock = Lock()
+    publication_read = None
+
     def active_models():
-        state = pvi.read("/api/tags/source-set-state")
+        nonlocal publication_read
+        with publication_lock:
+            leader = publication_read is None
+            if leader:
+                publication_read = Future()
+            pending = publication_read
+        if leader:
+            try:
+                state = pvi.read("/api/tags/source-set-state")
+            except Exception as error:
+                pending.set_exception(error)
+            else:
+                pending.set_result(state)
+            finally:
+                with publication_lock:
+                    publication_read = None
+        state = pending.result()
         if state.get("reason_code") == "TAG_PROJECTION_VALIDATING":
-            raise PreviewError(503, "正在核验已发布标签，请稍后重试。")
+            raise PreviewError(503, "正在核验已发布标签，请稍后重试。", "TAG_PROJECTION_VALIDATING")
         if not state["valid"] or not state["read_members"]:
             raise PreviewError(409, "当前没有可用的活动发布。")
         active = [{"key": MODEL_KEYS.get(row["tagger_id"], row["tagger_id"]), **row}
@@ -328,8 +354,10 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
     def search_rule(query, source, terms, mode, browse_filters=None, tag_status=None):
         conditions = parse_terms(query, terms)
         uses_sources = bool(conditions or tag_status in {'ready','not_ready'} or (tag_status and source in {'wd','pixai'}))
-        active = active_models()[2] if uses_sources else []
-        fixed = fixed_scope(source, active) if uses_sources else source
+        named = any(term.field == "tag" for term in conditions)
+        fixed_source = uses_sources and source not in {"any", "all"}
+        active = active_models()[2] if named or fixed_source else []
+        fixed = fixed_scope(source, active) if fixed_source else source
         source_ids = [fixed] if uses_sources and source not in {"any", "all"} else []
         lookup_models = [m for m in active if not source_ids or m["source_id"] in source_ids]
         filter_query = expression(conditions, mode, lambda value: resolve(value, lookup_models))
@@ -366,7 +394,10 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
 
     def error_response(status, message, code=None, details=None):
         body = {"name": "PviPreviewError", "description": message}
-        if status == 409 and code in {"QUERY_CONTEXT_CHANGED", "HOME_VIEW_STALE"}:
+        if (
+            status == 409 and code in {"QUERY_CONTEXT_CHANGED", "HOME_VIEW_STALE"}
+            or status == 503 and code == "TAG_PROJECTION_VALIDATING"
+        ):
             body["code"] = code
         if details:
             body["details"] = details
@@ -476,8 +507,9 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             }
         }
 
-    def home_rule(state):
-        available = libraries()
+    def home_rule(state, available=None):
+        if available is None:
+            available = libraries()
         requested = [state.library] if state.library else sorted({item.library for item in state.folder_scopes})
         if any(identity not in available for identity in requested):
             raise PreviewError(404, "所选合集未启用。")
@@ -575,7 +607,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 raise ValueError("invalid selection")
             scope = HomeState.model_validate({
                 **{key: selection[key] for key in (
-                    "sort_keys", "group_by", "terms", "source", "folder_scopes", "recursive",
+                    "sort_keys", "group_by", "terms", "presence", "source", "folder_scopes", "recursive",
                 ) if key in selection},
                 "mode": selection.get("match", "AND"),
             })
@@ -589,6 +621,12 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             "area": "people", **home_rule(scope),
             "mode": mode, "group": group, "limit": PAGE_SIZE, **position,
         })
+
+    @app.post("/api/pvi/people-match")
+    def people_match(body: PeopleMatch, request: BrowserRequest):
+        if request.headers.get("origin") != f"http://{host}":
+            raise PreviewError(403, "只允许在本机图库筛选人物。")
+        return people_gallery(body.state, match_assets=list(map(str, body.assets)))
 
     @app.get("/api/pvi/people-ordered")
     def people_ordered(state: str = Query(max_length=16000), offset: int = Query(0, ge=0),
@@ -615,24 +653,24 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
     def home_items(state: str = "", home_view: str | None = Query(None, max_length=160)):
         current = home_state(state)
         if current.tab != "mine":
-            rule = home_rule(current)
+            available = libraries()
+            rule = home_rule(current, available)
             if current.people_group:
                 page, _ = read_page(rule, "", current.offset, clamp=True)
             else:
-                target = "/api/browse/home?bootstrap=true"
+                target = "/api/browse/home?bootstrap=true&explanations=false"
                 expected = home_view or current.browse_version
                 if expected:
                     target += "&" + urlencode({"view": expected})
                 page = pvi.read(target, {**rule, "limit": PAGE_SIZE, "page_offset": current.offset})
-            names = libraries() if current.library or current.folder_scopes else {}
             return {
                 "offset": page["page_offset"],
                 "total_count": page["total_count"],
                 "limit": PAGE_SIZE,
                 "unknown": page.get("query_unknown_count", 0),
-                "library_name": names.get(current.library),
+                "library_name": available.get(current.library),
                 "folder_names": [
-                    names.get(item.library, item.library) + (" / " + item.directory if item.directory else "")
+                    available.get(item.library, item.library) + (" / " + item.directory if item.directory else "")
                     for item in current.folder_scopes
                 ],
                 "items": [post_record(row) for row in page["items"]],
@@ -756,7 +794,8 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 params = {"mode": selection.get("mode") or "standard", "group": selection.get("group") or ""}
             except (ValueError, AttributeError):
                 raise PreviewError(422, "人物浏览参数无效。") from None
-            filtered = selection.get("folder_scopes") or selection.get("terms") not in (None, "", "[]")
+            filtered = (selection.get("folder_scopes") or selection.get("presence")
+                        or selection.get("terms") not in (None, "", "[]"))
             sorted_originals = selection.get("view") == "originals" and (
                 selection.get("sort_keys") or selection.get("group_by", "none") != "none"
             )
@@ -783,15 +822,19 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             return detail_around(pvi.read("/api/browse/personal?" + urlencode(params)))
         rule = home_rule(state) if state else posts_rule(query, source, terms, mode, sort)
         uses_tags = rule["filter_query"] or rule.get("tag_status") or rule.get("order_by_tags")
-        page = read_page(rule, snapshot)[0] if uses_tags else None
+        # Snapshotless Home navigation resolves and validates the current publication
+        # within the adjacent request. Posts snapshots also bind the saved query identity.
+        page = read_page(rule, snapshot)[0] if snapshot and uses_tags else None
         origin = {"kind": "CATALOG", "filters": rule["filters"]}
         if uses_tags:
             origin = {
                 "kind": "QUERY",
                 **rule,
-                "expected_projection_id": page["projection_version"],
-                "expected_source_set_id": page["source_set_id"],
-                "expected_tag_aliases_revision": page.get("tag_aliases_revision"),
+                **({
+                    "expected_projection_id": page["projection_version"],
+                    "expected_source_set_id": page["source_set_id"],
+                    "expected_tag_aliases_revision": page.get("tag_aliases_revision"),
+                } if page is not None else {}),
             }
         result = pvi.read(
             "/api/browse/navigation/adjacent",

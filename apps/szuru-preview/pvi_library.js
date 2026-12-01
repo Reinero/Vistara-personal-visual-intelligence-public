@@ -57,7 +57,7 @@ function returnFromDetail(parameters, assetId) {
             const people = parseRecord(parameters.people);
             if (!people) return false;
             router.show(homeUrl({tab:"people", sort_keys:people.sort_keys, group_by:people.group_by,
-                terms:people.terms,source:people.source,mode:people.match,
+                terms:people.terms,presence:people.presence,source:people.source,mode:people.match,
                 folder_scopes:people.folder_scopes,recursive:people.recursive}), {peopleBrowse: people, selectedAsset: assetId});
             return true;
         } catch (_) {
@@ -1040,9 +1040,13 @@ function render(ctx) {
                     return await get("pvi/library-items", params);
                 } catch (error) {
                     if (!current()) return;
-                    if (!error.response || error.response.code !== "QUERY_CONTEXT_CHANGED"
+                    const code = error.response && error.response.code;
+                    const validating = code === "TAG_PROJECTION_VALIDATING" && !state.browse_version;
+                    if ((!validating && code !== "QUERY_CONTEXT_CHANGED")
                             || delay === null || performance.now() + delay >= deadline) throw error;
-                    status.textContent = "图库正在更新，将自动重试…";
+                    status.textContent = validating
+                        ? "正在核验标签，将自动重试…"
+                        : "图库正在更新，将自动重试…";
                     await new Promise(resolve => setTimeout(resolve, delay));
                     if (!current()) return;
                 }

@@ -309,6 +309,26 @@ class CatalogBrowse:
                 SELECT 1 FROM asset_files f JOIN libraries l USING(library_id)
                 WHERE f.asset_id=a.asset_id AND f.status='AVAILABLE' AND l.enabled=1{library_filter}
             )"""
+        simple_modified = (
+            stream and not scoped_order and grouping == "none"
+            and len(where) == unscoped + len(directory_where) + len(date_where)
+            and (sort_keys == [f"modified_{direction.lower()}"] or not sort_keys and sort_name == "modified")
+        )
+        if simple_modified:
+            directory_filters = "".join(" AND " + predicate for predicate in directory_where)
+            # Resolve the same available file as the full browse query, without sorting
+            # the wide per-copy records or looking up organization events.
+            ordered = f"""SELECT a.asset_id FROM assets a JOIN asset_visibility v USING(asset_id)
+                JOIN asset_files chosen ON chosen.file_id = (
+                    SELECT f.file_id FROM asset_files f JOIN libraries l USING(library_id)
+                    WHERE f.asset_id=a.asset_id AND f.status='AVAILABLE' AND l.enabled=1
+                    {library_filter}{directory_filters}
+                    ORDER BY f.normalized_path,f.file_id LIMIT 1
+                )
+                WHERE v.hidden=0{dates}
+                ORDER BY chosen.mtime_ns {direction} NULLS LAST,a.asset_id {direction}"""
+            ids_in_order = tx.connection.execute(statement(ordered), args).scalars()
+            return ({"asset_id": identity} for identity in ids_in_order)
         page_index = None
         if paged_imports:
             position_order = f"a.created_at {direction} NULLS LAST,a.asset_id {direction}"

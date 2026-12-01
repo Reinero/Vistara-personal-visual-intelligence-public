@@ -75,12 +75,17 @@ def register_local_browse(app, c, mutate):
         return result
 
     @app.post("/api/browse/home")
-    def home_query(body: CatalogRequest, view: str | None = Query(None, max_length=160), bootstrap: bool = False):
+    def home_query(
+        body: CatalogRequest,
+        view: str | None = Query(None, max_length=160),
+        bootstrap: bool = False,
+        explanations: bool = True,
+    ):
         require(not body.cursor and not body.filters.people_group, "HOME_VIEW_QUERY_INVALID", status=422)
         libraries = body.filters.library_ids
         library = str(libraries[0]) if len(libraries) == 1 else None
         with home.open(view, bootstrap=bootstrap and not body.page_offset, library=library) as (tx, snapshot):
-            result = combined.execute(tx, body.model_dump(mode="json"))
+            result = combined.execute(tx, body.model_dump(mode="json"), explanations=explanations)
         if result["canonical_text"]:
             c.evaluation_workflows.record_development_searches([body.filter_query, result["canonical_text"]])
         return dict(result, home_view=snapshot)

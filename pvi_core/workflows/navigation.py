@@ -55,8 +55,8 @@ class BrowseNavigation:
                     "已发布标签已更新，请返回图库重新搜图",
                 )
             alias_revision = origin.get("expected_tag_aliases_revision")
+            value["tag_aliases"] = self.store.revision(tx, "tag_aliases")
             if alias_revision is not None:
-                value["tag_aliases"] = self.store.revision(tx, "tag_aliases")
                 require(
                     value["tag_aliases"] == alias_revision,
                     "NAVIGATION_STALE",
@@ -89,7 +89,9 @@ class BrowseNavigation:
             filters.update(BrowseFilters.model_validate(origin["filters"]).model_dump())
             return self.assets.browse_navigation(tx, filters, navigation)
         if origin["kind"] == "QUERY":
-            result = self.albums.catalog_query.execute(tx, origin, navigation=navigation)
+            result = self.albums.catalog_query.execute(
+                tx, origin, navigation=navigation, explanations=not filmstrip,
+            )
             self.albums.catalog_query.verify_result(tx, result)
             return result
         if origin["kind"] == "MANUAL_ALBUM":
