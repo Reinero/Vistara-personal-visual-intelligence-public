@@ -73,7 +73,8 @@ def iter_history(rows):
             require(last is not None, "ORGANIZATION_CORRUPT")
             previous = before or {"favorite": False, "note": ""}
             require(
-                all(event.get(k) == previous.get(k) for k in ("favorite", "note", "rating")),
+                all(event.get(k) == previous.get(k) for k in ("favorite", "note", "rating"))
+                and ("rating" in event) == ("rating" in previous),
                 "ORGANIZATION_CORRUPT",
             )
         before, last, count = last, event, count + 1

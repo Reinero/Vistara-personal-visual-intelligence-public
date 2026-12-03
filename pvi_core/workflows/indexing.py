@@ -14,6 +14,8 @@ class IndexWorkflows:
 
         identity, token = job["job_id"], job["lease_token"]
         counts = dict(scan_counts or job["checkpoint"])
+        if scan_counts is not None and stopping.is_set():
+            return
         encoder = self.desired_encoder()
         assets, revision = self.search.all_assets()
         if not assets:
@@ -27,6 +29,8 @@ class IndexWorkflows:
         for offset in range(0, len(assets), self.batch_size):
             with self.store.read() as tx:
                 state = self.jobs.guard(tx, identity, token)
+            if stopping.is_set() and scan_counts is not None and not state["cancel_requested"]:
+                return
             if stopping.is_set() or state["cancel_requested"]:
                 with self.store.write() as tx:
                     self.jobs.finish(tx, identity, token, "CANCELLED")
@@ -61,11 +65,15 @@ class IndexWorkflows:
             counts["encode_failed"] = failures
             with self.store.write() as tx:
                 self.jobs.checkpoint(tx, identity, token, counts)
+        if scan_counts is not None and stopping.is_set():
+            return
         if not ids:
             raise PVIError("NO_VALID_EMBEDDINGS", "No image could be encoded", 409)
         prepared = self.search.prepare_generation(encoder, ids, vectors, revision)
         with self.store.write() as tx:
             state = self.jobs.guard(tx, identity, token)
+            if stopping.is_set() and scan_counts is not None and not state["cancel_requested"]:
+                return
             if state["cancel_requested"] or stopping.is_set():
                 self.jobs.finish(tx, identity, token, "CANCELLED")
                 return

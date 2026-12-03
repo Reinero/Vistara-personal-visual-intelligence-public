@@ -99,10 +99,12 @@ def build(settings: Settings, initialize=False, allow_old=False, encoder_factory
     assets = Assets(
         store,
         SQLAssets(store),
-        LocalImageFiles(settings.data_dir, settings.images, settings.display_cache.max_bytes, settings.image_stages),
+        image_files(settings, store),
     )
     jobs = SQLJobs(store, settings.jobs.lease_seconds, settings.jobs.max_attempts,
                    interactive_aging_seconds=settings.jobs.interactive_aging_seconds)
+    jobs.max_pixels = settings.images.max_pixels
+    jobs.ingest_limit = assets.ingest_source_budget()["limit_bytes"]
     cached = {}
     encoder_lock = RLock()
 
@@ -345,8 +347,12 @@ def build(settings: Settings, initialize=False, allow_old=False, encoder_factory
     )
 
 
-def image_files(settings: Settings):
-    return LocalImageFiles(settings.data_dir, settings.images, settings.display_cache.max_bytes, settings.image_stages)
+def image_files(settings: Settings, store=None):
+    from pvi_core.assets.adapters.digikam_settings import DigiKamSettings
+    return LocalImageFiles(
+        settings.data_dir, settings.images, settings.display_cache.max_bytes, settings.image_stages,
+        digikam_settings=DigiKamSettings(store, settings.digikam) if store is not None else None,
+    )
 
 
 def maintenance():

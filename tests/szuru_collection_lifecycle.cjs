@@ -17,7 +17,13 @@ async function run(browser, root, kind, reopen) {
     const home = () => page.getByRole("link", {name: "Vistara-pvi", exact: true}).click();
     const list = async () => (await get("/api/pvi/libraries")).items;
     const open = async () => {
-        await page.goto(session.url + "/#token=" + session.token);
+        const launch = await fetch(session.url + "/api/runtime/ui-ticket", {
+            method: "POST",
+            headers: {Authorization: "Bearer " + session.token, "Content-Type": "application/json"},
+            body: JSON.stringify({epoch: session.epoch}),
+        });
+        assert.equal(launch.status, 201);
+        await page.goto(session.url + "/session#ticket=" + (await launch.json()).ticket);
         await settings();
     };
     await open();
@@ -40,6 +46,8 @@ async function run(browser, root, kind, reopen) {
         const stoppedPreview = page.getByRole("dialog", {name:"移除合集"});
         await expect(stoppedPreview).toContainText("已停用");
         await stoppedPreview.getByRole("button", {name:"确认移除合集"}).click();
+        await expect(stoppedPreview).not.toBeVisible();
+        await expect(page.getByRole("region", {name: "最近合集操作"})).toContainText("移除已完成");
         await expect(stopped).toHaveCount(0);
         assert.ok(fs.existsSync(path.join(location,"P","B","b.png")));
         const row = page.locator(".collection-row").filter({hasText: path.join(location, "P", "A")}).first();
@@ -57,7 +65,7 @@ async function run(browser, root, kind, reopen) {
     } else {
         await page.getByLabel("合集目录").fill(path.join(location, "P"));
     }
-    await page.getByRole("button", {name: "添加合集", exact: true}).click();
+    await page.getByRole("button", {name: "添加合集", exact: true}).and(page.locator("button:not([aria-pressed])")).click();
     const title = kind === "remove" ? "添加合集" : "接管子合集";
     const dialog = page.getByRole("dialog", {name: title});
     if (kind === "takeover") {
@@ -91,7 +99,7 @@ async function run(browser, root, kind, reopen) {
     assert.ok(added && added.id !== original.id);
     if (kind === "takeover") {
         await page.getByLabel("合集目录").fill(path.join(location, "P", "B"));
-        await page.getByRole("button", {name: "添加合集", exact: true}).click();
+        await page.getByRole("button", {name: "添加合集", exact: true}).and(page.locator("button:not([aria-pressed])")).click();
         await page.getByRole("dialog", {name: "属于现有合集"}).getByRole("link", {name: "在 Home 查看"}).click();
         await expect.poll(() => JSON.parse(new URL(page.url()).searchParams.get("state") || "{}").directory).toBe("B");
     } else {

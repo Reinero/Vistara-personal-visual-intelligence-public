@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
@@ -140,19 +140,37 @@ def decode_model_image(decode, raw, fmt, edge, max_pixels, known_size, source_di
         key = None
     if key is None:
         return decode(raw, fmt, edge, max_pixels, known_size)
+    path = root / (key + ".raster")
     try:
-        path = root / (key + ".raster")
         with _access(root):
             cached = _read(path, key)
         if cached is not None:
             return cached
     except (OSError, ValueError, Timeout, PVIError):
         return decode(raw, fmt, edge, max_pixels, known_size)
-    result = decode(raw, fmt, edge, max_pixels, known_size)
-    try:
-        with _access(root):
-            if _read(path, key) is None:
-                _write(root, path, key, result)
-    except (OSError, ValueError, Timeout, PVIError):
-        pass  # Cache failure must not turn successful inference into a scan failure.
-    return result
+
+    # Large PSD conversions may overlap between the two model processes. Lock
+    # a bounded set of stripes, independent of the short cache inventory lock.
+    with ExitStack() as stack:
+        try:
+            if fmt == "PSD":
+                stripe = root / (".psd-" + key[:2] + ".lock")
+                stack.enter_context(directory_guard(root))
+                if has_link(stripe):
+                    raise OSError("Unsafe external decode stripe lock")
+                stack.enter_context(FileLock(str(stripe), timeout=90))
+                with _access(root):
+                    cached = _read(path, key)
+                if cached is not None:
+                    return cached
+        except (OSError, ValueError, Timeout, PVIError):
+            stack.close()
+            return decode(raw, fmt, edge, max_pixels, known_size)
+        result = decode(raw, fmt, edge, max_pixels, known_size)
+        try:
+            with _access(root):
+                if _read(path, key) is None:
+                    _write(root, path, key, result)
+        except (OSError, ValueError, Timeout, PVIError):
+            pass
+        return result

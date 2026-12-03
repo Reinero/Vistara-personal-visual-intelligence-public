@@ -469,10 +469,10 @@ class Onboarding:
                 destination = entry.data_dir.parent / (
                     "PVI-backup-before-update-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uid()[:8]
                 )
-                announce("UPGRADING", "正在备份并校验原图库，然后更新整理记录…")
                 try:
                     result = maintenance.migrate(
-                        entry.settings, destination, preflight=lambda: self._check(entry, expected_identity)
+                        entry.settings, destination,
+                        preflight=lambda: self._check(entry, expected_identity), progress=announce,
                     )
                 except PVIError as exc:
                     if exc.code == "DATABASE_MIGRATION_FAILED":

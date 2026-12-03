@@ -27,6 +27,8 @@ device = "cpu"
 weights_path = ""
 
 [jobs]
+# Opt in on measured hosts to overlap one collection's CPU people stage with CUDA tagging.
+overlap_people_with_tags = false
 heartbeat_seconds = 10
 lease_seconds = 60
 max_attempts = 4

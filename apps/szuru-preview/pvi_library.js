@@ -851,6 +851,36 @@ function render(ctx) {
         else refreshResults();
     }
 
+    function ratingControl(item) {
+        const group = element("div", "", {class:"vistara-inline-rating vistara-rating-value",
+            role:"group", "aria-label":"为 "+item.displayName+" 评分"});
+        const status = element("small", "", {role:"status"});
+        const path = "pvi/feedback/" + item.id;
+        const stars = [1,2,3,4,5].map(value => button(item.rating >= value ? "★" : "☆", async()=>{
+            for (const star of stars) star.disabled = true;
+            status.textContent = "";
+            try {
+                const previous = await get(path,{});
+                if (previous.rating === value && previous.rating === item.rating) return;
+                const response = await fetch("/api/"+path,{
+                    method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},
+                    body:JSON.stringify({expected_revision:previous.revision,rating:value}),
+                });
+                const result=await response.json();
+                if(!response.ok)throw Error(result.description||"评分未能保存。");
+                item.rating=result.rating;
+                for(const [i,star] of stars.entries()){
+                    star.textContent=item.rating>i?"★":"☆";
+                    star.setAttribute("aria-pressed",String(item.rating===i+1));
+                }
+            }catch(error){status.textContent=error.message;}
+            finally{for(const star of stars)star.disabled=false;}
+        },value+" 星"));
+        stars.forEach((star,index)=>star.setAttribute("aria-pressed",String(item.rating===index+1)));
+        group.append(...stars,status);
+        return group;
+    }
+
     function appendTiles(reply, prepend = false) {
         return grouped.add(reply.items, prepend, restoring ? ctx.state.selectedAsset : null, (target, items) => {
             const batch = element("div", "", {class:"pvi-tile-batch", "data-offset":reply.offset});
@@ -904,13 +934,23 @@ function render(ctx) {
                 const meta = element("small", item.rated_at && state.view === "rated" ? "评于 " + time(item.rated_at)
                     : item.favorite_at ? "收藏于 " + time(item.favorite_at) : "");
                 const footer = element("div", "", {class: "vistara-mine-tile-footer"});
-                footer.append(element("strong", item.displayName), rating, meta);
+                footer.append(element("strong", item.displayName));
+                if(state.view!=="rated")footer.append(rating);
+                footer.append(meta);
                 link.append(footer);
             }
             if (item.event_id) link.dataset.eventId = item.event_id;
+            link.addEventListener("pvi-fullscreen-select", () => {
+                if (!grouping && !isHistory && !(reply.home_view && reply.home_view.warming)) {
+                    require("./pvi_detail_preview.js").rememberPage(home, state.source, reply);
+                }
+            });
             link.addEventListener("click", () => {
                 const mark = {offset: reply.offset, top: link.getBoundingClientRect().top};
                 Object.assign(ctx.state, {selectedAsset: item.id, selectedEntry: item.event_id, galleryAnchor: mark});
+                if (!grouping && !isHistory && !(reply.home_view && reply.home_view.warming)) {
+                    require("./pvi_detail_preview.js").rememberPage(home, state.source, reply);
+                }
                 saveReturn(home, mark, item.event_id);
             });
             if (ctx.state.selectedAsset === item.id && (!ctx.state.selectedEntry || item.event_id === ctx.state.selectedEntry)) {
@@ -918,7 +958,11 @@ function render(ctx) {
                 link.dataset.current = "true";
                 link.setAttribute("aria-current", "true");
             }
-            batch.append(link);
+            if(isMine && state.view==="rated"){
+                const card=element("div","",{class:"vistara-rated-card"});
+                card.append(link,ratingControl(item));
+                batch.append(card);
+            }else batch.append(link);
             viewportThumbnails.observe(img);
         }
         return selected;

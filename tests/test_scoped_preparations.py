@@ -230,6 +230,21 @@ def test_limits_fail_without_ready_or_assets(client, container, source, budget, 
     assert client.get("/api/assets").json()["items"] == []
 
 
+def test_repeat_preparation_validates_manifest_without_opening_original(client, container, source, monkeypatch):
+    library = register(client, source)
+    first = prepare(client, library)
+    run_worker(container, once=True)
+    original = items(client, first).json()["items"][0]
+    second = prepare(client, library, key="repeat")
+    monkeypatch.setattr(container.scopes.files, "hash_file",
+                        lambda *args: pytest.fail("unchanged original reopened"))
+    run_worker(container, once=True)
+    repeat = items(client, second).json()["items"][0]
+    assert repeat["hash_reused"] and repeat["sha256"] == original["sha256"]
+    counts = read(client, second)["counts"]
+    assert (counts["hashed"], counts["reused"], counts["originals_read"], counts["read_bytes"]) == (1, 1, 0, 0)
+
+
 def test_metadata_equality_does_not_reuse_content_hash(client, container, source):
     library = register(client, source)
     first = prepare(client, library)

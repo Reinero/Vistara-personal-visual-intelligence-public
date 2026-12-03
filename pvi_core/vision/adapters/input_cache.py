@@ -48,6 +48,13 @@ def implementation_hash(adapter):
     return hashlib.sha256(source.encode()).hexdigest()
 
 
+@lru_cache(maxsize=8)
+def _package_versions(names, package_version, ort_version):
+    # A prediction interpreter has fixed installed distributions. Decoder
+    # identity and mutable torch settings still get checked for each input.
+    return tuple((name, ort_version(name) if name == "onnxruntime" else package_version(name)) for name in names)
+
+
 def input_identity(raw, manifest):
     import numpy as np
 
@@ -64,10 +71,8 @@ def input_identity(raw, manifest):
     require(type(size) is int and 32 <= size <= 2048, "MODEL_MANIFEST_INVALID")
     layout = "NCHW" if adapter == "pixai-local-v1" else p["layout"]
     require(layout in {"NHWC", "NCHW"}, "MODEL_MANIFEST_INVALID")
-    runtime = {
-        name: runtime_version(name) if name == "onnxruntime" else version(name)
-        for name in sorted(set(manifest["runtime_versions"]) | {"numpy", "Pillow"})
-    }
+    names = tuple(sorted(set(manifest["runtime_versions"]) | {"numpy", "Pillow"}))
+    runtime = dict(_package_versions(names, version, runtime_version))
     require(all(runtime[k] == v for k, v in manifest["runtime_versions"].items()), "MODEL_RUNTIME_MISMATCH")
     runtime.update(
         python=platform.python_version(),

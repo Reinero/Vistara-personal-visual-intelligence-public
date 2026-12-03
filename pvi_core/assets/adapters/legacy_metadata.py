@@ -51,17 +51,23 @@ def read_legacy(raw, path, root, formats):
                 raise PVIError("INVALID_METADATA", "IPTC编码不是UTF-8，未猜测转换", 409) from e
             tags.extend(keywords)
             payload.append({"kind": "iptc", "values": keywords})
-    side = path.with_suffix(".xmp")
-    if "XMP" in formats and side.exists():
+    side = None
+    if "XMP" in formats:
+        full_side = path.with_name(path.name + ".xmp")
+        candidate = full_side if full_side.exists() or full_side.is_symlink() else path.with_suffix(".xmp")
+        if candidate.exists() or candidate.is_symlink():
+            side = candidate
+    if side is not None:
         require(not has_link(side) and side.resolve().is_relative_to(root.resolve()), "PATH_OUTSIDE_LIBRARY")
         # Windows registered roots are case-insensitive: bounded sibling probes avoid
         # a directory scan for every image in a large batch.
-        matches = [
-            path.with_suffix(ext)
-            for ext in (".jpg", ".jpeg", ".png", ".webp", ".bmp")
-            if path.with_suffix(ext).exists()
-        ]
-        require(len(matches) == 1, "AMBIGUOUS_SIDECAR")
+        if side != full_side:
+            matches = [
+                path.with_suffix(ext)
+                for ext in (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+                if path.with_suffix(ext).exists()
+            ]
+            require(len(matches) == 1, "AMBIGUOUS_SIDECAR")
         with side.open("rb") as stream:
             before = __import__("os").fstat(stream.fileno())
             b = stream.read(MAX_BYTES + 1)

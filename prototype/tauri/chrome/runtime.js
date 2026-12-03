@@ -35,7 +35,8 @@ function render(event) {
         const row = document.createElement("li");
         const label = document.createElement("span");
         label.textContent = ({CANCELLED: "已取消", FAILED: "失败", PARTIAL: "部分完成"}[job.state] || job.state)
-            + " · " + (job.collection || "图库入库");
+            + " · " + (job.collection || "图库入库")
+            + (Number.isInteger(job.retryable_count) ? " · 可重试 "+job.retryable_count+" 项" : "");
         const retry = document.createElement("button");
         retry.type = "button";
         retry.textContent = phase === "RUNNING" ? "重试入库" : "重新打开后可重试";

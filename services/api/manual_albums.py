@@ -13,6 +13,7 @@ from pvi_core.collections.manual_types import (
     ManualMemberSelection,
     ManualMove,
 )
+from pvi_core.kernel.navigation import MAX_CATALOG_OFFSET
 from pvi_core.kernel.tag_types import checksum, require
 
 
@@ -78,7 +79,7 @@ def register_manual_albums(app, c, mutate):
         visibility: Literal["VISIBLE", "ALL_IDENTITIES"] = "VISIBLE",
         cursor: str | None = None,
         limit: int = Query(50, ge=1, le=200),
-        page_offset: int | None = Query(None, ge=0, le=2_000_000),
+        page_offset: int | None = Query(None, ge=0, le=MAX_CATALOG_OFFSET),
     ):
         require(page_offset is None or cursor is None and page_offset % limit == 0, "INVALID_PAGE_OFFSET", status=422)
         reconcile()

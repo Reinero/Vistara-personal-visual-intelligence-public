@@ -1,5 +1,7 @@
 """Bounded hot-path checks using a real two-source publication."""
 
+from unittest.mock import patch
+
 from sqlalchemy import event, text
 from test_auto_tags import tagged  # noqa: F401
 from test_source_sets_d2 import activate, dual, predict  # noqa: F401
@@ -12,9 +14,19 @@ def test_tag_index_reuses_masks_and_updates_visibility(dual):  # noqa: F811
     pid = api.get("/api/tags/source-set-state").json()["projection_id"]
     endpoint = "/api/browse/tag-index"
     params = {"projection_id": pid, "source": "any", "q": "test_shape"}
+    point = dict(params, asset_id=ids[0], first_paint=True)
+    with patch(
+        "pvi_core.workflows.browse_tag_index.published_masks", side_effect=AssertionError("global scan")
+    ):
+        early = api.get(endpoint, params=point).json()
+    assert early["counts_pending"] and early["items"][0]["count"] is None
     first = api.get(endpoint, params=params)
     assert first.status_code == 200
     assert first.json()["items"][0]["count"] == 4
+
+    exact = api.get(endpoint, params=point).json()
+    assert "counts_pending" not in exact and exact["items"][0]["count"] == 4
+    assert {r["raw_tag"] for r in early["items"]} == {r["raw_tag"] for r in exact["items"]}
 
     observed = []
 

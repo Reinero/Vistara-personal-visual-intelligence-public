@@ -1,5 +1,6 @@
 """B3a transport. All query/media ownership lives behind workflow ports."""
 
+from time import perf_counter
 from typing import Annotated, Literal
 
 from fastapi import Query, Request
@@ -139,10 +140,10 @@ def register_navigation(app, c, mutate):
         return navigation.adjacent(body.model_dump(mode="json"))
 
     @app.post("/api/browse/navigation/detail")
-    def detail(body: NavigationRequest):
+    def detail(body: NavigationRequest, original: bool = False, asset_only: bool = False):
         if body.action != "OPEN" or body.origin.kind != "CATALOG":
             raise PVIError("NAVIGATION_CONTEXT_INVALID", "无效的详情预览查询", 422)
-        return navigation.navigate(body.model_dump(mode="json"), detail=True)
+        return navigation.navigate(body.model_dump(mode="json"), detail=True, original=original, asset_only=asset_only)
 
     @app.post("/api/browse/navigation")
     def browse(request: Request):
@@ -158,6 +159,7 @@ def register_navigation(app, c, mutate):
         ticket: str = Query(max_length=16384),
         variant: Literal["preview", "fit1600", "fit2560", "original", "detail", "psd-composite"] = "preview",
     ):
+        started = perf_counter()
         raw, mime, metadata = navigation.media(ticket, variant)
         return Response(
             raw,
@@ -165,5 +167,6 @@ def register_navigation(app, c, mutate):
             headers={
                 "Cache-Control": "no-store",
                 "X-PVI-Media": metadata,
+                "Server-Timing": f"preview;dur={(perf_counter()-started)*1000:.2f}",
             },
         )

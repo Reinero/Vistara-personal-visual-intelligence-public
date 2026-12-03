@@ -84,7 +84,10 @@ def _validate_manifest(data, row):
         and counts["enumerated"] == counts["hashed"] + counts["excluded"]
         and counts["enumerated"] <= row["limits"]["max_files"]
         and counts["directories"] <= row["limits"]["max_directories"]
-        and counts["read_bytes"] == sum(i["size"] for i in items)
+        and all(type(i.get("hash_reused", False)) is bool for i in items)
+        and counts.get("reused", 0) == sum(i.get("hash_reused", False) for i in items)
+        and counts.get("originals_read", len(items)) == len(items) - counts.get("reused", 0)
+        and counts["read_bytes"] == sum(i["size"] for i in items if not i.get("hash_reused"))
         and counts["read_bytes"] <= row["limits"]["max_total_bytes"]
         and counts["errors"] == 0
         and sum(counts["skipped_by_reason"].values()) == counts["excluded"],

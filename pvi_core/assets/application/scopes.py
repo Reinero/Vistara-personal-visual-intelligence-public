@@ -2,13 +2,19 @@
 
 import errno
 import json
+import os
 import stat
 import time
+from datetime import datetime
+from pathlib import Path
+
+from sqlalchemy import text
 
 from pvi_core.assets.scope_types import Selection
 from pvi_core.kernel.ingest_manifest import manifest_limit, validate_manifest
 from pvi_core.kernel.tag_types import canonical, checksum, require
 from pvi_core.kernel.types import PVIError, uid
+from pvi_core.platform.file_safety import path_key
 
 PREPARE = "assets.scope_prepare"
 
@@ -307,14 +313,32 @@ class ScopePreparations:
         prep = job["payload"]["preparation_id"]
         last_saved = 0.0
 
+        pending = {}
+        latest_counts = None
+        prefix = "scope-hash:" + job["library_id"] + ":"
+
+        def flush(tx):
+            if pending:
+                tx.connection.execute(text("INSERT OR REPLACE INTO app_state(name,value) VALUES(:k,:v)"),
+                                      [{"k": prefix + k, "v": v} for k, v in pending.items()])
+                pending.clear()
+
+        def record(key, stamp, digest):
+            pending[key] = canonical([stamp, digest])
+            if len(pending) >= 128:
+                with self.store.write() as tx:
+                    self.jobs.guard(tx, identity, token)
+                    flush(tx)
+
         def progress(counts):
-            nonlocal last_saved
+            nonlocal last_saved, latest_counts
+            latest_counts = counts
             require(not stopping.is_set(), "PREPARATION_CANCELLED")
-            with self.store.read() as tx:
-                state = self.jobs.guard(tx, identity, token)
-                require(not state["cancel_requested"], "PREPARATION_CANCELLED")
             if time.monotonic() - last_saved >= 0.25:
                 with self.store.write() as tx:
+                    state = self.jobs.guard(tx, identity, token)
+                    require(not state["cancel_requested"], "PREPARATION_CANCELLED")
+                    flush(tx)
                     self.jobs.checkpoint(tx, identity, token, counts)
                 last_saved = time.monotonic()
 
@@ -326,12 +350,44 @@ class ScopePreparations:
                 library = self.library(tx, row["library_id"])
                 require(library["revision"] == row["library_revision"], "REVISION_CONFLICT")
                 self.records.bump(tx, prep)
+            with self.store.read() as tx:
+                condition = ""
+                cache_condition = ""
+                params = {"lib": row["library_id"], "lo": prefix, "hi": prefix[:-1] + ";"}
+                nodes = row["selection"]["include"]
+                if len(nodes) == 1 and nodes[0]["relative_path"]:
+                    node = nodes[0]
+                    key = path_key(Path(library["root"]) / node["relative_path"])
+                    if node["kind"] == "FILE":
+                        condition = " AND f.normalized_path=:path"
+                        cache_condition = " AND name=:cache_path"
+                        params.update(path=key, cache_path=prefix + key)
+                    else:
+                        start = key + os.sep
+                        end = key + chr(ord(os.sep) + 1)
+                        condition = " AND f.normalized_path>=:start AND f.normalized_path<:end"
+                        params.update(start=start, end=end, lo=prefix + start, hi=prefix + end)
+                catalog = tx.connection.execute(text("""
+                    SELECT f.normalized_path,f.size,f.mtime_ns,a.sha256,a.created_at
+                    FROM asset_files f JOIN assets a USING(asset_id)
+                    WHERE f.library_id=:lib AND f.status='AVAILABLE'
+                      AND a.retired_at IS NULL AND f.size IS NOT NULL
+                """ + condition), params)
+                known = {
+                    path: ([size, mtime], digest, int(datetime.fromisoformat(created).timestamp() * 1e9))
+                    for path, size, mtime, digest, created in catalog
+                }
+                cache = tx.connection.execute(text("""
+                    SELECT name,value FROM app_state WHERE name>=:lo AND name<:hi
+                """ + cache_condition), params)
+                for name, value in cache:
+                    known[name[len(prefix):]] = json.loads(value)
             items, counts = self.files.prepare(
                 library,
                 Selection.model_validate(row["selection"]),
                 row["limits"],
                 row["root_identity"],
-                progress,
+                progress, known, record,
             )
             data = {
                 key: row[key]
@@ -348,7 +404,8 @@ class ScopePreparations:
             digest = checksum(data)
             ref = f"ingest-manifests/{prep}-{digest}.json"
             encoded = canonical(data).encode("utf-8")
-            require(len(encoded) <= row["limits"]["max_manifest_bytes"], "SCOPE_LIMIT_EXCEEDED")
+            require(len(encoded) <= row["limits"]["max_manifest_bytes"], "SCOPE_LIMIT_EXCEEDED",
+                    f"清单大小超过 {row['limits']['max_manifest_bytes']} 字节。")
             self.files.write_manifest(self.data_dir, ref, f"{prep}-{token}-{uid()}", encoded)
             with self.store.write() as tx:
                 state = self.jobs.guard(tx, identity, token)
@@ -357,6 +414,7 @@ class ScopePreparations:
                     self.library(tx, row["library_id"])["revision"] == row["library_revision"],
                     "REVISION_CONFLICT",
                 )
+                flush(tx)
                 self.records.ready(tx, prep, ref, digest)
                 self.jobs.checkpoint(tx, identity, token, counts)
                 self.jobs.finish(tx, identity, token, "SUCCEEDED")
@@ -373,10 +431,14 @@ class ScopePreparations:
             code = getattr(
                 exc, "code", "DISK_FULL" if getattr(exc, "errno", None) == errno.ENOSPC else "PATH_UNREADABLE"
             )
-            if on_ready is not None and stopping.is_set() and code == "PREPARATION_CANCELLED":
-                # Service shutdown releases this lease. Recovery rediscovers the uncommitted manifest.
-                return
             with self.store.write() as tx:
+                self.jobs.guard(tx, identity, token)
+                flush(tx)
+                if latest_counts is not None:
+                    self.jobs.checkpoint(tx, identity, token, latest_counts)
+                if stopping.is_set() and code == "PREPARATION_CANCELLED":
+                    self.jobs.yield_claim(tx, identity, token, expected_kind=PREPARE)
+                    return
                 self.records.bump(tx, prep)
                 self.jobs.finish(
                     tx,

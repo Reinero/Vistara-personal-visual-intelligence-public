@@ -7,6 +7,7 @@ from pathlib import Path
 
 from sqlalchemy import bindparam, text
 
+from pvi_core.kernel.people_move_reservation import require_unreserved_libraries
 from pvi_core.kernel.tag_types import checksum
 from pvi_core.kernel.types import PVIError, now
 from pvi_core.people.catalog import current
@@ -53,7 +54,7 @@ class CollectionLifecycle:
     def __init__(self, container):
         self.c = container
 
-    def preview(self, tx, request):
+    def preview(self, tx, request, *, excluding_job=None):
         c = self.c
         db = tx.connection
         rows = c.assets.libraries(tx)
@@ -122,6 +123,8 @@ class CollectionLifecycle:
             text("""SELECT job_id,kind,library_id,payload_json,state
                                       FROM jobs WHERE state IN ('QUEUED','RUNNING')""")
         ):
+            if job.job_id == excluding_job:
+                continue
             payload = json.loads(job.payload_json)
             matches = job.library_id in lids or refs(payload, related)
             if assets and job.kind in {"workflows.tags.predict", "workflows.tags.legacy_import"}:
@@ -156,7 +159,8 @@ class CollectionLifecycle:
                     matches = any(refs(json.loads(item), related) for item in frozen)
             if matches:
                 busy.append((job.job_id, job.state))
-        if busy and kind not in {"exists", "inside"}:
+        deferred = busy and kind == "remove" and getattr(request, "background", False)
+        if busy and not deferred and kind not in {"exists", "inside"}:
             blockers.append("涉及此合集或资产的任务正在排队、暂停或运行。请完成或取消任务后重新预览。")
         settings = c.tag_governance.settings(tx)
         if kind == "takeover" and settings["auto_process_new"]:
@@ -205,6 +209,7 @@ class CollectionLifecycle:
             root=str(root),
             counts=counts,
             blockers=blockers,
+            **({"wait_for_tasks": True} if deferred else {}),
             libraries=[
                 dict(
                     r,
@@ -220,6 +225,25 @@ class CollectionLifecycle:
                 "library": roots[0]["library_id"],
                 "directory": "" if relative == Path(".") else relative.as_posix(),
             }
+        if kind == "remove" and getattr(request, "background", False):
+            # Bind affected identities and personal state, independently of queue progress.
+            scope = {
+                "root": [r["root_key"] for r in roots],
+                "files": [list(row) for row in files],
+                "exclusive": sorted(exclusive),
+                "counts": counts,
+                "faces": sorted(face_ids),
+                "groups": {key: [group.get("name"), sorted(face_ids.intersection(group["items"]))]
+                           for key, group in people["groups"].items() if face_ids.intersection(group["items"])},
+                "skipped": sorted(face_ids.intersection(people["skipped"])),
+            }
+            for table, order in (("asset_visibility", "asset_id"), ("people_scans", "asset_id"),
+                                 ("tag_prediction_assignments", "asset_id,profile_id")):
+                scope[table] = [list(row) for row in select_in(
+                    tx, f"SELECT * FROM {table} WHERE asset_id IN :ids ORDER BY {order}", exclusive)]
+            if deferred:
+                view["waiting_job_ids"] = sorted(identity for identity, _ in busy)
+            return view, checksum(scope), root, lids, exclusive
         root_jobs = select_in(
             tx,
             """SELECT job_id,state FROM jobs WHERE library_id IN :ids
@@ -250,10 +274,10 @@ class CollectionLifecycle:
         )
         return view, stamp, root, lids, exclusive
 
-    def commit(self, tx, request, fingerprint, operation):
+    def commit(self, tx, request, fingerprint, operation, *, removal_job=None, planned=None):
         c = self.c
         db = tx.connection
-        view, stamp, root, lids, exclusive = self.preview(tx, request)
+        view, stamp, root, lids, exclusive = planned or self.preview(tx, request, excluding_job=removal_job)
         if stamp != fingerprint:
             raise PVIError("COLLECTION_PREVIEW_STALE", "合集影响已变化，请重新预览。", 409)
         if view["blockers"]:
@@ -261,6 +285,7 @@ class CollectionLifecycle:
         kind = view["kind"]
         stamp_time = now()
         if kind in {"remove", "takeover"}:
+            require_unreserved_libraries(tx, lids)
             for lid in sorted(lids):
                 db.execute(
                     text(
@@ -270,9 +295,12 @@ class CollectionLifecycle:
                     {"t": stamp_time, "id": lid, "key": f"retired:{lid}"},
                 )
             c.store.bump(tx)
-        job_id = projection_job = None
+        job_id, projection_job = removal_job, None
         if kind == "remove":
             lid = request.library_id
+            db.execute(text("DELETE FROM app_state WHERE name>=:lo AND name<:hi"), {
+                "lo": f"scope-hash:{lid}:", "hi": f"scope-hash:{lid};",
+            })
             select_in(
                 tx,
                 """UPDATE asset_files SET status_before_disable=status,status='DISABLED',
@@ -292,7 +320,7 @@ class CollectionLifecycle:
                 c.store.bump(tx, "prediction")
                 c.store.bump(tx, "taxonomy")
                 if c.tag_governance.active(tx)["projection_id"]:
-                    projection_job = c.tag_projection.rebuild(tx)["job_id"]
+                    projection_job = c.tag_projection.rebuild(tx, purpose="collection_tag_cleanup")["job_id"]
         else:
             if kind in {"add", "restore"}:
                 c.tag_governance.manual_scan_only(tx)
@@ -315,6 +343,12 @@ class CollectionLifecycle:
                     WHERE library_id IN :ids""").bindparams(bindparam("ids", expanding=True)),
                     {"library": lid, "ids": sorted(lids)},
                 )
+            if getattr(request, "digikam_catalog", False) and kind in {"add", "takeover", "restore"}:
+                enabled, database = c.assets.files.digikam_settings.selection(tx)
+                if not enabled:
+                    raise PVIError("DIGIKAM_NOT_ENABLED", "请先在「合集」中启用 digiKam 缩略图。", 409)
+                c.assets.files.digikam_settings.catalog_database(database)
+                db.execute(text("INSERT OR IGNORE INTO digikam_collections(library_id) VALUES(:lib)"), {"lib": lid})
             job_id = c.workflows.queue(
                 tx, lid, force_verify=kind in {"takeover", "rescan"}, catalog_only=True
             )["job_id"]
@@ -322,7 +356,8 @@ class CollectionLifecycle:
             view, operation_id=operation, library_id=lid, job_id=job_id, projection_job=projection_job
         )
         db.execute(
-            text("INSERT INTO collection_lifecycle VALUES(:id,:kind,:library,:result,:time)"),
+            text("""INSERT INTO collection_lifecycle VALUES(:id,:kind,:library,:result,:time)
+                 ON CONFLICT(operation_id) DO UPDATE SET result_json=excluded.result_json"""),
             {
                 "id": operation,
                 "kind": kind,
@@ -332,3 +367,33 @@ class CollectionLifecycle:
             },
         )
         return receipt
+
+
+def run_removal(container, job, stopping):
+    from types import SimpleNamespace
+
+    job_id, token = job["job_id"], job["lease_token"]
+    with container.store.write() as tx:
+        state = container.jobs.guard(tx, job_id, token)
+        if stopping.is_set() or state["cancel_requested"]:
+            container.jobs.yield_claim(tx, job_id, token)
+            return
+        payload = job["payload"]
+        request = SimpleNamespace(**payload["selection"])
+        current = container.assets.library(tx, request.library_id)
+        if current["root_key"] != payload["root_key"] or current["retired_at"]:
+            container.jobs.finish(tx, job_id, token, "FAILED", {
+                "code": "COLLECTION_PREVIEW_STALE", "message": "合集已变化，请重新预览并确认移除。"})
+            return
+        owner = CollectionLifecycle(container)
+        planned = owner.preview(tx, request, excluding_job=job_id)
+        if planned[1] != payload.get("confirmed_scope"):
+            container.jobs.finish(tx, job_id, token, "FAILED", {
+                "code": "COLLECTION_PREVIEW_STALE", "message": "移除范围已变化，请重新预览并确认移除。"})
+            return
+        if planned[0].get("wait_for_tasks") and not planned[0]["blockers"]:
+            container.jobs.checkpoint(tx, job_id, token, {"waiting_job_ids": planned[0]["waiting_job_ids"]})
+            container.jobs.yield_claim(tx, job_id, token)
+        else:
+            owner.commit(tx, request, planned[1], payload["operation"], removal_job=job_id, planned=planned)
+            container.jobs.finish(tx, job_id, token, "SUCCEEDED")

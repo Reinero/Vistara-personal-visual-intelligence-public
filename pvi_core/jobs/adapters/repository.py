@@ -1,15 +1,27 @@
 import base64
+import hashlib
+import os
 import json
+import stat
+from pathlib import Path
 import time
 from datetime import datetime, timedelta
 
 from sqlalchemy import bindparam, text
 
-from pvi_core.jobs.public import COLLECTION_FOLLOWUP
+from pvi_core.platform.file_safety import has_link, path_key
+from pvi_core.jobs.ingest_failures import failure_query
+from pvi_core.jobs.public import COLLECTION_FOLLOWUP, DIGIKAM_THUMBNAIL_REUSE, THUMBNAIL_COMPACTION
 from pvi_core.kernel.rendition_jobs import VERSION as SINGLE_RENDITION_VERSION
 from pvi_core.kernel.types import PVIError, now, uid
 
 TERMINAL = {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"}
+QUEUE_PRIORITY = f"""CASE
+    WHEN kind='workflows.tags.source_set_build'
+      AND json_extract(payload_json,'$.purpose')='collection_tag_publication' THEN -1
+    WHEN kind='{DIGIKAM_THUMBNAIL_REUSE}' THEN 1
+    WHEN kind='workflows.collection_remove' THEN 1
+    WHEN kind='{THUMBNAIL_COMPACTION}' THEN 2 ELSE 0 END"""
 
 
 class SQLJobs:
@@ -50,8 +62,35 @@ class SQLJobs:
             if assets:
                 self.submit_people(tx, {"assets": assets, "batch": batch_id})
 
-    def submit_collection_followup(self, tx, payload):
-        return self._submit_kind(tx, COLLECTION_FOLLOWUP, payload)
+    def submit_collection_followup(self, tx, payload, retry_of=None):
+        return self._submit_kind(tx, COLLECTION_FOLLOWUP, payload, retry_of)
+
+    def submit_collection_remove(self, tx, payload):
+        return self._submit_kind(tx, "workflows.collection_remove", payload)
+
+    def submit_digikam_import(self, tx, payload):
+        return self._submit_kind(tx, "workflows.digikam_import", payload)
+
+    def submit_thumbnail_compaction(self, tx, payload):
+        return self._submit_kind(tx, THUMBNAIL_COMPACTION, payload)
+
+    def submit_digikam_thumbnail_reuse(self, tx, payload):
+        return self._submit_kind(tx, DIGIKAM_THUMBNAIL_REUSE, payload)
+
+    def yield_thumbnail_compaction(self, tx, identity, token):
+        self.yield_claim(tx, identity, token, expected_kind=THUMBNAIL_COMPACTION)
+
+    def yield_claim(self, tx, identity, token, *, expected_kind=None):
+        job = self.guard(tx, identity, token)
+        if expected_kind is not None and job["kind"] != expected_kind:
+            raise PVIError("HANDLER_UNAVAILABLE", "Unexpected job kind for yielding a lease", 409)
+        if job["cancel_requested"]:
+            self.finish(tx, identity, token, "CANCELLED")
+            return
+        tx.connection.execute(text("""
+            UPDATE jobs SET state='QUEUED',attempts=MAX(attempts-1,0),lease_token=NULL,updated_at=:t
+            WHERE job_id=:id
+        """), {"id": identity, "t": now()})
 
     def submit_people(self, tx, payload):
         return self._submit_kind(tx, "people.scan", payload)
@@ -219,6 +258,8 @@ class SQLJobs:
     def __init__(self, store, lease_seconds=60, max_attempts=4, *, interactive_aging_seconds=120):
         self.store, self.lease_seconds, self.max_attempts = store, lease_seconds, max_attempts
         self.interactive_aging_seconds = interactive_aging_seconds
+        self.ingest_limit = 2 * 1024**3
+        self.max_pixels = 40_000_000
 
     def busy(self, tx, library_id):
         return tx.connection.execute(
@@ -227,6 +268,9 @@ class SQLJobs:
         ).scalar()
 
     def submit(self, tx, library_id, payload, retry_of=None):
+        from pvi_core.kernel.people_move_reservation import require_unreserved_libraries
+
+        require_unreserved_libraries(tx, (library_id,))
         existing = self.busy(tx, library_id)
         if existing:
             current = self.get(tx, existing)
@@ -409,6 +453,78 @@ class SQLJobs:
         }
         return d
 
+    def retry_scope(self, tx, job):
+        """None identifies incomplete discovery; a dict describes a completed scan."""
+        checkpoint = job["checkpoint"]
+        if ("total" not in checkpoint or checkpoint.get("processed") != checkpoint["total"]
+                or checkpoint.get("stage") == "COMPACT_THUMBNAILS"):
+            return None
+        lib = tx.connection.execute(text("SELECT root,enabled,retired_at FROM libraries WHERE library_id=:lib"),
+                                    {"lib": job["library_id"]}).one()
+        from pvi_core.assets.raster import EXTENSIONS, first_frame_supported, source_pixel_limit
+        eligible = []
+        blocked = {}
+        root = Path(lib.root)
+        failures = tx.connection.execute(text("""
+                SELECT item_key,error_code,details_json FROM job_items WHERE job_id=:id AND state='FAILED'
+                ORDER BY item_key"""), {"id": job["job_id"]}).all()
+        paths = {key: json.loads(raw or "{}").get("path") or
+                 (key[9:] if key.startswith("SCANPATH:") else None) for key, _, raw in failures}
+        # Old SCAN keys contain a case-sensitive hash of the original path.
+        unknown = {key for key, rel in paths.items() if rel is None and key.startswith("SCAN:")}
+        if unknown and lib.enabled and not lib.retired_at and not has_link(root):
+            for folder, dirs, names in os.walk(root):
+                dirs[:] = [name for name in dirs if not has_link(Path(folder) / name)]
+                for name in names:
+                    candidate = Path(folder) / name
+                    key = "SCAN:" + hashlib.sha256(str(candidate).encode()).hexdigest()
+                    if key in unknown:
+                        paths[key] = candidate.relative_to(root).as_posix()
+                        unknown.remove(key)
+                if not unknown:
+                    break
+        for key, code, raw in failures:
+            rel = paths[key]
+            reason = None
+            if not lib.enabled or lib.retired_at:
+                reason = "合集已停用或移除"
+            elif not rel:
+                reason = "旧记录路径缺失或不可访问"
+            else:
+                relative = Path(rel)
+                path = root / relative
+                try:
+                    if (relative.anchor or ".." in relative.parts or has_link(path)
+                            or not path.resolve().is_relative_to(root.resolve())):
+                        reason = "路径不可用"
+                    else:
+                        info = path.stat()
+                        row = tx.connection.execute(text(
+                            "SELECT status,size,mtime_ns,asset_id FROM asset_files WHERE library_id=:lib AND normalized_path=:p"
+                        ), {"lib": job["library_id"], "p": path_key(path)}).first()
+                        unchanged = row and (row.size,row.mtime_ns)==(info.st_size,info.st_mtime_ns)
+                        ext = path.suffix.lower().lstrip(".")
+                        if unchanged and row.status == "AVAILABLE" and row.asset_id:
+                            reason = "后来已入库"
+                        elif not stat.S_ISREG(info.st_mode):
+                            reason = "路径不可用"
+                        elif info.st_size > self.ingest_limit:
+                            reason = "超过当前大小上限"
+                        elif (code == "PIXEL_LIMIT_EXCEEDED" and unchanged and
+                              (json.loads(raw or "{}").get("source_pixels") or 0) > source_pixel_limit(self.max_pixels)):
+                            reason = "超过当前像素上限"
+                        elif ext not in EXTENSIONS:
+                            reason = "不支持的格式"
+                        elif code == "ANIMATED_IMAGE_UNSUPPORTED" and unchanged and not first_frame_supported(ext):
+                            reason = "不支持的动画格式"
+                except OSError:
+                    reason = "文件缺失或不可访问"
+            if reason:
+                blocked[reason] = blocked.get(reason, 0) + 1
+            else:
+                eligible.append(key)
+        return {"keys": eligible, "blocked": blocked}
+
     def desktop_activity(self, tx):
         active = tx.connection.execute(text(
             "SELECT COUNT(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')"
@@ -421,10 +537,18 @@ class SQLJobs:
             FROM jobs j LEFT JOIN libraries l ON l.library_id=j.library_id
             WHERE j.kind = 'workflows.library_ingest'
                 AND j.state IN ('CANCELLED','FAILED','PARTIAL')
+                AND l.enabled=1 AND l.retired_at IS NULL
                 AND NOT EXISTS (SELECT 1 FROM jobs child WHERE child.retry_of=j.job_id)
-            ORDER BY j.created_at DESC, j.job_id DESC LIMIT 20
+            ORDER BY j.created_at DESC, j.job_id DESC
         """)).mappings().all()
-        return {"active": active, "retryable": [dict(row) for row in retryable]}
+        items = []
+        for row in retryable:
+            scope = self.retry_scope(tx, self.get(tx, row["job_id"]))
+            if scope is None or scope["keys"]:
+                items.append(dict(row) if scope is None else dict(row, retryable_count=len(scope["keys"])))
+            if len(items) == 20:
+                break
+        return {"active": active, "retryable": items}
 
     def list(self, tx, before=None, limit=50):
         query = "SELECT job_id FROM jobs"
@@ -457,14 +581,33 @@ class SQLJobs:
             else None,
         }
 
-    def items(self, tx, job_id, after="", limit=50, states=None):
+    @staticmethod
+    def _item_scope(job_id, after, exclude_successes_from, candidate_receipts):
+        where = "i.job_id=:j AND i.item_key>:a"
+        args = {"j": job_id, "a": after}
+        if candidate_receipts:
+            where += """
+                AND CASE WHEN json_valid(i.details_json)
+                    THEN json_extract(i.details_json,'$.thumbnail_candidate') END=1
+            """
+        if exclude_successes_from:
+            where += """ AND NOT EXISTS(SELECT 1 FROM job_items prior
+                WHERE prior.job_id=:prior AND prior.item_key=i.item_key AND prior.state='SUCCEEDED')"""
+            args["prior"] = exclude_successes_from
+        return where, args
+
+    def items(self, tx, job_id, after="", limit=50, states=None, *, exclude_successes_from=None,
+              candidate_receipts=False):
         self.get(tx, job_id)
-        query = "SELECT * FROM job_items WHERE job_id=:j AND item_key>:a"
-        args = {"j": job_id, "a": after, "n": limit + 1}
+        where, args = self._item_scope(job_id, after, exclude_successes_from, candidate_receipts)
+        args["n"] = limit + 1
         if states:
-            query += " AND state IN :states"
+            where += " AND i.state IN :states"
             args["states"] = states
-        statement = text(query + " ORDER BY item_key LIMIT :n")
+        statement = text(f"""
+            SELECT i.job_id,i.item_key,i.state,i.error_code,i.asset_id FROM job_items i
+            WHERE {where} ORDER BY i.item_key LIMIT :n
+        """)
         if states:
             statement = statement.bindparams(bindparam("states", expanding=True))
         rows = [dict(r) for r in tx.connection.execute(statement, args).mappings()]
@@ -472,6 +615,31 @@ class SQLJobs:
             "items": rows[:limit],
             "next_cursor": rows[limit - 1]["item_key"] if len(rows) > limit else None,
         }
+
+    def thumbnail_compaction_page(self, tx, payload, after, limit, *, summarize=False):
+        where, args = self._item_scope(payload["ingest_id"], after, payload.get("retry_parent"),
+                                       bool(payload.get("candidate_receipts")))
+        scope = f"""
+            FROM job_items i JOIN assets a USING(asset_id)
+            WHERE {where} AND i.state='SUCCEEDED'
+        """
+        local = "(a.thumbnail_ref GLOB 'thumb-v1-*/*.png' OR a.thumbnail_ref GLOB 'thumb-v1-*/*.webp')"
+        external_count = "count(DISTINCT a.asset_id) FILTER (WHERE a.thumbnail_ref GLOB 'digikam-v1-*/*.png')"
+        if summarize:
+            local_count, excluded = tx.connection.execute(text(f"""
+                SELECT count(*) FILTER (WHERE {local}), {external_count} {scope}
+            """), args).one()
+            if not local_count:
+                return [], False, excluded
+        keys = tx.connection.execute(text(f"""
+            SELECT i.item_key {scope} AND {local} ORDER BY i.item_key LIMIT :limit
+        """), {**args, "limit": limit + 1}).scalars().all()
+        more = len(keys) > limit
+        if more:
+            scope += " AND i.item_key<=:end"
+            args["end"] = keys[limit - 1]
+        excluded = tx.connection.execute(text(f"SELECT {external_count} {scope}"), args).scalar_one()
+        return keys[:limit], more, excluded
 
     def item_counts(self, tx, job_id):
         """Durable item receipts, including progress not yet checkpointed."""
@@ -493,7 +661,36 @@ class SQLJobs:
             )
         return self.get(tx, job_id)
 
-    def claim(self, owner):
+    def next_ready(self, tx, *, people_job=None):
+        ready = """FROM jobs WHERE state='QUEUED' AND NOT EXISTS
+                   (SELECT 1 FROM app_state WHERE name='tag-scan-held:'||jobs.job_id)
+                   AND (kind!='workflows.collection_remove' OR NOT EXISTS (
+                       SELECT 1 FROM json_each(jobs.checkpoint_json,'$.waiting_job_ids') dep
+                       JOIN jobs pending ON pending.job_id=dep.value
+                       WHERE pending.state IN ('QUEUED','RUNNING')))"""
+        order = f" ORDER BY {QUEUE_PRIORITY},created_at,job_id LIMIT 1"
+        if people_job is not None:
+            ready += " AND kind='people.scan' AND job_id=:people"
+        params = {"people": people_job}
+        oldest = tx.connection.execute(text("SELECT job_id,created_at " + ready + order), params).first()
+        if oldest is None:
+            return None
+        identity = oldest.job_id
+        if self.interactive_aging_seconds and people_job is None:
+            cutoff = datetime.fromisoformat(now()) - timedelta(seconds=self.interactive_aging_seconds)
+            if oldest.created_at > cutoff.isoformat(timespec="microseconds"):
+                interactive = """ AND (kind='assets.member_selection_prepare' OR (
+                    kind='assets.rendition_prepare'
+                    AND CASE WHEN json_valid(payload_json)
+                        THEN json_extract(payload_json, '$.input_version') END=:rendition_version))"""
+                preferred = tx.connection.execute(
+                    text("SELECT job_id " + ready + interactive + order),
+                    {"rendition_version": SINGLE_RENDITION_VERSION},
+                ).scalar()
+                identity = preferred or identity
+        return identity
+
+    def claim(self, owner, *, prefer_gpu_pair=False, people_job=None):
         with self.store.write() as tx:
             tx.connection.execute(
                 text("""UPDATE jobs SET state=CASE WHEN cancel_requested=1 THEN 'CANCELLED'
@@ -501,25 +698,14 @@ class SQLJobs:
                 WHERE state='RUNNING' AND (lease_until<:clock OR boot_epoch IS NOT :epoch)"""),
                 {"max": self.max_attempts, "clock": time.time(), "t": now(), "epoch": self.store.epoch(tx)},
             )
-            ready = """FROM jobs WHERE state='QUEUED' AND NOT EXISTS
-                       (SELECT 1 FROM app_state WHERE name='tag-scan-held:'||jobs.job_id)"""
-            order = " ORDER BY created_at,job_id LIMIT 1"
-            oldest = tx.connection.execute(text("SELECT job_id,created_at " + ready + order)).first()
-            if oldest is None:
+            identity = self.next_ready(tx, people_job=people_job)
+            if identity is None:
                 return None
-            identity = oldest.job_id
-            if self.interactive_aging_seconds:
-                cutoff = datetime.fromisoformat(now()) - timedelta(seconds=self.interactive_aging_seconds)
-                if oldest.created_at > cutoff.isoformat(timespec="microseconds"):
-                    interactive = """ AND (kind='assets.member_selection_prepare' OR (
-                        kind='assets.rendition_prepare'
-                        AND CASE WHEN json_valid(payload_json)
-                            THEN json_extract(payload_json, '$.input_version') END=:rendition_version))"""
-                    preferred = tx.connection.execute(
-                        text("SELECT job_id " + ready + interactive + order),
-                        {"rendition_version": SINGLE_RENDITION_VERSION},
-                    ).scalar()
-                    identity = preferred or identity
+            paired = None
+            if prefer_gpu_pair and people_job is None:
+                paired = self.queued_gpu_for_people(tx, identity)
+                if paired:
+                    identity, paired = paired, identity
             token = uid()
             tx.connection.execute(
                 text("""UPDATE jobs SET state='RUNNING',attempts=attempts+1,lease_token=:token,
@@ -534,8 +720,30 @@ class SQLJobs:
                 },
             )
             job = self.get(tx, identity)
-            self.store.audit(tx, "worker.state", identity, {"kind": job["kind"], "state": "RUNNING"})
+            if job["kind"] not in {DIGIKAM_THUMBNAIL_REUSE, THUMBNAIL_COMPACTION} or not job["checkpoint"]:
+                self.store.audit(tx, "worker.state", identity, {"kind": job["kind"], "state": "RUNNING"})
+            if paired:
+                job["paired_people_job"] = paired
             return job
+
+    def queued_gpu_for_people(self, tx, identity):
+        return tx.connection.execute(text("""
+            SELECT tag.job_id FROM jobs people
+            JOIN tag_prediction_runs run ON CASE WHEN json_valid(run.manifest_json)
+                THEN json_array_length(run.manifest_json,'$.library_ids')=1 ELSE 0 END
+            JOIN jobs tag ON tag.job_id=run.job_id AND tag.kind='workflows.tags.predict' AND tag.state='QUEUED'
+            JOIN tag_run_device_state device ON device.run_id=run.run_id
+            JOIN tag_execution_recipes recipe ON recipe.execution_recipe_id=device.active_recipe_id
+            WHERE people.job_id=:people AND people.kind='people.scan'
+              AND CASE WHEN json_valid(people.payload_json) AND json_valid(run.manifest_json)
+                       THEN json_extract(people.payload_json,'$.auto_library_id')=
+                            json_extract(run.manifest_json,'$.library_ids[0]') ELSE 0 END
+              AND CASE WHEN json_valid(recipe.recipe_json)
+                       THEN json_extract(recipe.recipe_json,'$.device')='cuda:0' ELSE 0 END
+              AND device.fallback_reason IS NULL
+              AND NOT EXISTS (SELECT 1 FROM app_state WHERE name='tag-scan-held:'||tag.job_id)
+            ORDER BY tag.created_at,tag.job_id LIMIT 1
+        """), {"people": identity}).scalar()
 
     def guard(self, tx, identity, token):
         row = self.get(tx, identity)
@@ -571,12 +779,14 @@ class SQLJobs:
             {"id": identity, "key": key},
         ).scalar()
 
-    def item(self, tx, identity, token, key, state, code=None, asset_id=None):
+    def item(self, tx, identity, token, key, state, code=None, asset_id=None, *, details=None):
         self.guard(tx, identity, token)
         tx.connection.execute(
-            text("""INSERT INTO job_items(job_id,item_key,state,error_code,asset_id) VALUES(:j,:k,:s,:e,:a)
-            ON CONFLICT(job_id,item_key) DO UPDATE SET state=:s,error_code=:e,asset_id=:a"""),
-            {"j": identity, "k": key, "s": state, "e": code, "a": asset_id},
+            text("""INSERT INTO job_items(job_id,item_key,state,error_code,asset_id,details_json)
+            VALUES(:j,:k,:s,:e,:a,:d) ON CONFLICT(job_id,item_key)
+            DO UPDATE SET state=:s,error_code=:e,asset_id=:a,details_json=:d"""),
+            {"j": identity, "k": key, "s": state, "e": code, "a": asset_id,
+             "d": json.dumps(details) if details else None},
         )
 
     def checkpoint(self, tx, identity, token, data):
@@ -597,8 +807,8 @@ class SQLJobs:
 
     def inherit_scan_items(self, tx, parent, job):
         tx.connection.execute(
-            text("""INSERT INTO job_items(job_id,item_key,state,error_code,asset_id)
-                SELECT :job,item_key,state,error_code,asset_id FROM job_items WHERE job_id=:parent"""),
+            text("""INSERT INTO job_items(job_id,item_key,state,error_code,asset_id,details_json)
+                SELECT :job,item_key,state,error_code,asset_id,details_json FROM job_items WHERE job_id=:parent"""),
             {"job": job, "parent": parent["job_id"]},
         )
         previous = parent["checkpoint"] or {}
@@ -612,7 +822,14 @@ class SQLJobs:
             {"job": job, "data": json.dumps(counts)},
         )
 
-    def failed_scan_keys(self, tx, identity):
+    def failed_scan_keys(self, tx, identity, group=None, parent=None):
+        if group:
+            return tx.connection.execute(failure_query("""
+                SELECT i.item_key FROM job_items i JOIN job_items old
+                ON old.job_id=:parent AND old.item_key=i.item_key
+                WHERE i.job_id=:job AND i.state='FAILED' AND old.state='FAILED' AND
+                """, group, alias="old.", tail=" ORDER BY i.item_key"),
+                {"job": identity, "parent": parent}).scalars().all()
         return tx.connection.execute(
             text("SELECT item_key FROM job_items WHERE job_id=:job AND state='FAILED' ORDER BY item_key"),
             {"job": identity},

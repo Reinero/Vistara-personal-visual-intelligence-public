@@ -11,7 +11,7 @@ from pvi_core.platform.config import StrictModel
 
 
 class CatalogClause(StrictModel):
-    field: Literal["folder", "name", "date", "score", "favorite", "orientation"]
+    field: Literal["folder", "name", "date", "score", "favorite", "orientation", "digikam", "digikam_rating"]
     value: str = Field(min_length=1, max_length=128)
     exclude: bool = Field(default=False, strict=True)
     start: datetime | None = None
@@ -32,7 +32,7 @@ class CatalogClause(StrictModel):
             self.value = relative_path(self.value)
             if not self.value:
                 raise ValueError("folder required")
-        if self.field == "score" and not re.fullmatch(r"(?:[<>]=?|=)?[1-5]", self.value):
+        if self.field in {"score", "digikam_rating"} and not re.fullmatch(r"(?:[<>]=?|=)?[1-5]", self.value):
             raise ValueError("invalid personal score")
         if self.field == "favorite" and self.value not in {"yes", "no"}:
             raise ValueError("favorite requires yes or no")
@@ -76,16 +76,24 @@ def uses_people_order(filters):
 class BrowseFolder(StrictModel):
     library: str = Field(min_length=1, max_length=128)
     directory: str = Field(default="", max_length=1024)
+    exclude: bool = Field(default=False, strict=True)
 
     _directory = field_validator("directory")(relative_path)
 
 
+class PeopleOriginals(StrictModel):
+    mode: str = Field(default="standard", max_length=64)
+    group: str = Field(default="", max_length=128)
+
+
 class BrowseFilters(StrictModel):
+    people_originals: PeopleOriginals | None = None
     people_group: str | None = Field(default=None, max_length=100)
     people_version: str | None = Field(default=None, max_length=64)
     library_ids: list[str] = Field(default_factory=list, max_length=50)
     directory: str | None = None
     folder_scopes: list[BrowseFolder] = Field(default_factory=list, max_length=50)
+    folder_scope_empty: bool = Field(default=False, strict=True)
     recursive: bool = True
     path_text: str = Field(default="", max_length=500)
     formats: list[RasterFormat] = Field(default_factory=list)

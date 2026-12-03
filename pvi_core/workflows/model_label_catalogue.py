@@ -18,7 +18,8 @@ def candidate_names(tx, fingerprint):
     return {
         key[len(prefix):]: json.loads(value)["names"]
         for key, value in tx.connection.execute(
-            text("SELECT name,value FROM app_state WHERE substr(name,1,length(:p))=:p"), {"p": prefix}
+            text("SELECT name,value FROM app_state WHERE name>=:lo AND name<:hi"),
+            {"lo": prefix, "hi": prefix[:-1] + ";"}
         )
     }
 

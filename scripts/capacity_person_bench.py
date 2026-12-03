@@ -1,6 +1,6 @@
 """Read-only CPU character candidate benchmark. Emits aggregate JSON, never IDs, vectors or paths.
 
-Pilot: python -m scripts.capacity_person_bench --trial <trial-directory>
+Pilot: python -m scripts.capacity_person_bench --trial D:/PVI-Trials/character-blind-20261125
 Export: --vectors features.npy (or NPZ with --key features); optional authoritative --distances gold.npy
 Install numpy in the benchmark environment. faiss-cpu, onnxruntime are optional and reported.
 --metric-model with the pinned CCIP weights validates the scalar distance on a sampled submatrix.

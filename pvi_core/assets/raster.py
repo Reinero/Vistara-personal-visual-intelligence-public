@@ -7,6 +7,7 @@ import struct
 import subprocess
 import tempfile
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -17,6 +18,7 @@ from PIL import Image, UnidentifiedImageError
 
 from pvi_core.assets.external_decode_cache import decode_model_image
 from pvi_core.assets.jpeg_preview import LARGE_JPEG_MAX_SOURCE_PIXELS, open_preview_source
+from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
 
 RasterFormat = Literal["JPEG", "PNG", "WEBP", "TIFF", "BMP", "GIF", "ICO", "PSD", "PSB", "AVIF", "HEIC", "JPEG2000"]
@@ -33,9 +35,15 @@ MODEL_EDGE = 3072
 MODEL_PIXELS = 40_000_000
 INLINE_SOURCE_BYTES = 192 * 1024**2
 _EXTERNAL = {"PSD": "PSD", "PSB": "PSB", "HEIC": "HEIC", "JPEG2000": "JP2"}
-_FIRST_FRAME = frozenset({"TIFF", "GIF", "PSD", "PSB", "ICO", "HEIC", "AVIF"})
+_FIRST_FRAME = frozenset({"TIFF", "GIF", "WEBP", "PSD", "PSB", "ICO", "HEIC", "AVIF"})
+
 _SWAPPED = frozenset({"LeftTop", "RightTop", "RightBottom", "LeftBottom"})
 _raster_slots = BoundedSemaphore(1)
+_prediction_digest = ContextVar("prediction_digest", default=None)
+
+
+def first_frame_supported(extension):
+    return {"tif": "TIFF", "heif": "HEIC"}.get(extension, extension.upper()) in _FIRST_FRAME
 
 
 @dataclass(frozen=True)
@@ -52,7 +60,42 @@ def source_size(raw):
 
 
 def source_digest(raw):
-    return raw.sha256 if isinstance(raw, DiskRaster) else hashlib.sha256(raw).hexdigest()
+    if isinstance(raw, DiskRaster):
+        return raw.sha256
+    verified = _prediction_digest.get()
+    if verified is not None and raw is verified[0]:
+        return verified[1]
+    return hashlib.sha256(raw).hexdigest()
+
+
+@contextmanager
+def verified_prediction_digest(raw, expected):
+    digest = source_digest(raw)
+    require(digest == expected, "PREDICTION_INPUT_CHANGED")
+    if not isinstance(raw, bytes):
+        yield
+        return
+    # Immutable bytes can share one verified digest across this prediction's
+    # inference input evidence and external decode lookup.
+    token = _prediction_digest.set((raw, digest))
+    try:
+        yield
+    finally:
+        _prediction_digest.reset(token)
+
+
+def animated_webp(raw):
+    if isinstance(raw, DiskRaster):
+        with raw.path.open("rb") as stream:
+            header = stream.read(21)
+    else:
+        header = raw[:21]
+    if not (len(header) == 21 and header[:4] == b"RIFF" and header[8:16] == b"WEBPVP8X" and header[20] & 2):
+        return False
+    # RIFF stores the container length excluding its first eight bytes.
+    if int.from_bytes(header[4:8], "little") + 8 > source_size(raw):
+        raise PVIError("IMAGE_DECODE_FAILED", "动画 WebP 文件不完整。", 422)
+    return True
 
 
 def raster_format(raw):
@@ -148,11 +191,21 @@ def _write_psd_composite(raw, destination):
             shutil.copyfileobj(source, output, length=1024**2)
 
 
+def pixel_limit_error(size, source_limit, max_pixels):
+    setting = "images.max_pixels" if source_limit == max_pixels else "大图解码器源像素上限"
+    return PVIError("PIXEL_LIMIT_EXCEEDED", "图片超过大图源像素预算。", 422,
+                    limit_pixels=source_limit, source_pixels=size[0] * size[1], limiting_settings=[setting])
+
+
+def source_pixel_limit(max_pixels):
+    return max_pixels if max_pixels < MODEL_PIXELS else LARGE_JPEG_MAX_SOURCE_PIXELS
+
+
 def _convert(raw, fmt, edge, max_pixels, known_size, *, source_limit=None, lossless_webp=False):
     if source_limit is None:
-        source_limit = max_pixels if max_pixels < MODEL_PIXELS else LARGE_JPEG_MAX_SOURCE_PIXELS
+        source_limit = source_pixel_limit(max_pixels)
     if known_size and known_size[0] * known_size[1] > source_limit:
-        raise PVIError("PIXEL_LIMIT_EXCEEDED", "图片超过大图源像素预算。", 422)
+        raise pixel_limit_error(known_size, source_limit, max_pixels)
     binary = shutil.which("magick")
     if not binary:
         raise PVIError("RASTER_DECODER_UNAVAILABLE", "此格式或大图需要本机 ImageMagick。", 503)
@@ -200,7 +253,7 @@ def _convert(raw, fmt, edge, max_pixels, known_size, *, source_limit=None, lossl
                 raise PVIError("IMAGE_DECODE_FAILED", "无法读取原图尺寸。", 422) from exc
         source_pixels = known_size[0] * known_size[1]
         if not 0 < source_pixels <= source_limit:
-            raise PVIError("PIXEL_LIMIT_EXCEEDED", "图片超过大图源像素预算。", 422)
+            raise pixel_limit_error(known_size, source_limit, max_pixels)
         scale = min(1, edge / max(known_size), (max_pixels / source_pixels) ** 0.5)
         long_edge = max(1, int(max(known_size) * scale))
         output = (["-define", "webp:lossless=true", "-define", "webp:method=0",
@@ -248,6 +301,8 @@ def psd_display_composite(raw, max_encoded_bytes):
 def raster_source(raw, max_pixels, edge, *, analysis=False):
     """Yield the representative image, source format, and original size for reduced decodes."""
     fmt = raster_format(raw)
+    if fmt == "WEBP":
+        animated_webp(raw)
     with ExitStack() as stack:
         size = None
         if not isinstance(raw, DiskRaster) and fmt not in {"PSD", "PSB", "HEIC"}:

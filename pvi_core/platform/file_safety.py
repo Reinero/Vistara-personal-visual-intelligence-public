@@ -66,7 +66,7 @@ def check_case_sensitive(root: Path):
 
 
 @contextmanager
-def directory_guard(path):
+def directory_guard(path, *, delete_access=False):
     """Windows: pin every directory against rename/reparse replacement during IO."""
     handles = []
     api = None
@@ -94,7 +94,8 @@ def directory_guard(path):
                 wintypes.DWORD,
             ]
             for parent in reversed((path, *path.parents)):
-                handle = api.CreateFileW(str(parent), 0x80, 3, None, 3, 0x02200000, None)
+                access = 0x10080 if delete_access and parent == path else 0x80
+                handle = api.CreateFileW(str(parent), access, 3, None, 3, 0x02200000, None)
                 require(handle != wintypes.HANDLE(-1).value, "PATH_UNREADABLE")
                 handles.append(handle)
                 attributes = (wintypes.DWORD * 2)()
@@ -105,7 +106,7 @@ def directory_guard(path):
                 )
         require(not has_link(path), "ROOT_POLICY_VIOLATION")
         check_case_sensitive(path)
-        yield
+        yield (api, handles[-1]) if delete_access else None
     finally:
         if api:
             for handle in reversed(handles):

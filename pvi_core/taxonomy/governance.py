@@ -225,10 +225,10 @@ class TagGovernance:
             if paged:
                 reader = self.source_publications.paged_reader(tx, row)
                 if reader is not None:
-                    load, batches, count, postings = reader
+                    load, batches, count, postings, segments = reader
                     return row | {
                         "data": load(()), "load_assets": load, "asset_batches": batches, "asset_count": count,
-                        "postings": postings,
+                        "postings": postings, "asset_segments": segments,
                     }
             return row | {"data": self.source_publications.read(tx, row, None)}
         data = checked(row["data_json"], row["checksum"])

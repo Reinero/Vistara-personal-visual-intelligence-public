@@ -12,15 +12,20 @@ from traceback import extract_tb
 
 from sqlalchemy import text
 
-from pvi_core.assets.raster import source_digest
+from pvi_core.assets.raster import verified_prediction_digest
 from pvi_core.kernel.execution_recipes import CPU_FALLBACK_MAX_IMAGES, FALLBACK_ERRORS, validate_device_state
 from pvi_core.kernel.tag_types import canonical, checked, checksum, require
 from pvi_core.kernel.types import PVIError, now, uid
+from pvi_core.workflows.tag_publication_pending import record_pending
 
 PREDICT = "workflows.tags.predict"
 IMPORT = "workflows.tags.legacy_import"
 BUILD = "tagging-a-v1"
 COLLECTION_RESET_PREFIX = "tag-cleanup:"
+
+
+class PredictionYielded(Exception):
+    """The process released its lease for a serial CPU continuation."""
 
 
 class TaggingWorkflows:
@@ -75,13 +80,16 @@ class TaggingWorkflows:
             # has already exited, so it cannot commit another result.
             try:
                 with self.store.write() as tx:
-                    self.jobs.finish(
-                        tx,
-                        job["job_id"],
-                        job["lease_token"],
-                        "CANCELLED",
-                        {"code": "TASK_CANCELLED", "message": "Service stopped during prediction"},
-                    )
+                    if job.get("parallel_people"):
+                        self.jobs.yield_claim(tx, job["job_id"], job["lease_token"])
+                    else:
+                        self.jobs.finish(
+                            tx,
+                            job["job_id"],
+                            job["lease_token"],
+                            "CANCELLED",
+                            {"code": "TASK_CANCELLED", "message": "Service stopped during prediction"},
+                        )
             except PVIError as exc:
                 if exc.code != "LEASE_LOST":
                     raise
@@ -243,6 +251,8 @@ class TaggingWorkflows:
                 publication_context=publication_context,
                 source_registry_revision=self.store.revision(tx, "source_registry"),
             )
+            if frozen.get("publish_after_batch"):
+                inputs["publish_after_batch"] = True
         if frozen.get("scope_handoff_id"):
             inputs["scope_handoff_id"] = frozen["scope_handoff_id"]
         if kind == PREDICT:
@@ -321,6 +331,19 @@ class TaggingWorkflows:
             "search_updated": bool(job["checkpoint"].get("search_updated", False)),
             "publication": "PENDING_M2_B",
         }
+        target = job["checkpoint"].get("publication_target_revision")
+        if target is not None:
+            pointer = self.taxonomy.sources.pointer(tx)
+            context = data.get("publication_context")
+            if context == {key: pointer[key] for key in ("source_set_id", "activation_revision")}:
+                current = tx.connection.execute(text(
+                    "SELECT prediction_revision FROM tag_projections WHERE projection_id=:id"
+                ), {"id": pointer["projection_id"]}).scalar()
+                updated = current is not None and current >= target
+                result["search_updated"] = updated
+                result["publication"] = "PUBLISHED" if updated else "PENDING"
+            else:
+                result["publication"] = "SOURCE_CHANGED"
         if "device_execution" in data:
             state = self.vision.device_state(tx, row["run_id"])
             validate_device_state(data, state)
@@ -340,6 +363,29 @@ class TaggingWorkflows:
                 if events:
                     result["device_execution"]["current"]["fallback_stage"] = events[0]["data"]["stage"]
         return result
+
+    def legacy_automatic_collection(self, tx, job_id, run_id, frozen):
+        if (frozen.get("format_version") != 2 or frozen.get("scope_handoff_id")
+                or not frozen.get("library_ids") or not frozen.get("publication_context")):
+            return False
+        groups = tx.connection.execute(text("""
+            SELECT g.data_json,g.checksum FROM tag_source_prediction_groups g
+            WHERE EXISTS (
+                SELECT 1 FROM json_each(CASE WHEN json_valid(g.data_json)
+                    THEN json_extract(g.data_json,'$.members') END)
+                WHERE json_extract(value,'$.job_id')=:job AND json_extract(value,'$.run_id')=:run
+            )
+        """), {"job": job_id, "run": run_id})
+        for raw, digest in groups:
+            group = checked(raw, digest)
+            selection = group["selection"]
+            if (set(selection) == {"required", "include_hidden", "library_ids"}
+                    and selection["include_hidden"] is False
+                    and selection["library_ids"] == frozen["library_ids"]
+                    and selection["required"] == frozen["assets"]
+                    and group["publication_context"] == frozen["publication_context"]):
+                return True
+        return False
 
     def list_runs(self, tx):
         self.available()
@@ -536,6 +582,10 @@ class TaggingWorkflows:
                             "to_recipe_id": cpu_id,
                         },
                     )
+                    if job.get("parallel_people"):
+                        self.jobs.yield_claim(tx, jid, token)
+                if job.get("parallel_people"):
+                    raise PredictionYielded
                 recipe_id, recipe = cpu_id, next_recipe
                 with self.store.read() as tx:
                     guard(tx)
@@ -582,6 +632,41 @@ class TaggingWorkflows:
             failed = 0
             reused = 0
             last_publish = time.monotonic()
+            publish_interval = 5.0
+            changes_since_publish = 0
+            # An interrupted publication already held the inference lane.
+            # Resume inference before attempting the final publication again.
+            prior_progress = job["checkpoint"]
+            legacy_automatic = False
+            automatic = bool(frozen.get("publish_after_batch"))
+            if m and not automatic:
+                with self.store.read() as tx:
+                    legacy_automatic = self.legacy_automatic_collection(tx, jid, rid, frozen)
+                automatic = legacy_automatic
+            if legacy_automatic:
+                with self.store.write() as tx:
+                    guard(tx)
+                    superseded = tx.connection.execute(text("""
+                        UPDATE tag_source_builds SET state='SUPERSEDED'
+                        WHERE job_id=:job AND state='RUNNING'
+                    """), {"job": jid}).rowcount
+                    if superseded or not prior_progress.get("legacy_automatic_continued"):
+                        succeeded = self.jobs.items(tx, jid, limit=len(frozen["assets"]), states=["SUCCEEDED"])["items"]
+                        counts = self.jobs.item_counts(tx, jid)
+                        if succeeded:
+                            record_pending(tx, frozen, self.store.revision(tx, "prediction"), count=len(succeeded),
+                                           recover=True, asset_ids=[r["asset_id"] or r["item_key"] for r in succeeded])
+                        self.jobs.checkpoint(tx, jid, token, {
+                            "processed": sum(counts.values()), "succeeded": counts.get("SUCCEEDED", 0),
+                            "failed": counts.get("FAILED", 0), "total": len(frozen["assets"]), "stage": "PREDICT",
+                            "legacy_automatic_continued": True,
+                            "search_updated": bool(prior_progress.get("search_updated")),
+                        })
+            defer_interim = bool(
+                automatic
+                or prior_progress.get("defer_interim_publication")
+                or prior_progress.get("stage") == "BUILD"
+            )
             published = bool(job["checkpoint"].get("search_updated", False))
             for asset in frozen["assets"]:
                 if frozen.get("scope_handoff_id"):
@@ -647,8 +732,10 @@ class TaggingWorkflows:
                             "PREDICTION_CACHE_MISS",
                             "所选配方没有完整预测，已跳过推理",
                         )
-                        with self.assets.prediction_source(aid) as raw:
-                            require(source_digest(raw) == asset["sha256"], "PREDICTION_INPUT_CHANGED")
+                        with (
+                            self.assets.prediction_source(aid) as raw,
+                            verified_prediction_digest(raw, asset["sha256"]),
+                        ):
                             if cached:
                                 with self.store.read() as tx:
                                     self.vision.validated_output(tx, cached, asset, frozen["fingerprint"])
@@ -672,12 +759,17 @@ class TaggingWorkflows:
                                 tx, frozen["profile_id"], aid, "READY", prediction_id=output["prediction_id"]
                             )
                             self.store.bump(tx, "prediction")
+                            if automatic:
+                                record_pending(tx, frozen, self.store.revision(tx, "prediction"), asset_ids=[aid])
                         else:
                             self.taxonomy.import_tags(tx, asset, payload, tags)
                         self.jobs.item(tx, jid, token, aid, "SUCCEEDED", asset_id=aid)
                     success += 1
+                    changes_since_publish += 1
                     if m and cached:
                         reused += 1
+                except PredictionYielded:
+                    raise
                 except Exception as e:
                     if isinstance(e, PVIError) and e.code in {
                         "LEASE_LOST",
@@ -729,35 +821,55 @@ class TaggingWorkflows:
                                 else "FAILED",
                                 code,
                             )
+                            if automatic:
+                                record_pending(tx, frozen, self.store.bump(tx, "prediction"), asset_ids=[aid])
                         self.jobs.item(tx, jid, token, aid, "FAILED", code, aid)
                     failed += 1
+                    changes_since_publish += 1
+                progress = {
+                    **({"reused": reused} if frozen.get("scope_handoff_id") or frozen.get("cache_only") else {}),
+                    "processed": success + failed,
+                    "succeeded": success,
+                    "failed": failed,
+                    "total": len(frozen["assets"]),
+                    "stage": "PREDICT" if m else "IMPORT",
+                    "search_updated": published,
+                    "defer_interim_publication": defer_interim,
+                    **({"legacy_automatic_continued": True} if legacy_automatic else {}),
+                }
+                with self.store.write() as tx:
+                    guard(tx)
+                    self.jobs.checkpoint(tx, jid, token, progress)
                 if (
                     m
                     and self.on_publish
-                    and (success and success % 50 == 0 or time.monotonic() - last_publish >= 5)
+                    and not defer_interim
+                    and progress["processed"] < progress["total"]
+                    and changes_since_publish
+                    and (
+                        time.monotonic() - last_publish >= publish_interval
+                        or (changes_since_publish >= 50 and publish_interval == 5)
+                    )
                 ):
+                    started = time.monotonic()
                     published = bool(self.on_publish(job, frozen["profile_id"], stopping)) or published
                     last_publish = time.monotonic()
-                with self.store.write() as tx:
-                    guard(tx)
-                    self.jobs.checkpoint(
-                        tx,
-                        jid,
-                        token,
-                        {
-                            **({"reused": reused} if frozen.get("scope_handoff_id") or frozen.get("cache_only") else {}),
-                            "processed": success + failed,
-                            "succeeded": success,
-                            "failed": failed,
-                            "total": len(frozen["assets"]),
-                            "stage": "PREDICT" if m else "IMPORT",
-                            "search_updated": published,
-                        },
-                    )
-            if m and self.on_publish:
+                    elapsed = last_publish - started
+                    defer_interim = elapsed >= 30
+                    publish_interval = min(45.0, max(5.0, 2 * elapsed))
+                    changes_since_publish = 0
+                    with self.store.write() as tx:
+                        guard(tx)
+                        self.jobs.checkpoint(tx, jid, token, {
+                            **progress, "search_updated": published,
+                            "defer_interim_publication": defer_interim,
+                        })
+            if m and self.on_publish and not automatic:
                 published = bool(self.on_publish(job, frozen["profile_id"], stopping)) or published
             with self.store.write() as tx:
                 guard(tx)
+                if automatic and success:
+                    record_pending(tx, frozen, self.store.revision(tx, "prediction"), count=success, recover=True)
                 self.jobs.checkpoint(
                     tx,
                     jid,
@@ -770,6 +882,8 @@ class TaggingWorkflows:
                         "total": len(frozen["assets"]),
                         "stage": "PUBLISH",
                         "search_updated": published,
+                        **({"publication_target_revision": self.store.revision(tx, "prediction")} if automatic else {}),
+                        **({"legacy_automatic_continued": True} if legacy_automatic else {}),
                     },
                 )
                 self.jobs.finish(
@@ -781,10 +895,15 @@ class TaggingWorkflows:
                     if failed
                     else None,
                 )
+        except PredictionYielded:
+            return
         except PVIError as e:
             if e.code == "LEASE_LOST":
                 raise
             with self.store.write() as tx:
+                if e.code == "TASK_CANCELLED" and stopping.is_set() and job.get("parallel_people"):
+                    self.jobs.yield_claim(tx, jid, token)
+                    return
                 self.jobs.finish(
                     tx,
                     jid,

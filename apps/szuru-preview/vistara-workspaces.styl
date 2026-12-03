@@ -430,6 +430,34 @@ body[data-mode] .pvi-library.mine-workspace
 .vistara-rating-value
     color: var(--status-warn)
 
+.vistara-rated-card
+    min-width: 0
+
+.vistara-inline-rating
+    display: flex
+    flex-wrap: wrap
+    gap: 0
+    padding: 0 2px 2px
+
+    button
+        color: inherit
+        background: transparent
+        border: 1px solid transparent
+        border-radius: 4px
+        min-width: 0
+        min-height: 24px
+        padding: 0 2px
+        line-height: 1
+
+        &:hover, &:focus-visible
+            border-color: currentColor
+
+    small:not(:empty)
+        width: 100%
+
+    small:empty
+        display: none
+
 .vistara-tile-caption
     display: none
 
@@ -519,3 +547,12 @@ body[data-mode] .vistara-detail-list .pvi-library-tile .vistara-tile-caption
 @media (max-width: 600px)
     body[data-mode] .pvi-library.mine-workspace .vistara-gallery-toolbar
         grid-template-columns: minmax(0, 1fr)
+
+
+.vistara-logs .log-resolution
+    display: inline-block
+    margin-inline-start: .5rem
+    padding: 1px 6px
+    border: 1px solid var(--border-default)
+    border-radius: 999px
+    color: var(--text-secondary)

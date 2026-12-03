@@ -18,7 +18,12 @@ from pvi_core.kernel.model_inputs import validate_evidence
 from pvi_core.kernel.tag_types import canonical, checked, checksum, require
 from pvi_core.kernel.types import PVIError, now, uid
 from pvi_core.platform.config import StrictModel
-from pvi_core.vision.adapters.prediction_pack import PACK_ROOT, PredictionPackReaders, encode_output, read_frame
+from pvi_core.vision.adapters.prediction_pack import (
+    PACK_ROOT,
+    PredictionPackReaders,
+    encode_output,
+    read_frame,
+)
 
 
 class FileSpec(StrictModel):
@@ -329,32 +334,31 @@ class TaggerRegistry:
     def pack_readers(self):
         return PredictionPackReaders(self.root)
 
-    def output(self, row, packs=None):
-        ref = row["output_ref"]
+    def _read_output(self, row, packs):
+        ref, digest = row["output_ref"], row["checksum"]
+        if ref.startswith(PACK_ROOT + "/"):
+            if packs is None:
+                with closing(self.pack_readers()) as pack_reader:
+                    return pack_reader.read(ref, digest), True
+            return packs.read(ref, digest), True
+        path = (self.root / ref).resolve()
+        require(path.is_relative_to((self.root / "tag-predictions").resolve()), "TAG_ARTIFACT_INVALID")
+        if path.suffix == ".zst":
+            return read_frame(path, digest), True
         try:
-            if ref.startswith(PACK_ROOT + "/"):
-                if packs is None:
-                    with closing(self.pack_readers()) as pack_reader:
-                        raw = pack_reader.read(ref, row["checksum"]).decode("utf-8")
-                else:
-                    raw = packs.read(ref, row["checksum"]).decode("utf-8")
-            else:
-                path = (self.root / ref).resolve()
-                require(path.is_relative_to((self.root / "tag-predictions").resolve()), "TAG_ARTIFACT_INVALID")
-                if path.suffix == ".zst":
-                    raw = read_frame(path, row["checksum"]).decode("utf-8")
-                else:
-                    try:
-                        raw = path.read_text(encoding="utf-8")
-                    except FileNotFoundError:
-                        # An in-flight reader can hold the previous reference while
-                        # collection cleanup replaces its loose copy losslessly.
-                        if ref != f"tag-predictions/{row['checksum']}.json":
-                            raise
-                        frame = path.with_suffix(".json.zst")
-                        require(frame.resolve() == frame, "TAG_ARTIFACT_INVALID")
-                        raw = read_frame(frame, row["checksum"]).decode("utf-8")
-            output = checked(raw, row["checksum"])
+            return path.read_bytes(), False
+        except FileNotFoundError:
+            # Cleanup can replace an already referenced loose copy losslessly.
+            if ref != f"tag-predictions/{digest}.json":
+                raise
+            frame = path.with_suffix(".json.zst")
+            require(frame.resolve() == frame, "TAG_ARTIFACT_INVALID")
+            return read_frame(frame, digest), True
+
+    def output(self, row, packs=None):
+        try:
+            raw, _verified = self._read_output(row, packs)
+            output = checked(raw.decode("utf-8"), row["checksum"])
             require(
                 output.get("asset_sha256") == row["asset_sha256"]
                 and output.get("fingerprint") == row["fingerprint"]
@@ -369,6 +373,23 @@ class TaggerRegistry:
             return output
         except (OSError, ValueError, KeyError, ImportError, sqlite3.DatabaseError) as e:
             raise PVIError("TAG_ARTIFACT_INVALID", "预测工件不可用", 409) from e
+
+    def verify_reused_output(self, row, asset, fp, *, packs, validate):
+        # The stable chunk fingerprint binds the same validated references and
+        # model recipe. Recheck the file content, without reinterpreting scores.
+        require(
+            row["asset_id"] == asset["asset_id"]
+            and row["asset_sha256"] == asset["sha256"]
+            and row["fingerprint"] == fp,
+            "TAG_ARTIFACT_INVALID",
+        )
+        try:
+            raw, verified = self._read_output(row, packs)
+        except (OSError, ValueError, KeyError, ImportError, sqlite3.DatabaseError) as e:
+            raise PVIError("TAG_ARTIFACT_INVALID", "预测工件不可用", 409) from e
+        if not verified and hashlib.sha256(raw).hexdigest() != row["checksum"]:
+            # Legacy text may have a noncanonical representation.
+            validate(row, asset)
 
     def validated_output(self, tx, row, asset, fp, *, packs=None):
         return self.output_validator(tx, fp, packs=packs)(row, asset)

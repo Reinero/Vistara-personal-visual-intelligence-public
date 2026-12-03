@@ -29,6 +29,7 @@ from pvi_core.people.catalog import (
     save_edit,
     visible_face_edit,
 )
+from pvi_core.people.exact_portraits import ExactGroupPortraits
 from pvi_core.platform.config import StrictModel
 from services.worker.people_scan import runtime
 
@@ -301,13 +302,15 @@ def register_people(app, c, mutate):
     candidates = PeopleCandidates(c.settings.data_dir)
     exact_view_lock = Lock()
     exact_view_cache = None
+    exact_portraits = ExactGroupPortraits()
 
     def exact_view(tx, mode):
         nonlocal exact_view_cache
         key = (mode, *gallery_revision(tx), c.store.revision(tx), c.store.revision(tx, "asset_user"))
         with exact_view_lock:
             if exact_view_cache is None or exact_view_cache[0] != key:
-                exact_view_cache = (key, Catalog(tx).view(mode))
+                catalog = Catalog(tx, membership_only=True)
+                exact_view_cache = (key, catalog.view(mode, portraits=lambda groups: exact_portraits.apply(tx, catalog, groups)))
             return dict(exact_view_cache[1])
     register_newcomers(app, c, mutate, candidates, indexed_page_context)
 

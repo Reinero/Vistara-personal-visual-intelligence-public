@@ -8,12 +8,11 @@ from threading import Lock
 
 from sqlalchemy import text
 
-from pvi_core.taxonomy.adapters import source_checkpoints as checkpoints
-
 from pvi_core.kernel.confirmed_initialization import validate_input
 from pvi_core.kernel.source_publication_input import MARKER, read_input
 from pvi_core.kernel.tag_types import checked, checksum, require
 from pvi_core.kernel.types import PVIError, now, uid
+from pvi_core.taxonomy.adapters import source_checkpoints as checkpoints
 from pvi_core.taxonomy.source_input_artifact import read_pages, stamp
 
 SOURCE_READ_SEAL = "tag_source_read_seal:"
@@ -292,7 +291,16 @@ class SourcePublications:
                 rows = self._projection_rows(tx, data, i, verify_observations=False)
                 yield self._materialize(metadata, sid, rows)
 
-        return load, batches, data["asset_count"], data.get("postings") if sealed else None
+        def segments():
+            for i, cid in enumerate(data["chunks"]):
+                def load_segment(index=i):
+                    rows = self._projection_rows(tx, data, index, verify_observations=False)
+                    return self._materialize(metadata, sid, rows)
+
+                yield cid, load_segment
+
+        return (load, batches, data["asset_count"], data.get("postings") if sealed else None,
+                segments if sealed and data.get("reuse_directory") else None)
 
     def posting_index_input(self, tx, frozen, data, version, guard):
         row = {
@@ -311,8 +319,28 @@ class SourcePublications:
         return {"data": self._materialize(metadata, sid, ()), "asset_count": data["asset_count"],
                 "asset_batches": batches}
 
-    def verify_chunks(self, tx, frozen, data, guard, bid):
+    def sealed_members(self, tx, projection_id):
+        if not projection_id:
+            return frozenset()
+        row = self.projection_record(tx, projection_id)
+        seal = tx.connection.execute(text("SELECT value FROM app_state WHERE name=:name"), {
+            "name": SOURCE_READ_SEAL + projection_id,
+        }).scalar()
+        if seal != f"{self.repo.read_integrity(tx)}:{row['checksum']}":
+            return frozenset()
+        data = checked(row["data_json"], row["checksum"])
+        if data.get("chunk_storage") != "stable-v1":
+            return frozenset()
+        return frozenset(data["chunks"])
+
+    def verify_chunks(self, tx, frozen, data, guard, bid, *, reused=(), reuse_integrity=None, certified_spans=None):
         integrity = self.repo.read_integrity(tx)
+        if reused:
+            require(reuse_integrity == integrity, "SOURCE_CONTEXT_CHANGED")
+            certified = self.sealed_members(tx, frozen.get("expected_projection_id")) & set(reused)
+            require(certified == set(reused), "SOURCE_CONTEXT_CHANGED")
+        else:
+            certified = frozenset()
         build = self.build(tx, bid)
         require(build["checksum"] == data["input_hash"], "TAG_ARTIFACT_INVALID")
         artifact = build.get("input_artifact")
@@ -323,8 +351,22 @@ class SourcePublications:
         previous = None
         for index, cid in enumerate(data["chunks"]):
             guard()
+            span = (certified_spans or {}).get(cid)
+            if cid in certified and span is not None:
+                start, end = span
+                receipt = data["reuse_directory"][cid]
+                require(start == count and start < end <= len(frozen["assets"])
+                        and (previous is None or previous < receipt["first"])
+                        and receipt["count"] == end - start
+                        and receipt["first"] == frozen["assets"][start]["asset_id"]
+                        and receipt["last"] == frozen["assets"][end - 1]["asset_id"], "TAG_ARTIFACT_INVALID")
+                previous = receipt["last"]
+                chunk_ends.append(previous)
+                count = end
+                continue
             chunk = self.chunk(tx, cid)
-            self.validate_observations(tx, chunk, data["source_headers"])
+            if cid not in certified:
+                self.validate_observations(tx, chunk, data["source_headers"])
             require(
                 chunk_belongs(chunk, data, index)
                 and [r["asset_id"] for r in chunk["rows"]]
@@ -615,7 +657,6 @@ class SourcePublications:
         return {"retired_projections": len(retired), **self.gc(tx, apply=apply, batch=batch)}
 
     def gc(self, tx, apply=False, *, batch=False):
-        import json
 
         self.tags.available()
         checkpoints.validate_layout(tx.connection.connection.driver_connection)

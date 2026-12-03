@@ -50,6 +50,7 @@ class EncoderConfig(StrictModel):
 
 
 class JobsConfig(StrictModel):
+    overlap_people_with_tags: bool = False
     heartbeat_seconds: int = Field(default=10, ge=1)
     lease_seconds: int = Field(default=60, ge=5)
     max_attempts: int = Field(default=4, ge=1, le=10)
@@ -113,7 +114,28 @@ class ModelProcessesConfig(StrictModel):
         return self
 
 
+class DigiKamConfig(StrictModel):
+    thumbnail_database: str = ""
+    pgf_decoder: str = ""
+
+    @model_validator(mode="after")
+    def absolute_paths(self):
+        if bool(self.thumbnail_database) != bool(self.pgf_decoder):
+            raise ValueError("digiKam thumbnail reuse requires both thumbnail_database and pgf_decoder")
+        for field in ("thumbnail_database", "pgf_decoder"):
+            value = getattr(self, field)
+            if not value:
+                continue
+            path = Path(os.path.expandvars(value)).expanduser()
+            if not path.is_absolute():
+                raise ValueError("digiKam cache and decoder paths must be absolute")
+            setattr(self, field, str(path))
+        return self
+
+
+
 class Settings(StrictModel):
+    digikam: DigiKamConfig = Field(default_factory=DigiKamConfig)
     model_device_policy: Literal["FIXED", "AUTO", "GPU_ONLY", "CPU_ONLY"] = "FIXED"
     wd_allow_mixed_cuda: bool = False
     model_processes: ModelProcessesConfig = Field(default_factory=ModelProcessesConfig)

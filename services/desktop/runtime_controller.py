@@ -354,7 +354,11 @@ class RuntimeController:
             store = maintenance_store(settings)
             try:
                 with store.read() as tx:
-                    return {"state": "STOPPED", **SQLJobs(store).desktop_activity(tx)}
+                    from pvi_core.bootstrap.container import image_files
+                    jobs = SQLJobs(store)
+                    jobs.max_pixels = settings.images.max_pixels
+                    jobs.ingest_limit = image_files(settings).source_limit("ingest")
+                    return {"state": "STOPPED", **jobs.desktop_activity(tx)}
             finally:
                 store.engine.dispose()
 

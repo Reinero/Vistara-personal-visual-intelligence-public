@@ -7,8 +7,8 @@ from pvi_core.kernel.tag_types import require
 MAX_FROZEN_ASSETS = 100_000
 
 
-def bounded_publication_assets(assets, required, corrections, sources, *, max_material=None):
-    if len(assets) <= MAX_FROZEN_ASSETS:
+def bounded_publication_assets(assets, required, corrections, sources, *, max_material=None, omit_unprocessed=False):
+    if len(assets) <= MAX_FROZEN_ASSETS and not omit_unprocessed:
         return assets
     material = {row["asset_id"] for row in chain(required, corrections)}
     for source in sources:

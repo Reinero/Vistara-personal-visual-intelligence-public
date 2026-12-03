@@ -8,12 +8,11 @@ from threading import Lock
 
 from sqlalchemy import bindparam, text
 
+from pvi_core.assets.adapters.digikam_ratings import EFFECTIVE_SCORE
 from pvi_core.assets.adapters.files import path_key
 from pvi_core.kernel.navigation import clamped_page_offset
-from pvi_core.kernel.organization import validate_history
 from pvi_core.kernel.tag_types import checksum, require
 from pvi_core.kernel.time_bounds import utc_nanoseconds
-
 
 IMPORTED_ID_CACHE_LIMIT = 1_000_000
 PAGE_ID_CACHE_LIMIT = 2_000_000
@@ -62,12 +61,7 @@ class CatalogBrowse:
         return result
 
     def query(self, tx, body, candidate_ids=None, navigation=None, *, stream=False):
-        self.assets.organization.validate_watermark(tx)
-        validate_history(
-            tx.connection.execute(
-                text("SELECT * FROM asset_organization_events ORDER BY asset_id,revision")
-            ).mappings()
-        )
+        self.assets.organization.validate_all(tx)
         ids, directory = body["library_ids"], body["directory"]
         require(directory is None or len(ids) == 1, "DIRECTORY_REQUIRES_ONE_LIBRARY", status=422)
         for identity in ids:
@@ -76,10 +70,11 @@ class CatalogBrowse:
         args = {}
         if body.get("people_group"):
             from pvi_core.people.catalog import Catalog
-            people = Catalog(tx)
+            people = Catalog(tx, membership_only=True)
             revision, _, mode = (body.get("people_version") or "").partition("@")
             require(people.version == revision, "PEOPLE_GROUP_CHANGED", "人物分组有变，请重新选择。")
-            group = next((g for g in people.groups(mode or "standard")[0] if g["key"] == body["people_group"]), None)
+            groups, _ = people.groups(mode or "standard", portraits=False)
+            group = next((g for g in groups if g["key"] == body["people_group"]), None)
             require(group is not None, "PEOPLE_GROUP_CHANGED")
             args["people_assets"] = json.dumps(sorted({people.assets[k] for k in group["items"]}))
             where.append("a.asset_id IN (SELECT value FROM json_each(:people_assets))")
@@ -98,15 +93,21 @@ class CatalogBrowse:
             if not body["recursive"]:
                 directory_where.append(f"instr(substr({path},length(:prefix)+1),'/')=0")
         where.extend(directory_where)
-        if body.get("folder_scopes"):
+        if body.get("folder_scope_empty"):
+            where.append("0")
+        for excluded, key in ((False, "folder_scopes"), (True, "excluded_folders")):
             scopes = [[row["library"], self.prefix(tx, row["library"], row["directory"])]
-                      for row in body["folder_scopes"]]
-            args["folder_scopes"] = json.dumps(scopes)
-            suffix = "" if body["recursive"] else f" AND instr(substr({path},length(s.prefix)+1),'/')=0"
-            where.append(f"""EXISTS (
+                      for row in body.get("folder_scopes", ()) if row.get("exclude", False) == excluded]
+            if not scopes:
+                continue
+            args[key] = json.dumps(scopes)
+            suffix = ("" if excluded or body["recursive"]
+                      else f" AND instr(substr({path},length(s.prefix)+1),'/')=0")
+            operator = "NOT EXISTS" if excluded else "EXISTS"
+            where.append(f"""{operator} (
                 SELECT 1 FROM (SELECT json_extract(value,'$[0]') AS library_id,
                                      json_extract(value,'$[1]') AS prefix
-                              FROM json_each(:folder_scopes)) s
+                              FROM json_each(:{key})) s
                 WHERE s.library_id=l.library_id AND substr({path},1,length(s.prefix))=s.prefix{suffix}
             )""")
         if body["path_text"]:
@@ -140,7 +141,25 @@ class CatalogBrowse:
             key = f"clause_{index}"
             value = clause["value"]
             field = clause["field"]
-            if field == "folder":
+            if field == "digikam_rating":
+                operator = value[:-1] or "="
+                predicate = f"""EXISTS (
+                    SELECT 1 FROM digikam_import_assets d
+                    JOIN digikam_import_ratings r USING(library_id,image_id)
+                    JOIN asset_files original ON original.file_id=d.file_id AND original.asset_id=d.asset_id
+                        AND original.library_id=d.library_id
+                    WHERE d.asset_id=a.asset_id AND d.library_id=l.library_id AND original.status='AVAILABLE'
+                      AND r.rating{operator}:{key})"""
+                args[key] = int(value[-1])
+            elif field == "digikam":
+                predicate = f"""EXISTS (
+                    SELECT 1 FROM digikam_import_assets d
+                    JOIN digikam_import_tags t USING(library_id,image_id)
+                    JOIN asset_files f ON f.file_id=d.file_id AND f.asset_id=d.asset_id AND f.library_id=d.library_id
+                    WHERE d.asset_id=a.asset_id AND d.library_id=l.library_id AND f.status='AVAILABLE'
+                      AND (t.tag_key=:{key} OR t.label=:{key}))"""
+                args[key] = value
+            elif field == "folder":
                 predicate = f"instr(pvi_casefold({relative}),pvi_casefold(:{key}))=1"
                 args[key] = value + "/"
             elif field == "name":
@@ -152,7 +171,7 @@ class CatalogBrowse:
                 args[key + "_before"] = utc_nanoseconds(clause["before"])
             elif field == "score":
                 operator = value[:-1] or "="
-                predicate = f"json_extract(o.data_json,'$.rating'){operator}:{key}"
+                predicate = f"({EFFECTIVE_SCORE}){operator}:{key}"
                 args[key] = int(value[-1])
             elif field == "orientation":
                 operator = {"landscape": ">", "square": "=", "portrait": "<"}[value]
@@ -192,6 +211,19 @@ class CatalogBrowse:
                 "year": f"strftime('%Y',{dates})",
             }[grouping]
             group_columns += f", {group} AS group_key, {group} AS group_label"
+        original_scope = body.get("people_originals")
+        if original_scope is not None:
+            from pvi_core.people.catalog import gallery_revision, original_face_source
+
+            people_revision = gallery_revision(tx)
+            faces, face_args = original_face_source(tx, original_scope["mode"], original_scope["group"])
+            args.update(face_args)
+            group_cte += f"""original_faces AS ({faces}), people_originals AS MATERIALIZED (
+                SELECT asset_id AS original_asset,count(*) AS face_count,min(ordinal) AS original_ordinal
+                FROM original_faces GROUP BY asset_id
+            ), """
+            group_join += " JOIN people_originals po ON po.original_asset=a.asset_id"
+            group_columns += ", po.face_count, po.original_ordinal"
         gallery_assets = body.get("gallery_assets")
         scoped_order = gallery_assets is not None
         if scoped_order:
@@ -203,7 +235,7 @@ class CatalogBrowse:
         folder_column = f", {folder} AS parent_path" if any(key.startswith("path_") for key in sort_keys) else ""
         columns = f"""a.asset_id,a.sha256,a.width,a.height,a.format,a.created_at AS imported_at,
           f.file_id,f.revision AS file_revision,f.normalized_path AS display_path,f.size,f.mtime_ns,l.library_id,l.revision AS library_revision,l.root,
-          o.event_id AS organization_event_id,json_extract(o.data_json,'$.rating') AS rating,
+          o.event_id AS organization_event_id,{EFFECTIVE_SCORE} AS rating,
           COALESCE(json_extract(o.data_json,'$.favorite'),0) AS favorite,COALESCE(o.revision,0) AS organization_revision,
           row_number() OVER(PARTITION BY a.asset_id ORDER BY f.normalized_path,f.file_id) AS choice,
           {basename} AS display_name{folder_column}{group_columns}"""
@@ -278,7 +310,12 @@ class CatalogBrowse:
                 terms.append(f"display_name COLLATE NOCASE {sort_keys[0].rsplit('_', 1)[-1]}")
             direction = sort_keys[0].rsplit("_", 1)[-1]
         else:
-            terms.append("scope_ordinal" if scoped_order else f"{sort_columns[sort_name]} {direction} NULLS LAST")
+            if scoped_order:
+                terms.append("scope_ordinal")
+            elif original_scope is not None:
+                terms.append("original_ordinal")
+            else:
+                terms.append(f"{sort_columns[sort_name]} {direction} NULLS LAST")
         order = ",".join(terms + [f"asset_id {direction}", f"file_id {direction}"])
         rank = f", dense_rank() OVER (ORDER BY {','.join(tag_prefix)}) AS tag_sort_rank" if tag_prefix else ""
 
@@ -294,13 +331,18 @@ class CatalogBrowse:
         # path rank depends only on the first available path for each asset.
         unscoped = 3 + bool(ids)
         paged_imports = (
-            not scoped_order and not sort_keys and grouping == "none" and
+            original_scope is None and not scoped_order and not sort_keys and grouping == "none" and
             len(where) == unscoped + len(date_where) and sort_name == "imported"
         )
         paged_paths = (
-            not scoped_order and not sort_keys and grouping == "none" and
+            original_scope is None and not scoped_order and not sort_keys and grouping == "none" and
             bool(directory_where) and len(where) == unscoped + len(directory_where)
             and sort_name == "path" and navigation is None
+        )
+        paged_names = (
+            original_scope is None and not scoped_order and grouping == "none" and navigation is None
+            and len(where) == unscoped + len(directory_where) + len(date_where)
+            and (sort_keys == [f"name_{direction.lower()}"] or not sort_keys and sort_name == "name")
         )
         library_filter = " AND l.library_id IN :ids" if ids else ""
         dates = "".join(" AND " + predicate for predicate in date_where)
@@ -310,7 +352,7 @@ class CatalogBrowse:
                 WHERE f.asset_id=a.asset_id AND f.status='AVAILABLE' AND l.enabled=1{library_filter}
             )"""
         simple_modified = (
-            stream and not scoped_order and grouping == "none"
+            stream and original_scope is None and not scoped_order and grouping == "none"
             and len(where) == unscoped + len(directory_where) + len(date_where)
             and (sort_keys == [f"modified_{direction.lower()}"] or not sort_keys and sort_name == "modified")
         )
@@ -330,6 +372,11 @@ class CatalogBrowse:
             ids_in_order = tx.connection.execute(statement(ordered), args).scalars()
             return ({"asset_id": identity} for identity in ids_in_order)
         page_index = None
+        fast_home = paged_imports and not date_where and navigation is None and not stream and (
+            not ids or not tx.connection.execute(statement("""
+                SELECT EXISTS (SELECT 1 FROM libraries WHERE enabled=1 AND library_id NOT IN :ids)
+            """), args).scalar_one()
+        )
         if paged_imports:
             position_order = f"a.created_at {direction} NULLS LAST,a.asset_id {direction}"
             page_keys = f"SELECT a.asset_id {visible_imports} ORDER BY {position_order}"
@@ -350,14 +397,40 @@ class CatalogBrowse:
                 f"ORDER BY display_path COLLATE NOCASE {direction} NULLS LAST,asset_id {direction}"
             )
             count_keys = f"{directory_keys}SELECT count(*) {visible_paths}"
-        if paged_imports or paged_paths:
+        elif paged_names:
+            directory_filters = "".join(" AND " + predicate for predicate in directory_where)
+            # Use the same path chosen by the full query. Sort compact IDs and
+            # paths before attaching width, feedback, and other display fields.
+            named = f"""WITH name_paths AS MATERIALIZED (
+                SELECT f.asset_id,min(f.normalized_path) AS normalized_path
+                FROM asset_files f JOIN libraries l USING(library_id)
+                WHERE f.status='AVAILABLE' AND l.enabled=1{library_filter}{directory_filters}
+                GROUP BY f.asset_id
+            )
+            """
+            eligible = f"""FROM name_paths f JOIN assets a USING(asset_id)
+                JOIN asset_visibility v USING(asset_id) WHERE v.hidden=0{dates}"""
+            page_keys = f"""{named}SELECT a.asset_id {eligible}
+                ORDER BY {basename} COLLATE NOCASE {direction} NULLS LAST,a.asset_id {direction}"""
+            count_keys = f"{named}SELECT count(*) {eligible}"
+        if fast_home:
+            total = tx.connection.execute(text("SELECT total FROM catalog_home_count")).scalar_one()
+            page_keys = f"""SELECT a.asset_id FROM assets a INDEXED BY assets_import_order
+                WHERE EXISTS (SELECT 1 FROM asset_visibility v WHERE v.asset_id=a.asset_id AND v.hidden=0)
+                  AND EXISTS (
+                    SELECT 1 FROM asset_files f INDEXED BY asset_files_available_library
+                    JOIN libraries l USING(library_id)
+                    WHERE f.asset_id=a.asset_id AND f.status='AVAILABLE' AND l.enabled=1{library_filter}
+                  )
+                ORDER BY a.created_at {direction},a.asset_id {direction}"""
+        elif paged_imports or paged_paths or paged_names:
             page_index, total = self.imported_ids(tx, signature, statement(page_keys + " LIMIT :size"),
                                                   statement(count_keys), args)
         if stream:
             if page_index is not None:
                 if len(page_index) == total:
                     return ({"asset_id": identity} for identity in page_index)
-                if paged_paths:
+                if paged_paths or paged_names:
                     rows = tx.connection.execute(statement(page_keys + " LIMIT -1 OFFSET :offset"),
                                                  args | {"offset": len(page_index)})
                     return ({"asset_id": identity} for identity in chain(page_index, rows.scalars()))
@@ -377,7 +450,7 @@ class CatalogBrowse:
                 return ({"asset_id": identity} for identity in chain(page_index, rows.scalars()))
             rows = tx.connection.execute(statement(cte + f"SELECT asset_id FROM matched ORDER BY {order}"), args)
             return ({"asset_id": identity} for identity in rows.scalars())
-        if page_index is None:
+        if page_index is None and not fast_home:
             total = tx.connection.execute(statement(cte + "SELECT count(*) FROM matched"), args).scalar_one()
         if body.get("page_offset") is not None:
             offset = clamped_page_offset(body["page_offset"], total, body["limit"])
@@ -406,8 +479,8 @@ class CatalogBrowse:
                 body = body | {"limit": min(total, target + 2) - offset}
         require(offset <= total, "CURSOR_STALE")
         params = args | {"limit": body["limit"], "offset": offset}
-        if page_index is not None:
-            if min(total, offset + body["limit"]) <= len(page_index):
+        if fast_home or page_index is not None:
+            if page_index is not None and min(total, offset + body["limit"]) <= len(page_index):
                 page_ids = page_index[offset:offset + body["limit"]]
             else:
                 page_ids = tx.connection.execute(

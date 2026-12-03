@@ -8,14 +8,20 @@ const {chromium, expect} = require(require.resolve("@playwright/test", {
 }));
 
 async function main() {
-    const {url, token} = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+    const {url, token, epoch} = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
     const browser = await chromium.launch();
     try {
         const page = await browser.newPage({viewport: {width: 1380, height: 820}});
         const clientErrors = [];
         page.on("pageerror", error => clientErrors.push(error.message));
         const navigate = name => page.getByRole("navigation", {name:"主导航"}).getByRole("button", {name, exact:true}).click();
-        await page.goto(url + "/#token=" + token);
+        const launch = await fetch(url + "/api/runtime/ui-ticket", {
+            method: "POST",
+            headers: {Authorization: "Bearer " + token, "Content-Type": "application/json"},
+            body: JSON.stringify({epoch}),
+        });
+        assert.equal(launch.status, 201);
+        await page.goto(url + "/session#ticket=" + (await launch.json()).ticket);
         const tile = page.locator(".pvi-library-tile").first();
         await expect(tile.locator("img")).toBeVisible();
         await expect(tile.locator(".vistara-tile-caption")).toHaveCount(0);
@@ -73,11 +79,23 @@ async function main() {
         await expect(page.getByRole("heading", {name:"浏览器精选", exact:true})).toBeVisible();
         await mineNav.getByRole("button", {name:"已评分图片", exact:true}).click();
         await expect(page.getByRole("group", {name:"星级筛选"}).getByRole("button", {name:"5 星 · 1"})).toBeVisible();
+        const rating = page.locator(".vistara-inline-rating").first();
+        const originalRating = await rating.elementHandle();
+        const originalUrl = page.url();
+        await rating.getByRole("button", {name:"1 星", exact:true}).click();
+        await expect(rating.getByRole("button", {name:"1 星", exact:true})).toHaveAttribute("aria-pressed", "true");
+        await expect(rating.getByRole("button", {name:"5 星", exact:true})).toHaveText("☆");
+        assert.equal(page.url(), originalUrl);
+        assert.ok(await originalRating.evaluate(node => node.isConnected));
+        await rating.getByRole("button", {name:"5 星", exact:true}).click();
+        await expect(rating.getByRole("button", {name:"5 星", exact:true})).toHaveAttribute("aria-pressed", "true");
+        assert.ok(await originalRating.evaluate(node => node.isConnected));
         await page.getByRole("group", {name:"星级筛选"}).getByRole("button", {name:"4 星 · 0"}).click();
         await expect(page.getByRole("heading", {name:"这个星级还没有图片"})).toBeVisible();
         await mineNav.getByRole("button", {name:"评分历史", exact:true}).click();
         await expect(page.locator(".vistara-history-date").first()).toBeVisible();
-        await expect(page.locator(".vistara-history-entry").first()).toContainText("未评分 → ★★★★★");
+        await expect(page.locator(".vistara-history-entry").first()).toContainText("★ → ★★★★★");
+        await expect(page.locator(".vistara-history-entry").filter({hasText:"未评分 → ★★★★★"})).toBeVisible();
         await page.setViewportSize({width:390, height:740});
         await page.reload();
         await expect(page.locator(".vistara-history-entry").first()).toBeVisible();

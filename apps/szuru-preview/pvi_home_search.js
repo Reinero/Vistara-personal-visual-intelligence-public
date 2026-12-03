@@ -3,11 +3,13 @@
 const {element, button, select, get, scopes, termsOf, replaceTerms} = require("./pvi_browse.js");
 
 const templates = [
+    ["$digikam:", "筛选 digiKam 标签路径", "主题/风景"],
+    ["$digikam_rating:", "筛选 digiKam 评分", ">=4"],
     ["$tag:", "加入标签", "长发"], ["$-tag:", "排除标签", "武器"],
     ["$folder:", "筛选文件夹", "黑暗精灵"], ["$-folder:", "排除文件夹", "黑暗精灵/壁纸"],
     ["$name:", "筛选文件名", "portrait"], ["$-name:", "排除文件名", "portrait"],
     ["$date:", "筛选导入日期", "2026-11-19"], ["$-date:", "排除导入日期", "2026-11-19..2026-11-21"],
-    ["$score:", "筛选个人评分", ">=4"], ["$-score:", "排除个人评分", "4"],
+    ["$score:", "筛选评分", ">=4"], ["$-score:", "排除评分", "4"],
     ["$favorite:", "筛选收藏", "yes"], ["$-favorite:", "排除收藏", "yes"],
     ["$tagged:yes", "仅已打标", ""], ["$tagged:no", "仅未打标", ""],
     ["$-tagged:yes", "排除已打标", ""], ["$-tagged:no", "排除未打标", ""],
@@ -49,7 +51,7 @@ function calendarDate(value) {
 }
 
 function parseWord(word) {
-    const command = word[0] === "$" ? /^\$(-?)(tag|folder|name|date|score|favorite|tagged):(.+)$/i.exec(word) : null;
+    const command = word[0] === "$" ? /^\$(-?)(tag|digikam|digikam_rating|folder|name|date|score|favorite|tagged):(.+)$/i.exec(word) : null;
     if (word[0] === "$" && !command) throw new Error("请输入完整命令，或从高级搜索选择模板。");
     const field = command ? command[2].toLowerCase() : "tag";
     const value = unquote(command ? command[3] : word).normalize("NFC").trim();
@@ -63,14 +65,15 @@ function parseWord(word) {
         term.start = start.toISOString();
         term.before = end.toISOString();
     }
-    if (field === "score" && !/^(?:[<>]=?|=)?[1-5]$/.test(value)) throw new Error("评分使用 1–5，也可以输入 >=4 等条件。");
+    if (["score", "digikam_rating"].includes(field) && !/^(?:[<>]=?|=)?[1-5]$/.test(value)) throw new Error("评分使用 1–5，也可以输入 >=4 等条件。");
     if (["tagged", "favorite"].includes(field) && !["yes", "no"].includes(value)) throw new Error("请填写 yes 或 no。");
     return term;
 }
 
 function labelOf(term) {
     if (["tag", "raw_tag", "canonical"].includes(term.field)) return (term.group === "exclude" ? "排除 " : "") + term.value;
-    const names = {folder: "文件夹", name: "文件名", date: "导入日期", score: "个人评分"};
+    if (term.field === "digikam") return (term.group === "exclude" ? "排除 " : "") + "digiKam · " + (term.label || term.value);
+    const names = {folder: "文件夹", name: "文件名", date: "导入日期", score: "评分", digikam_rating: "digiKam 评分"};
     if (term.field in names) return (term.group === "exclude" ? "排除 " : "") + names[term.field] + " " + term.value;
     const yes = term.value === "yes";
     const value = term.field === "favorite" ? (yes ? "已收藏" : "未收藏") : (yes ? "已打标" : "未打标");

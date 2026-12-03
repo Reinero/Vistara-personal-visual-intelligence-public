@@ -82,6 +82,25 @@ def test_frozen_copy_changes_never_generate_other_copy(container, client, source
     assert state["state"] == "FAILED" and state["error"]["code"] == "ASSET_CONTENT_CHANGED"
 
 
+def test_detail_uses_ready_cached_rendition_but_checks_original(container, client, source, monkeypatch):
+    setup(container, client, source)
+    aid = browse(client)["items"][0]["asset_id"]
+    current = nav(client, aid)["current"]
+    if current["renditions"]["fit1600"]["state"] != "READY":
+        prepare(client, current, "fit1600")
+        run_worker(container, once=True)
+    current = nav(client, aid)["current"]
+    expected = media(client, current, "fit1600")
+    assert expected.status_code == 200
+
+    from pvi_core.workflows import navigation
+    monkeypatch.setattr(navigation, "raster_source", lambda *a, **k: pytest.fail("detail decoded its source again"))
+    response = media(client, current, "detail")
+    assert response.status_code == 200 and response.content == expected.content
+    (source / "blue.png").write_bytes(b"changed")
+    assert media(client, current, "detail").status_code == 409
+
+
 def test_backup_manifest3_restores_jobs_but_not_disposable_cache(container, client, source, tmp_path):
     setup(container, client, source)
     aid = browse(client)["items"][0]["asset_id"]

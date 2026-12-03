@@ -1,3 +1,8 @@
+from services.desktop.runtime_controller import RuntimeController, write_profile
+from pathlib import Path
+import httpx
+import socket
+import os
 import hashlib
 import shutil
 import threading
@@ -157,3 +162,126 @@ def test_runtime_epoch_fences_old_task(container, source):
             container.jobs.guard(tx, old["job_id"], old["lease_token"])
     new = container.jobs.claim("new-runtime")
     assert new["lease_token"] != old["lease_token"]
+
+
+@pytest.mark.parametrize("action", ["shutdown", "cancel"])
+def test_desktop_shutdown_and_reopen_during_scan(container, source, tmp_path, monkeypatch, action):
+    Image.new("RGB", (80, 60), "red").save(source / "removed.png")
+    library = register(container, source)
+    assert scan(container, library)["state"] == "SUCCEEDED"
+    (source / "removed.png").unlink()
+    Image.new("RGB", (80, 60), "green").save(source / "new.png")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    settings = container.settings.model_copy(update={"api": container.settings.api.model_copy(update={"port": port})})
+    profile = write_profile(settings, tmp_path / "profile.toml")
+    gate = tmp_path / "first-item-committed"
+    release = tmp_path / "release"
+    # Hold the real worker between durable file commits. Its normal runtime monitor
+    # observes the shutdown request and releases this gate through the stop event.
+    (tmp_path / "sitecustomize.py").write_text(
+        f"""from pathlib import Path
+import time
+from pvi_core.workflows.ingest import LibraryWorkflows
+run = LibraryWorkflows.run
+gate = Path({str(gate)!r})
+release = Path({str(release)!r})
+
+def gated(self, job, stopping):
+    if gate.exists():
+        return run(self, job, stopping)
+    walk = self.assets.walk
+    def paused(root):
+        paths = iter(walk(root))
+        yield next(paths)
+        gate.touch()
+        deadline = time.monotonic() + 15
+        while not release.exists() and not stopping.wait(0.02):
+            if time.monotonic() > deadline:
+                raise RuntimeError("scan test gate timed out")
+        yield from paths
+    self.assets.walk = paused
+    try:
+        return run(self, job, stopping)
+    finally:
+        self.assets.walk = walk
+LibraryWorkflows.run = gated
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(tmp_path), str(Path(__file__).resolve().parents[1]))))
+    controller = RuntimeController()
+
+    def wait_for(check):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if result := check():
+                return result
+            time.sleep(0.05)
+        pytest.fail("timed out waiting for isolated scan")
+
+    def read_job():
+        with container.store.read() as tx:
+            return container.jobs.get(tx, identity)
+
+    def statuses():
+        with container.store.read() as tx:
+            return {
+                Path(path).name: status
+                for path, status in tx.connection.execute(text("SELECT normalized_path,status FROM asset_files"))
+            }
+
+    try:
+        initial = controller.start(profile)
+        session = controller.core_session(settings)
+        base, token = session["origin"], session["token"]
+        ticket = initial["url"].split("#ticket=")[1]
+        with httpx.Client(base_url=base, headers={"Authorization": "Bearer " + token}, trust_env=False) as api:
+            queued = api.post("/api/libraries/scan", json={"library_id": library["library_id"]},
+                              headers={"Idempotency-Key": "scan"})
+            assert queued.status_code == 202, queued.text
+            identity = queued.json()["job_id"]
+            wait_for(gate.exists)
+            assert read_job()["checkpoint"]["processed"] == 1
+            assert set(statuses().values()) == {"AVAILABLE"}
+            if action == "cancel":
+                response = api.post(f"/api/jobs/{identity}/cancel", json={}, headers={"Idempotency-Key": "cancel"})
+                assert response.status_code == 200, response.text
+                release.touch()
+                wait_for(lambda: read_job()["state"] == "CANCELLED")
+            assert api.post("/ui-session", headers={"Origin": base, "Authorization": "Bearer " + ticket}).status_code == 204
+            assert api.post("/api/pvi/shutdown", headers={"Origin": base, "X-PVI-Action": "shutdown"}).status_code == 202
+        assert controller.child.wait(timeout=15) == 0
+        stopped = read_job()
+        assert stopped["state"] == ("RUNNING" if action == "shutdown" else "CANCELLED")
+        assert set(statuses().values()) == {"AVAILABLE"}
+        reopened = controller.start(profile)
+        assert reopened["status"]["epoch"] != initial["status"]["epoch"]
+        if action == "shutdown":
+            wait_for(lambda: read_job()["state"] == "SUCCEEDED")
+            assert read_job()["attempts"] == 2
+            assert read_job()["checkpoint"] == {"processed": 2, "succeeded": 2, "failed": 0, "skipped": 0}
+            assert statuses() == {"blue.png": "AVAILABLE", "new.png": "AVAILABLE", "removed.png": "MISSING"}
+        else:
+            # Let the reopened worker claim a sentinel job to prove it passed
+            # through normal lease recovery while leaving the cancelled job alone.
+            sentinel_source = tmp_path / "sentinel"
+            sentinel_source.mkdir()
+            sentinel_library = register(container, sentinel_source)
+            with container.store.write() as tx:
+                sentinel = container.workflows.queue(tx, sentinel_library["library_id"])["job_id"]
+
+            def sentinel_finished():
+                with container.store.read() as tx:
+                    return container.jobs.get(tx, sentinel)["state"] == "SUCCEEDED"
+
+            wait_for(sentinel_finished)
+            assert read_job()["state"] == "CANCELLED"
+            assert read_job()["attempts"] == 1
+            assert read_job()["checkpoint"] == stopped["checkpoint"]
+            assert set(statuses().values()) == {"AVAILABLE"}
+    finally:
+        release.touch()
+        if controller.child and controller.child.poll() is None:
+            controller.stop(settings)

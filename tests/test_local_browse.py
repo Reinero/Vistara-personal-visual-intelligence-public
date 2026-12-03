@@ -91,6 +91,14 @@ def test_catalog_directory_query_never_walks_and_same_file_binding(container, cl
         "items"
     ][0]
     assert one["relative_path"] == "other/duplicate.png"
+    folders = [{"library": lib["library_id"], "directory": directory} for directory in ("", "other")]
+    union = browse(client, folder_scopes=folders, recursive=False)
+    assert union["total_count"] == 1
+    assert browse(client, folder_scopes=folders[:1], recursive=False, path_text="duplicate.png")["total_count"] == 0
+    assert browse(client, folder_scopes=folders, recursive=False, path_text="duplicate.png")["total_count"] == 1
+    assert client.post("/api/browse/assets", json={
+        "folder_scopes": [{"library": lib["library_id"], "directory": "../other"}]
+    }).status_code == 422
     assert browse(client)["total_count"] == 1
     assert (
         client.get(

@@ -105,7 +105,7 @@ class IngestTagging:
                         exc.code,
                         exc.message,
                         exc.status,
-                        **(exc.details | {"model_fingerprint": member["fingerprint"]}),
+                        **(exc.details | {"model_fingerprint": member["fingerprint"], "model_name": model.get("tagger_id")}),
                     ) from exc
         return devices
 

@@ -113,6 +113,12 @@ def test_home_tag_filters_intersect_person_and_file_properties(dual):
     rule=dict(query_schema_version=3, prediction_scope=scope(), tag_status="has_tags", filter_query="raw_tag:test_shape",
               filters={"people_group":"t0","people_version":api.get("/api/people").json()["version"],"min_width":1})
     assert [a["asset_id"] for a in post(api,"/api/browse/query",rule)["items"]]==[aid]
+    people = {"area": "people", "filters": {}, "filter_query": "raw_tag:test_shape",
+              "prediction_scope": scope(), "label_scope": "PREDICTED"}
+    assert [row["asset_id"] for row in post(api, "/api/browse/gallery-scope", people)["items"]] == [aid]
+    assert post(api, "/api/browse/gallery-scope", people | {"match_assets": [aid]}) == {"assets": [aid]}
+    miss = people | {"filter_query": "raw_tag:blue_sky"}
+    assert post(api, "/api/browse/gallery-scope", miss | {"match_assets": [aid]}) == {"assets": []}
     assert not post(api,"/api/browse/query",rule | {"tag_status":"no_tags"})["items"]
     assert not post(api,"/api/browse/query",rule | {"tag_status":"ready","label_presence":"no_tags"})["items"]
     assert not post(api,"/api/browse/query",rule | {"filters":rule["filters"] | {"min_width":100000}})["items"]

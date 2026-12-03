@@ -361,7 +361,7 @@ index ebb079e..4c5e9a7 100644
 +            return value;
 +        });
 +        const postRequest = measure("visibility", Post.get(parameters.id, {noProgress: true}));
-+        const navigation = measure("adjacent", PostList.getAround(parameters.id, parameters, {noProgress: true}))
++        const navigation = measure("adjacent", preview.neighbors(scope, parameters.id, id => PostList.getAround(id, parameters, {noProgress: true})))
 +            .catch(() => null);
 +        let decoded;
 +        const image = measure("image", postRequest.then(post => {

@@ -75,9 +75,11 @@ def public_job(job):
 
 
 def create_app(container, token: str, *, request_shutdown=None, external_mcp=None):
+    from services.desktop.source_identity import loaded_source_identity
     from services.webui.sessions import BrowserSessions
 
     c = container
+    launch_source = loaded_source_identity()
     ui_sessions = BrowserSessions()
 
     def job_view(job):
@@ -126,9 +128,14 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
     @asynccontextmanager
     async def lifespan(_):
         c.store.check_schema()
+        digikam = c.assets.files.digikam_settings
         try:
+            if digikam is not None:
+                digikam.start_web_decoders()
             yield
         finally:
+            if digikam is not None:
+                digikam.stop_web_decoders()
             psd_preview.close()
             home_reads.close()
 
@@ -256,11 +263,13 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
     from services.api.people import register_people
 
     register_collection_lifecycle(app, c, mutate, token)
+    from services.api.digikam import register_digikam
+    register_digikam(app, c, mutate)
 
     register_people(app, c, mutate)
     from services.api.people_move import register_people_moves
 
-    register_people_moves(app, c, mutate, token)
+    register_people_moves(app, c, token)
 
     from services.api.annotations import register_annotations
 
@@ -307,7 +316,7 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
         return {"status": "ok", "version": "0.1.0"}
 
     from services.api.system_logs import register_system_logs
-    register_system_logs(app, c)
+    register_system_logs(app, c, mutate)
 
     def stopping():
         return request_shutdown is not None and (c.settings.data_dir / "runtime/stop.request").exists()
@@ -324,6 +333,7 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
                 "schema": schema,
                 "worker_online": online,
                 "web_client": "szurubooru",
+                "source": launch_source,
                 "project_entry": "vistara-source-checkpoints-v1",
                 "ui_ticket_version": 1,
                 "stopping": stopping(),
@@ -654,8 +664,11 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
 
     @app.get("/api/assets/{asset_id}")
     def detail(asset_id: str):
+        from pvi_core.assets.adapters.digikam_ratings import source_ratings
+
         with c.store.read() as tx:
             result = c.assets.detail(tx, asset_id)
+            result["digikam_ratings"] = source_ratings(tx, asset_id)
         result.pop("thumbnail_ref", None)
         return result
 
@@ -665,6 +678,7 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
         if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
             # The public thumbnail API promises PNG to existing CLI/MCP consumers.
             import io
+
             from PIL import Image
 
             with Image.open(io.BytesIO(raw)) as image:

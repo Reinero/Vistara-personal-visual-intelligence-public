@@ -64,12 +64,19 @@ def test_people_groups_order_medoid_and_undo(client, container):
     assert edit(data, "stale").status_code == 409
     saved = view("hdb")
     assert saved["faces"] == first["faces"] and saved["groups"][0]["items"] == faces[:2]
+    assert client.get("/api/people/group-names", params={"q": "练"}).json() == {"items": ["演练"]}
+    assert client.get("/api/people/group-names", params={"q": "缺失"}).json() == {"items": []}
     assert view("step-0")["groups"][0] == saved["groups"][0]
     gallery = client.post("/api/browse/assets", json={"group_by": "people"})
     assert gallery.status_code == 200, gallery.text
     grouped = {row["asset_id"]: row["group_label"] for row in gallery.json()["items"]}
     assert grouped[ids[0]] == "演练"
     assert grouped[ids[1]].startswith("候选组 ")
+    for key, expected in (("people_desc", ids), ("people_asc", ids[::-1])):
+        for grouping in ("none", "people"):
+            ordered = client.post("/api/browse/assets", json={"sort_keys": [key], "group_by": grouping})
+            assert ordered.status_code == 200, ordered.text
+            assert [row["asset_id"] for row in ordered.json()["items"]] == expected
     scope = {"area": "people", "group": saved["groups"][0]["key"],
              "filters": {"sort_keys": ["name_desc"], "group_by": "people"}}
     photos = client.post("/api/browse/gallery-scope", json=scope)
@@ -77,6 +84,14 @@ def test_people_groups_order_medoid_and_undo(client, container):
     assert [(row["asset_id"], row["face_count"], row["group_label"]) for row in photos.json()["items"]] == [
         (ids[0], 2, "演练")
     ]
+    filtered = {"area": "people", "filters": {"catalog_clauses": [{"field": "name", "value": ids[1]}]}}
+    photos = client.post("/api/browse/gallery-scope", json=filtered)
+    assert photos.status_code == 200, photos.text
+    assert [row["asset_id"] for row in photos.json()["items"]] == ids[1:]
+    matches = client.post("/api/browse/gallery-scope", json=filtered | {"match_assets": ids})
+    assert matches.json() == {"assets": ids[1:]}
+    film = client.post("/api/browse/gallery-scope", json=filtered | {"anchor": ids[1]})
+    assert film.json()["filmstrip"] == ids[1:]
     film = client.post("/api/browse/gallery-scope", json=scope | {"anchor": ids[0]})
     assert film.json()["filmstrip"] == ids[:1]
     detail = client.get("/api/people/asset/" + ids[0]).json()
@@ -91,7 +106,51 @@ def test_people_groups_order_medoid_and_undo(client, container):
     assert around["filmstrip"] == ids[:1]
     rec = client.get("/api/people", params={"face": faces[-1]}).json()["choices"]
     assert rec[0]["closest"] == faces[1] and rec[0]["key"] == saved["groups"][0]["key"]
-    assert edit(dict(action="undo", version=saved["version"]), "undo").status_code == 200
+    candidate = next(g for g in saved["groups"] if not g["saved"])
+    merged = dict(action="merge-group", version=saved["version"], group=candidate["key"],
+                  target_group=saved["groups"][0]["key"], mode="hdb")
+    assert edit(merged, "merge-group").status_code == 200
+    assert edit(merged, "stale-merge-group").status_code == 409
+    joined = view("hdb")
+    assert joined["groups"][0]["key"] == merged["target_group"]
+    assert joined["groups"][0]["name"] == "演练" and joined["groups"][0]["items"] == faces
+    assert edit(dict(action="undo", version=joined["version"]), "undo-merge").status_code == 200
+    undone = view("hdb")
+    assert undone["groups"] == saved["groups"]
+    selection = {"version": undone["version"], "assets": ids, "mode": "hdb"}
+    preview = client.post("/api/people/organize-photos/preview", json=selection)
+    assert preview.json() == {"ambiguous": [{"asset": ids[0], "faces": faces[:2]}]}
+    route = "/api/people/organize-photos"
+    assert client.post(route, json=selection | {"name": "批量组"},
+                       headers={"Idempotency-Key": "ambiguous"}).status_code == 422
+    result = client.post(route, json=selection | {"name": "批量组", "choices": {ids[0]: faces[0]}},
+                         headers={"Idempotency-Key": "photo-group"})
+    assert result.status_code == 200, result.text
+    photo_groups = view("hdb")
+    assert {g["name"]: g["items"] for g in photo_groups["groups"] if g["saved"]} == {
+        "演练": [faces[1]], "批量组": [faces[0], faces[2]],
+    }
+    batch = next(g for g in photo_groups["groups"] if g["name"] == "批量组")
+    remove = f"{route}/remove"
+    body = {"version": photo_groups["version"], "assets": ids[:1], "group": batch["key"]}
+    single = client.post(remove, json=body, headers={"Idempotency-Key": "remove-one"})
+    assert single.status_code == 200, single.text
+    assert (single.json()["removed_photos"], single.json()["removed_faces"]) == (1, 1)
+    assert client.post(remove, json=body, headers={"Idempotency-Key": "remove-one"}).json() == single.json()
+    after_remove = view("hdb")
+    assert {g["name"]: g["items"] for g in after_remove["groups"] if g["saved"]} == {
+        "演练": [faces[1]], "批量组": [faces[2]],
+    }
+    assert edit(dict(action="undo", version=after_remove["version"]), "undo-single-remove").status_code == 200
+    multi = client.post(remove, json=body | {"version": view("hdb")["version"], "assets": ids},
+                        headers={"Idempotency-Key": "remove-batch"})
+    assert multi.status_code == 200, multi.text
+    assert (multi.json()["removed_photos"], multi.json()["removed_faces"]) == (2, 2)
+    after_remove = view("hdb")
+    assert [g["items"] for g in after_remove["groups"] if g["saved"]] == [[faces[1]]]
+    assert edit(dict(action="undo", version=after_remove["version"]), "undo-batch-remove").status_code == 200
+    assert edit(dict(action="undo", version=view("hdb")["version"]), "undo-photos").status_code == 200
+    assert edit(dict(action="undo", version=view("hdb")["version"]), "undo").status_code == 200
     assert all(not g["saved"] for g in view("hdb")["groups"])
     with container.store.write() as tx:
         tx.connection.execute(text("UPDATE libraries SET enabled=0"))

@@ -8,7 +8,8 @@ from pathlib import Path
 
 from sqlalchemy import text
 
-from pvi_core.kernel.tag_types import checksum
+from pvi_core.kernel.people_move_reservation import pending_move, require_unreserved_libraries
+from pvi_core.kernel.tag_types import checksum, require
 from pvi_core.kernel.types import PVIError, now, uid
 from pvi_core.people.retirement import remove_observations
 from pvi_core.platform.file_safety import directory_guard, has_link
@@ -171,6 +172,10 @@ def plan_missing(c, tx, library_id):
 
 
 def apply_missing(c, tx, library_id, expected):
+    if library_id == "all":
+        require(not pending_move(tx), "PEOPLE_MOVE_BUSY", "请等待人物文件移动或恢复完成后再清理。")
+    else:
+        require_unreserved_libraries(tx, (library_id,))
     view, stamp, files, assets, planned = plan_missing(c, tx, library_id)
     if stamp != expected:
         raise PVIError("COLLECTION_PREVIEW_STALE", "文件或清理范围已变化，请重新预览。", 409)

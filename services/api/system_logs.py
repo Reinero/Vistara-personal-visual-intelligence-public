@@ -2,12 +2,21 @@
 
 import json
 from typing import Literal
+from uuid import UUID
 
-from fastapi import Query
+from fastapi import Query, Request
 from sqlalchemy import text
 
+from pvi_core.jobs.adapters.repository import QUEUE_PRIORITY
+from pvi_core.jobs.ingest_failures import FailureGroup
 from pvi_core.jobs.public import COLLECTION_FOLLOWUP
+from pvi_core.kernel.tag_types import require
+from pvi_core.workflows.collection_automation import retry_tag_followup, tag_preflight_failed
 from pvi_core.workflows.collection_missing_cleanup import ACTION as MISSING_CLEANUP
+from pvi_core.workflows.tag_publication_pending import matches_pointer, pending_asset_count, read_pending
+from services.api.collection_failures import (
+    EXPECTED_IMPORT_SKIP, UNRESOLVED_IMPORT_ITEM, failure_file, failure_groups, import_issue_counts, list_failures,
+)
 
 REASONS = {
     "PIXEL_LIMIT_EXCEEDED": "图片像素超过本项目的入库上限，请检查图像尺寸或项目限额。",
@@ -20,6 +29,7 @@ REASONS = {
     "PATH_OUTSIDE_LIBRARY": "文件已不在登记目录中，请检查移动、重命名或链接。",
     "DISK_FULL": "磁盘余量不足，请释放空间后继续。",
     "TASK_FAILED": "后台步骤未完成，请查看错误码和关联任务。",
+    "MODEL_PROCESS_UNAVAILABLE": "本次打标的模型环境检查未通过。",
     "SOURCE_SET_NOT_ACTIVE": "当前未启用标签预测模型，无法为入库图片自动打标。",
     "PEOPLE_RUNTIME_UNAVAILABLE": "本机人脸扫描运行环境不可用。",
     "SOURCE_PUBLICATION_CAPACITY_EXCEEDED": "标签索引更新所需资源不足，请释放资源后重试。",
@@ -31,6 +41,10 @@ REASONS = {
 }
 ACTIONS = {
     "workflows.library_ingest": "扫描入库",
+    "assets.thumbnail_compaction": "压缩缩略图",
+    "assets.digikam_thumbnail_reuse": "复用已有 digiKam 缩略图",
+    "workflows.digikam_import": "导入 digiKam 合集清单和标签",
+    "workflows.collection_remove": "移除合集",
     COLLECTION_FOLLOWUP: "安排入库后的自动处理",
     "workflows.scoped_ingest": "按范围入库",
     "workflows.tags.predict": "模型打标",
@@ -74,6 +88,7 @@ STATES = {
     "PAUSED": "已暂停",
 }
 STAGES = {
+    "REMOVE": "复核移除范围并清理合集", "FOLLOWUP": "安排合集后续任务",
     "SCAN": "读取并登记图片",
     "SCOPE_PREPARE": "核对文件和扫描范围",
     "VERIFY": "核对扫描输入和模型环境",
@@ -83,6 +98,11 @@ STAGES = {
     "BUILD": "逐批整理标签和索引数据",
     "VERIFY_INDEX": "校验已整理结果并生成查询索引",
     "PROJECTION": "整理标签和搜索索引",
+    "DIGIKAM_LOOKUP": "读取图库登记", "DIGIKAM_MATCH": "匹配 digiKam 扫描清单",
+    "DIGIKAM_METADATA": "核对标签、评分和说明",
+    "PEOPLE_SELECT": "核对所选图片", "PEOPLE_PREPARE": "校验并准备原图",
+    "PEOPLE_DETECT": "检测人脸并提取特征", "PEOPLE_CLUSTER": "计算人物聚类",
+    "PEOPLE_COMMIT": "写入人物结果",
     "PEOPLE": "扫描和整理人脸",
     "RENDITION": "生成适屏预览",
     "FREEZE": "核对并保存图片选区",
@@ -95,6 +115,8 @@ DEFAULT_STAGE = {
     "workflows.library_ingest": "SCAN", "workflows.scoped_ingest": "SCAN",
     "workflows.tags.predict": "VERIFY", "workflows.tags.legacy_import": "IMPORT",
     "workflows.tags.source_set_build": "PROJECTION", "workflows.tags.project": "PROJECTION",
+    "workflows.digikam_import": "DIGIKAM_LOOKUP", "workflows.collection_remove": "REMOVE",
+    "workflows.collection_followup": "FOLLOWUP",
     "people.scan": "PEOPLE", "assets.scope_prepare": "SCOPE_PREPARE",
     "assets.rendition_prepare": "RENDITION", "assets.selection_prepare": "FREEZE",
     "assets.member_selection_prepare": "FREEZE", "assets.organization_batch": "ORGANIZE",
@@ -103,9 +125,16 @@ DEFAULT_STAGE = {
 SOURCE_BUILD = "workflows.tags.source_set_build"
 TAG_INDEX_KINDS = {SOURCE_BUILD, "workflows.tags.project"}
 COUNTS = (
+    ("prepared", "已准备"), ("prepared_bytes", "已准备字节"), ("file_bytes", "当前文件已读字节"), ("scanned", "已检测"), ("selected", "已选择"),
     ("discovered", "已发现"), ("succeeded", "成功"), ("failed", "失败"), ("reused", "复用"),
     ("skipped", "跳过"), ("new", "新增"), ("faces", "人脸"), ("chunks", "已整理批次"),
     ("missing", "标记缺失"), ("tags_queued", "已安排标签预测"), ("people_queued", "已安排人脸扫描"),
+    ("matched", "已切换"), ("unmatched", "保留本地"), ("external_skipped", "跳过外部缩略图"),
+    ("converted", "已压缩"),
+    ("imported_tags", "标签关联"), ("changed", "待核验"),
+    ("imported_ratings", "digiKam 评分"), ("verified_aliases", "内容核验后关联"),
+    ("imported_comments", "digiKam 说明与标题"),
+    ("recorded_unreadable", "已有失败记录"), ("other_recorded", "其他已有登记"),
 )
 ACTIVE_LIMIT = 24
 MODULES = {
@@ -114,7 +143,7 @@ MODULES = {
 }
 FILTERS = """
   CASE
-    WHEN action in ('workflows.library_ingest','workflows.scoped_ingest','workflows.collection_followup') OR action LIKE 'collection%' OR action LIKE 'ingest%' OR action LIKE 'libraries.%' THEN 'library'
+    WHEN action in ('workflows.library_ingest','workflows.scoped_ingest','workflows.collection_followup','workflows.collection_remove','assets.thumbnail_compaction') OR action LIKE 'collection%' OR action LIKE 'ingest%' OR action LIKE 'libraries.%' THEN 'library'
     WHEN action LIKE 'workflows.tags.%' OR action LIKE 'tags.%' OR action LIKE 'tagger.%' OR action='workflows.rebuild_visual' THEN 'tags'
     WHEN action LIKE 'people.%' THEN 'people'
     WHEN action LIKE 'asset%' OR action LIKE 'organization%' THEN 'assets'
@@ -147,52 +176,139 @@ def _work_summary(action, state, data, *, source_batches=None, people_total=None
         stage = data.get("stage")
         phase = STAGES.get(stage if isinstance(stage, str) else DEFAULT_STAGE.get(action), "正在处理")
     done, total = _count(data.get("processed")), _count(data.get("total"))
+    if action == "assets.thumbnail_compaction":
+        done = _count(data.get("checked"))
+    if action == "assets.digikam_thumbnail_reuse" and state == "RUNNING":
+        phase = "匹配已有图片并验证外部缩略图"
     if action == "people.scan":
         done, total = _count(data.get("scanned")), _count(people_total)
+        if isinstance(data.get("stage"), str) and data["stage"].startswith("PEOPLE_"):
+            total = max(0, data.get("selected", 0) - data.get("reused", 0))
+            if data["stage"] == "PEOPLE_SELECT":
+                done = data.get("checked", 0)
+            elif data["stage"] == "PEOPLE_PREPARE":
+                done = data.get("prepared", 0)
+            elif state == "RUNNING" and data["stage"] != "PEOPLE_DETECT":
+                done = None
     elif action in {"workflows.library_ingest", "workflows.scoped_ingest"} and done is None:
         parts = [_count(data.get(name)) for name in ("succeeded", "failed", "skipped")]
         if any(part is not None for part in parts):
             done = sum(part or 0 for part in parts)
+    if action == "workflows.tags.predict" and data.get("stage") == "BUILD":
+        predicted = data.get("prediction_progress")
+        if phase is not None and total:
+            phase = f"{phase}（索引 {done or 0}/{total}）"
+        if isinstance(predicted, dict):
+            data = {**data, **predicted}
+            done, total = _count(predicted.get("processed")), _count(predicted.get("total"))
+        else:
+            done, total = None, None
+    if data.get("legacy_automatic_continued") and phase is not None:
+        phase += " · 已接续旧自动任务"
+    automatic_index = action == SOURCE_BUILD and "rebuilt_chunks_this_run" in data
+    if automatic_index:
+        done, total = None, None
+        if state == "RUNNING" and data.get("stage") in {"BUILD", "VERIFY_INDEX"}:
+            phase = ("校验本轮索引变化" if data["stage"] == "VERIFY_INDEX" else "按块更新标签搜索索引")
     counts = [{"label": label, "value": value}
               for key, label in COUNTS
+              if not (automatic_index and key == "chunks")
+              if not (action == "assets.scope_prepare" and key == "reused")
               if (value := _count(data.get(key))) is not None and (value or key not in {"failed", "skipped"})]
+    if action == "assets.scope_prepare":
+        checked, skipped = _count(data.get("hashed")), _count(data.get("excluded"))
+        if checked is not None and skipped is not None:
+            done = checked + skipped
+        for key, label in (("enumerated", "已发现"), ("hashed", "已核验"), ("excluded", "已跳过"),
+                           ("reused", "复用哈希"), ("originals_read", "实读原图"), ("read_bytes", "实读字节")):
+            if (value := _count(data.get(key))) is not None:
+                counts.append({"label": label, "value": value})
     if source_batches and "chunks" not in data:
         counts.append({"label": "已整理批次", "value": source_batches})
+    if action == SOURCE_BUILD:
+        for key, label in (
+            ("coverage_assets", "索引覆盖图片"),
+            ("prediction_artifacts_checked", "本轮核验预测工件"),
+            ("rebuilt_chunks_this_run", "本轮构建块"),
+            ("certified_reused_chunks", "本轮复用已校验块"),
+            ("directory_reused_chunks", "本轮未重新读取的索引块"),
+        ):
+            if (value := _count(data.get(key))) is not None:
+                counts.append({"label": label, "value": value})
     progress = None if done is None else {
         "done": done, "total": total if total and total >= done else None,
         "unit": "张" if action in TAG_INDEX_KINDS | {
             "people.scan", "workflows.tags.predict", "workflows.tags.legacy_import",
-        } else "项",
+            "assets.digikam_thumbnail_reuse", "assets.thumbnail_compaction",
+        } else "个文件" if action == "assets.scope_prepare" else "项",
     }
     outcome = None
+    if (action == "assets.thumbnail_compaction" and state == "SUCCEEDED"
+            and done == 0 and _count(data.get("external_skipped"))):
+        outcome = "已排除 digiKam 缩略图，本批无需压缩。"
     if action in TAG_INDEX_KINDS:
         if data.get("search_updated") is True and state == "SUCCEEDED":
             outcome = "本次更新已发布，搜索可使用新索引。"
         elif state in {"QUEUED", "RUNNING"}:
             outcome = "发布完成后，新索引才会用于搜索。"
+        scope_reason = data.get("index_scope_reason")
+        reason = {
+            "SMALL_SCOPE": "本轮范围较小，直接构建索引块。",
+            "NO_VERIFIED_BASE": "本轮缺少可验证的旧索引，重新构建本次发布范围。",
+            "NO_MATCHING_INPUT": "本轮输入、范围或规则发生变化，没有匹配的旧索引块。",
+        }.get(scope_reason) if isinstance(scope_reason, str) else None
+        if reason:
+            outcome = f"{outcome} {reason}" if outcome else reason
     elif action in {"workflows.tags.predict", "workflows.tags.legacy_import"} and state in {"SUCCEEDED", "PARTIAL"}:
         outcome = ("本次任务已更新标签搜索索引。" if data.get("search_updated") is True
                    else "预测记录已处理，搜索结果以已发布的标签索引为准。")
+        if "publication_target_revision" in data:
+            outcome = "本批预测已保存。搜索进度见标签索引状态。"
     if cleanup_index:
         outcome = ("已发布清理后的搜索索引。模型推理任务为 0。"
                    if state == "SUCCEEDED" else "仅更新搜索索引。模型推理任务为 0。")
     return {"phase": phase, "progress": progress, "counts": counts, "outcome": outcome}
 
 
-def register_system_logs(app, container):
+def register_system_logs(app, container, mutate):
+    def failed_ingest(tx, identity):
+        job = container.jobs.get(tx, str(identity))
+        require(job["kind"] == "workflows.library_ingest" and job["library_id"]
+                and job["state"] in {"FAILED", "PARTIAL", "CANCELLED"},
+                "INGEST_FAILURES_UNAVAILABLE", "此任务没有可查看的入库失败明细。", 404)
+        return job
+
+    @app.get("/api/system/logs/jobs/{identity}/failures")
+    def ingest_failures(identity: UUID, group: FailureGroup, after: str = Query("", max_length=32768),
+                        limit: int = Query(50, ge=1, le=100)):
+        with container.store.read() as tx:
+            job = failed_ingest(tx, identity)
+            root = container.assets.library(tx, job["library_id"])["root"]
+            return list_failures(container, tx, job, root, group, after, limit)
+
+    @app.get("/api/system/logs/jobs/{identity}/failure-file")
+    def ingest_failure_file(identity: UUID, key: str = Query(..., min_length=1, max_length=32768)):
+        with container.store.read() as tx:
+            return failure_file(container, tx, failed_ingest(tx, identity), key)
+
+    @app.post("/api/system/logs/jobs/{identity}/retry-tags")
+    def retry_tags(identity: UUID, request: Request):
+        return mutate(request, lambda tx: (202, retry_tag_followup(container, tx, str(identity))))
+
     @app.get("/api/system/activity")
     def activity():
         with container.store.read() as tx:
             db = tx.connection
+            next_ready = container.jobs.next_ready(tx)
             totals = {row.state: row.amount for row in db.execute(text("""
                 SELECT CASE WHEN j.state='QUEUED' AND h.name IS NOT NULL THEN 'PAUSED' ELSE j.state END AS state,
                        COUNT(*) AS amount
                 FROM jobs j LEFT JOIN app_state h ON h.name='tag-scan-held:'||j.job_id
                 WHERE j.state IN ('QUEUED','RUNNING') GROUP BY 1
             """))}
-            rows = db.execute(text("""
+            rows = db.execute(text(f"""
                 WITH selected AS (
-                    SELECT j.job_id,j.kind,
+                    SELECT j.job_id,j.kind,{QUEUE_PRIORITY} AS priority,
                            CASE WHEN j.state='QUEUED' AND h.name IS NOT NULL THEN 'PAUSED' ELSE j.state END AS live_state,
                            j.created_at,j.updated_at,j.checkpoint_json,
                            COALESCE(j.library_id,json_extract(j.payload_json,'$.library_id'),
@@ -203,40 +319,68 @@ def register_system_logs(app, container):
                                 THEN json_array_length(j.payload_json,'$.assets') END AS people_total
                     FROM jobs j LEFT JOIN app_state h ON h.name='tag-scan-held:'||j.job_id
                     WHERE j.state IN ('QUEUED','RUNNING')
-                    ORDER BY j.state='RUNNING' DESC, h.name IS NOT NULL, j.created_at,j.job_id LIMIT :limit
+                    ORDER BY j.state='RUNNING' DESC, h.name IS NOT NULL,
+                             j.job_id IS :next_ready DESC, priority, j.created_at,j.job_id LIMIT :limit
                 )
-                SELECT s.*, l.display_name AS collection,
+                SELECT s.*, l.display_name AS collection, m.tagger_id AS model,
                        CASE WHEN s.kind IN ('workflows.tags.source_set_build','workflows.tags.predict') THEN
                            (SELECT MAX(p.count) FROM tag_source_builds b JOIN tag_source_progress p USING(build_id)
                             WHERE b.job_id=s.job_id)
                        END AS source_batches
                 FROM selected s LEFT JOIN libraries l USING(library_id)
-                ORDER BY s.live_state='RUNNING' DESC, s.live_state='PAUSED', s.created_at,s.job_id
-            """), {"limit": ACTIVE_LIMIT}).mappings().all()
-            projection = db.execute(text("""
-                SELECT p.created_at FROM tag_projections p
+                LEFT JOIN tag_prediction_runs r ON s.kind='workflows.tags.predict'
+                    AND r.run_id=(SELECT json_extract(payload_json,'$.run_id') FROM jobs WHERE job_id=s.job_id)
+                LEFT JOIN tag_prediction_profiles p USING(profile_id)
+                LEFT JOIN tagger_manifests m USING(fingerprint)
+                ORDER BY s.live_state='RUNNING' DESC, s.live_state='PAUSED',
+                         s.job_id IS :next_ready DESC, s.priority, s.created_at,s.job_id
+            """), {"limit": ACTIVE_LIMIT, "next_ready": next_ready}).mappings().all()
+            head = db.execute(text("""
+                SELECT p.created_at,p.prediction_revision,
+                       json_extract(p.data_json,'$.coverage.any_source_ready') AS searchable_assets
+                FROM tag_projections p
                 WHERE p.projection_id=COALESCE(
                     (SELECT projection_id FROM tag_source_active WHERE singleton=1),
                     (SELECT projection_id FROM tag_active WHERE singleton=1))
-            """)).scalar()
+            """)).first()
+            pending = read_pending(tx)
+            pending_index = None
+            if (pending and matches_pointer(pending, container.tags.sources.pointer(tx))
+                    and (head is None or head.prediction_revision < pending["revision"])):
+                last = pending.get("publication_job_id")
+                last_state = db.execute(text("SELECT state FROM jobs WHERE job_id=:id"), {"id": last}).scalar()
+                pending_index = {
+                    "changes": pending["count"],
+                    "state": last_state if last_state in {"QUEUED", "RUNNING", "FAILED", "CANCELLED"} else "WAITING",
+                }
+                if (asset_count := pending_asset_count(tx, pending)) is not None:
+                    pending_index["assets"] = asset_count
         items = [{
             "id": row["job_id"], "action": row["kind"],
             "title": ("清理标签后的索引更新" if row["cleanup_index"] else
                       "自动同步合集" if row["automatic_sync"] else ACTIONS.get(row["kind"], "后台任务")),
             "state": row["live_state"],
-            "status": STATES[row["live_state"]], "collection": row["collection"],
+            "status": STATES[row["live_state"]], "collection": row["collection"], "model": row["model"],
             "created_at": row["created_at"], "updated_at": row["updated_at"],
+            "next_ready": row["job_id"] == next_ready,
+            "queue_reason": ({-1: "自动发布优先，让已保存的标签尽快可搜",
+                              1: "匹配已有缩略图后再压缩本地缓存", 2: "缩略图压缩在其他就绪任务之后执行"}
+                             .get(row["priority"]) if row["live_state"] == "QUEUED" else None),
             **_work_summary(row["kind"], row["live_state"], _checkpoint(row["checkpoint_json"]),
                             source_batches=row["source_batches"], people_total=row["people_total"],
                             cleanup_index=row["cleanup_index"]),
         } for row in rows]
         return {"items": items, "totals": totals, "worker_online": container.store.worker_online(),
-                "tag_index": {"published_at": projection}}
+                "tag_index": {
+                    "published_at": head.created_at if head else None,
+                    "searchable_assets": _count(head.searchable_assets) if head else None,
+                    "pending": pending_index,
+                }}
 
     @app.get("/api/system/logs")
     def logs(
         module: Literal["all", "library", "tags", "people", "assets", "albums", "evaluation", "system"] = "all",
-        level: Literal["all", "INFO", "WARNING", "ERROR"] = "all",
+        level: Literal["all", "INFO", "WARNING", "ERROR", "RESOLVED"] = "all",
         before: str | None = Query(default=None, max_length=200),
         limit: int = Query(default=40, ge=1, le=100),
         q: str = Query(default="", max_length=120),
@@ -273,9 +417,22 @@ def register_system_logs(app, container):
                         SELECT 1 FROM audit_events a WHERE a.entity_id=j.job_id AND a.kind='worker.state'
                     )
                 ),
-                classified AS (SELECT *, at||'|'||key AS cursor, """ + FILTERS + """ AS module FROM events)
-                SELECT * FROM classified
-                WHERE (:module='all' OR module=:module) AND (:level='all' OR severity=:level)
+                classified AS (SELECT *, at||'|'||key AS cursor, """ + FILTERS + """ AS module FROM events),
+                resolution AS (
+                    SELECT *, CASE WHEN action='workflows.library_ingest' AND status IN ('FAILED','PARTIAL')
+                       AND (status='PARTIAL' OR error_code IS NULL)
+                       AND EXISTS (SELECT 1 FROM job_items i WHERE i.job_id=entity_id
+                                   AND i.state IN ('FAILED','SKIPPED'))
+                       AND NOT EXISTS (SELECT 1 FROM job_items i WHERE i.job_id=entity_id
+                                   AND i.state IN ('FAILED','SKIPPED')
+                                   AND NOT """ + EXPECTED_IMPORT_SKIP + """
+                                   AND """ + UNRESOLVED_IMPORT_ITEM + """)
+                       THEN 1 ELSE 0 END AS resolved FROM classified
+                )
+                SELECT * FROM resolution
+                WHERE (:module='all' OR module=:module)
+                  AND (:level='all' OR (:level='RESOLVED' AND resolved)
+                       OR CASE WHEN resolved THEN 'INFO' ELSE severity END=:level)
                   AND (:before IS NULL OR cursor<:before)
                   AND (:keyword='' OR instr(lower(coalesce(action,'')),:keyword)>0
                        OR instr(lower(coalesce(entity_id,'')),:keyword)>0
@@ -290,39 +447,108 @@ def register_system_logs(app, container):
                    "reasons": json.dumps(reason_codes), "cleanup": MISSING_CLEANUP}).mappings().all()
             job_ids = json.dumps(list({row["entity_id"] for row in rows[:limit]}))
             jobs = {row.job_id: row for row in tx.connection.execute(text("""
-                SELECT j.job_id,j.state,j.checkpoint_json,l.display_name AS collection,
+                SELECT j.job_id,j.state,j.checkpoint_json,j.error_json,l.display_name AS collection,
+                       CASE WHEN j.state='RUNNING' THEN (
+                           SELECT 'a:'||printf('%020d',a.event_seq) FROM audit_events a
+                           WHERE a.entity_id=j.job_id AND a.local_user_id=:user AND a.kind='worker.state'
+                             AND json_extract(a.data_json,'$.state')='RUNNING'
+                           ORDER BY a.event_seq DESC LIMIT 1
+                       ) END AS running_event,
+                       CASE WHEN j.kind='people.scan' AND json_valid(j.payload_json)
+                            THEN json_array_length(j.payload_json,'$.assets') END AS people_total,
+                       CASE WHEN j.kind IN ('workflows.tags.source_set_build','workflows.tags.predict') THEN
+                           (SELECT MAX(p.count) FROM tag_source_builds b JOIN tag_source_progress p USING(build_id)
+                            WHERE b.job_id=j.job_id)
+                       END AS source_batches,
+                       CASE WHEN j.kind=:followup THEN
+                           (SELECT child.job_id FROM jobs child WHERE child.retry_of=j.job_id AND child.kind=:followup
+                            ORDER BY child.rowid DESC LIMIT 1)
+                       END AS tag_retry_job,
+                       json_extract(j.payload_json,'$.auto_tags') AS auto_tags,
                        json_type(j.payload_json,'$.changes')='object' AS automatic_sync,
                        json_extract(j.payload_json,'$.purpose')='collection_tag_cleanup' AS cleanup_index
                 FROM jobs j LEFT JOIN libraries l ON l.library_id=COALESCE(
                     j.library_id,json_extract(j.payload_json,'$.library_id'),json_extract(j.payload_json,'$.auto_library_id'))
                 WHERE j.job_id IN (SELECT value FROM json_each(:ids))
-            """), {"ids": job_ids})}
+            """), {"ids": job_ids, "followup": COLLECTION_FOLLOWUP,
+                   "user": container.store.local_user(tx)})}
             items = []
             for r in rows[:limit]:
                 errors = []
-                if r["status"] in {"FAILED", "PARTIAL"}:
+                ingress = {}
+                if r["status"] in {"FAILED", "PARTIAL"} and not r["resolved"]:
+                    current_only = (" AND " + UNRESOLVED_IMPORT_ITEM
+                                    if r["action"] == "workflows.library_ingest" else "")
                     failures = tx.connection.execute(text(
-                        "SELECT coalesce(error_code,'TASK_FAILED'),count(*) FROM job_items "
-                        "WHERE job_id=:id AND state='FAILED' GROUP BY error_code ORDER BY count(*) DESC LIMIT 8"
+                        "SELECT coalesce(error_code,'TASK_FAILED'),count(*) FROM job_items i "
+                        "WHERE job_id=:id AND state='FAILED'" + current_only +
+                        " GROUP BY error_code ORDER BY count(*) DESC"
                     ), {"id": r["entity_id"]}).all()
                     errors = [{"code": code, "count": count, "message": REASONS.get(code, "请查看关联任务和错误码。")}
-                              for code, count in failures]
-                if not errors and r["error_code"]:
+                              for code, count in failures[:8]]
+                    if failures and r["action"] == "workflows.library_ingest":
+                        ingress["ingest_failures"] = {
+                            "total": sum(count for _, count in failures),
+                            "groups": failure_groups(dict(failures)),
+                        }
+                if not errors and r["error_code"] and not r["resolved"]:
                     code = r["error_code"]
                     errors = [{"code": code, "message": REASONS.get(code, "请查看关联任务和错误码。")}]
                 job = jobs.get(r["entity_id"])
+                if job and r["action"] == "assets.scope_prepare" and r["error_code"] == "SCOPE_LIMIT_EXCEEDED":
+                    message = _checkpoint(job.error_json).get("message")
+                    if not message or message == "自动标签输入或状态不符合要求":
+                        message = "扫描范围超限。此历史任务未记录触发的具体上限。"
+                    errors = [{"code": r["error_code"], "message": message}]
+                if job and r["action"] == COLLECTION_FOLLOWUP and r["status"] == job.state:
+                    error = _checkpoint(job.error_json)
+                    if job.state in {"FAILED", "PARTIAL"} and job.auto_tags and tag_preflight_failed(error):
+                        ingress["tag_preflight"] = {
+                            "model": error.get("model_name") or error.get("model_fingerprint"),
+                            "timed_out": (error.get("reason_code") == "MODEL_CHECK_TIMEOUT"
+                                          or error.get("message") == "模型环境检查超时，请重试。"),
+                            "retry_job_id": job.tag_retry_job,
+                        }
                 action = ACTIONS.get(r["action"], "后台任务" if job else MODULES[r["module"]] + "操作")
                 if job and job.cleanup_index:
                     action = "清理标签后的索引更新"
                 elif job and job.automatic_sync:
                     action = "自动同步合集"
-                status = "已被替代" if r["error_code"] == "SUPERSEDED" else STATES.get(r["status"])
+                status = ("后来已入库" if r["resolved"] else
+                          "已被替代" if r["error_code"] == "SUPERSEDED" else STATES.get(r["status"]))
                 title = f"{action} · {status}" if status else action
+                live = (job and job.state == r["status"] == "RUNNING"
+                        and r["key"] == (job.running_event or "j:" + job.job_id))
                 work = _work_summary(r["action"], r["status"], _checkpoint(job.checkpoint_json),
+                                     people_total=job.people_total, source_batches=job.source_batches,
                                      cleanup_index=job.cleanup_index) if (
-                    job and ((r["status"] == job.state and job.state in {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"})
-                             or job.cleanup_index)
+                    live or (job and ((r["status"] == job.state
+                                       and job.state in {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"})
+                                      or job.cleanup_index))
                 ) else {}
+                if live:
+                    work["state"] = "RUNNING"
+                if r["action"] == "workflows.library_ingest" and r["status"] in {"FAILED", "PARTIAL"}:
+                    remaining = import_issue_counts(tx, r["entity_id"])
+                    if r["resolved"]:
+                        work = {"outcome": "后来已入库，原失败和跳过事项已解决。"}
+                    if work or remaining["resolved"]:
+                        counts = [value for value in work.get("counts", [])
+                                  if value["label"] not in {"失败", "跳过"}]
+                        for key, label in (("failed", "未解决失败"), ("skipped", "未解决跳过"),
+                                           ("resolved", "已解决"), ("ignored", "非导入格式")):
+                            if remaining[key]:
+                                counts.append({"label": label, "value": remaining[key]})
+                        retry_scope = (container.jobs.retry_scope(tx, container.jobs.get(tx, r["entity_id"]))
+                                       if keyword and r["entity_id"].startswith(keyword) else None)
+                        if retry_scope is not None:
+                            counts.append({"label": "当前可重试", "value": len(retry_scope["keys"])})
+                            counts.extend({"label": label, "value": n} for label,n in retry_scope["blocked"].items())
+                        work["counts"] = counts
+                    if remaining["resolved"]:
+                        ingress["import_resolution"] = (
+                            "RESOLVED" if r["resolved"] else "PARTIALLY_RESOLVED"
+                        )
                 cleanup = _checkpoint(r["cleanup"])
                 collection = job.collection if job else cleanup.get("collection")
                 if r["action"] == "tags.collection_cleanup":
@@ -348,7 +574,8 @@ def register_system_logs(app, container):
                                       if result["pending_cache_files"] else ""),
                         "released_bytes": result["released_bytes"],
                     }
-                items.append({"key": r["key"], "at": r["at"], "module": r["module"], "level": r["severity"], "title": title,
+                items.append({"key": r["key"], "at": r["at"], "module": r["module"],
+                              "level": "INFO" if r["resolved"] else r["severity"], "title": title,
                               "action": r["action"], "id": r["entity_id"], "errors": errors,
-                              "collection": collection, **work})
+                              "collection": collection, **work, **ingress})
         return {"items": items, "modules": MODULES, "next": rows[limit-1]["cursor"] if len(rows)>limit else None}

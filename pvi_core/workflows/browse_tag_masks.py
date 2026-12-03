@@ -16,6 +16,7 @@ from pvi_core.taxonomy.candidate_counts import CandidateCounts
 from pvi_core.taxonomy.compact_masks import CompactMasks
 from pvi_core.taxonomy.multi_source_query import prepare
 from pvi_core.taxonomy.tag_index_storage import read_postings, reference
+from pvi_core.workflows.browse_tag_segments import SegmentedPostings, SegmentMasks
 
 MAX_SORT_POSTINGS = 4_000_000
 
@@ -28,7 +29,7 @@ _LOCK = Lock()
 
 
 class PublishedMasks:
-    def __init__(self, projection, packed=None):
+    def __init__(self, projection, packed=None, *, segments=None, integrity=None):
         data = projection["data"]
         sources = list(data["source_views"])
         prediction = {"support": "ANY"}
@@ -38,6 +39,9 @@ class PublishedMasks:
         self._label_lock = Lock()
         self._order_lock = Lock()
         self._label_order = None
+        if segments is not None:
+            segments.assemble(self, projection["asset_segments"], projection["asset_count"], integrity)
+            return
         if packed is not None:
             self.positions, self.base, self.observed = read_postings(
                 packed, projection["projection_id"], self.view, projection["asset_count"]
@@ -124,16 +128,19 @@ class PublishedMasks:
             return self._label_order[1]
 
     def _build_label_order(self, ids):
-        lanes = {sid: source["raw"].entries for sid, source in
+        lanes = {sid: source["raw"] for sid, source in
                  zip(self.view["source_views"], self.base.sources, strict=True)}
         by_label = defaultdict(list)
         total = 0
         for sid in ids:
-            for label, postings in lanes[sid].items():
+            lane = lanes[sid]
+            groups = (lane.groups() if isinstance(lane, SegmentedPostings)
+                      else ((label, 0, postings) for label, postings in lane.entries.items()))
+            for label, offset, postings in groups:
                 total += postings.bit_count() if isinstance(postings, int) else len(postings)
                 if total > MAX_SORT_POSTINGS:
                     return None
-                by_label[label.casefold()].append(postings)
+                by_label[label.casefold()].append((offset, postings))
 
         def positions(postings):
             if not isinstance(postings, int):
@@ -147,9 +154,9 @@ class PublishedMasks:
 
         keys = {}
         for label in sorted(by_label):
-            for postings in by_label[label]:
+            for offset, postings in by_label[label]:
                 for position in positions(postings):
-                    sequence = keys.setdefault(position, [])
+                    sequence = keys.setdefault(offset + position, [])
                     if not sequence or sequence[-1] != label:
                         sequence.append(label)
         distinct = sorted({tuple(sequence) for sequence in keys.values()})
@@ -190,7 +197,12 @@ def published_index(owner, tx, projection):
                         return index
             except (OSError, sqlite3.DatabaseError, TypeError, ValueError, KeyError, PVIError):
                 pass  # The authoritative verified chunks remain readable.
-        index = PublishedMasks(projection)
+        if projection.get("asset_segments"):
+            if not hasattr(owner, "_home_tag_segments"):
+                owner._home_tag_segments = SegmentMasks()
+            index = PublishedMasks(projection, segments=owner._home_tag_segments, integrity=key[2])
+        else:
+            index = PublishedMasks(projection)
         owner._home_tag_index = (key, index)
         return index
 
@@ -198,7 +210,7 @@ def published_index(owner, tx, projection):
 def published_masks(c, tx, projection):
     owner = c.tag_governance
     index = published_index(owner, tx, projection)
-    revision = c.store.revision(tx)
+    revision = c.store.revision(tx, "sidebar_visible")
     with _LOCK:
         saved = getattr(owner, "_home_tag_masks", None)
         if saved and saved[0] is index and saved[1] == revision:

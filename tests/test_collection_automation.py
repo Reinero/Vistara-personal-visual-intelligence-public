@@ -82,7 +82,8 @@ def test_metadata_sync_add_move_replace_and_remove_without_rescanning_unchanged(
     assert inspected == ["extra.png"]
     final = browse(client)["items"]
     assert len(final) == 1 and final[0]["asset_id"] != run_id
-    assert sync() is None
+    assert sync() is True
+    assert inspected == ["extra.png"]
     with container.store.read() as tx:
         assert not container.jobs.busy(tx, lid)
         assert not container.jobs.active_kind(tx, COLLECTION_FOLLOWUP)
@@ -226,3 +227,268 @@ def test_opt_in_dispatches_initial_and_incremental_after_ingest(dual, tmp_path, 
     drain(c)
     assert coverage()["total"] == 3
     assert coverage()["tags_completed"] == coverage()["people_completed"] == 2
+
+
+def test_automatic_predictions_coalesce_across_collections_and_models(dual, tmp_path, monkeypatch):
+    c, api, *_ = dual
+    predict(dual)
+    activate(dual)
+    with c.store.read() as tx:
+        before = tx.connection.execute(text("SELECT count(*) FROM tag_source_builds")).scalar_one()
+
+    def synchronous_publish(*args):
+        pytest.fail("automatic prediction started an inline publication")
+
+    monkeypatch.setattr(c.tagging, "on_publish", synchronous_publish)
+    libraries = []
+    for n in range(2):
+        root = tmp_path / f"automatic-delta-{n}"
+        root.mkdir()
+        for i in range(3):
+            Image.new("RGB", (20 + i, 19), (i, n, 90)).save(root / f"{i}.png")
+        body = {"action": "add", "root": str(root), "auto_tags": True}
+        preview = api.post("/api/collections/lifecycle/preview", json=body).json()
+        receipt = post(api, "/api/collections/lifecycle/confirm", body | {"preview": preview["preview"]})
+        libraries.append(receipt["library_id"])
+    drain(c)
+    with c.store.read() as tx:
+        assert tx.connection.execute(text("SELECT count(*) FROM tag_source_builds")).scalar_one() == before + 1
+        assert tx.connection.execute(text(
+            "SELECT value FROM app_state WHERE name='automatic-tag-publication'"
+        )).scalar() is None
+        assert tx.connection.execute(text(
+            "SELECT count(*) FROM jobs WHERE json_extract(payload_json,'$.purpose')='collection_tag_publication'"
+        )).scalar_one() == 1
+    coverage = api.get("/api/collections/scan-coverage").json()["items"]
+    assert [item["tags_completed"] for item in coverage if item["library_id"] in libraries] == [3, 3]
+    search = api.post("/api/browse/home?explanations=false", json={
+        "filters": {"library_ids": libraries}, "filter_query": "raw_tag:test_shape",
+        "query_schema_version": 3, "prediction_scope": {"selection": "ALL_ACTIVE", "support": "ANY", "source_ids": []},
+    })
+    assert search.status_code == 200, search.text
+    assert search.json()["total_count"] == 6
+
+
+def test_cancelled_automatic_publication_keeps_results_and_resumes(dual, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from pvi_core.workflows import tag_publication_pending as deferred
+
+    c, api, *_ = dual
+    predict(dual)
+    activate(dual)
+    with c.store.read() as tx:
+        before = c.tags.sources.pointer(tx)["projection_id"]
+    root = tmp_path / "after-cancellation"
+    root.mkdir()
+    Image.new("RGB", (21, 27), "magenta").save(root / "new.png")
+    body = {"action": "add", "root": str(root), "auto_tags": True}
+    preview = api.post("/api/collections/lifecycle/preview", json=body).json()
+    receipt = post(api, "/api/collections/lifecycle/confirm", body | {"preview": preview["preview"]})
+    original = c.source_sets.pub.commit
+
+    def interrupt(*args, **kwargs):
+        raise PVIError("TASK_CANCELLED", "publication interrupted", 409)
+
+    monkeypatch.setattr(c.source_sets.pub, "commit", interrupt)
+    drain(c)
+    with c.store.read() as tx:
+        pending = deferred.read_pending(tx)
+        assert pending and pending["count"] == 2
+        assert c.tags.sources.pointer(tx)["projection_id"] == before
+        assert c.jobs.get(tx, pending["publication_job_id"])["state"] == "CANCELLED"
+        prediction_count = tx.connection.execute(text("SELECT count(*) FROM tag_prediction_runs")).scalar_one()
+    assert api.get("/api/system/activity").json()["tag_index"]["pending"] == {
+        "changes": 2, "assets": 1, "state": "CANCELLED",
+    }
+    from pvi_core.platform.adapters.database import Database
+    from pvi_core.platform.adapters.maintenance import backup, restore
+
+    backup(c.store, c.settings.data_dir, tmp_path / "pending-backup")
+    restore(tmp_path / "pending-backup", tmp_path / "restored-queue")
+    restored = Database(tmp_path / "restored-queue")
+    try:
+        with restored.read() as tx:
+            assert deferred.read_pending(tx) == pending
+    finally:
+        restored.engine.dispose()
+    monkeypatch.setattr(c.source_sets.pub, "commit", original)
+    monkeypatch.setattr(deferred, "time", SimpleNamespace(time=lambda: pending["last_attempt"] + 31))
+    run_worker(c, once=True)
+    with c.store.read() as tx:
+        assert c.tags.sources.pointer(tx)["projection_id"] != before
+        assert deferred.read_pending(tx) is None
+        assert tx.connection.execute(text("SELECT count(*) FROM tag_prediction_runs")).scalar_one() == prediction_count
+    coverage = api.get("/api/collections/scan-coverage").json()["items"]
+    assert next(item for item in coverage if item["library_id"] == receipt["library_id"])["tags_completed"] == 1
+    assert api.get("/api/system/activity").json()["tag_index"]["pending"] is None
+
+
+def test_publication_acknowledgement_preserves_a_later_prediction(dual):
+    from pvi_core.workflows import tag_publication_pending as deferred
+
+    c, *_ = dual
+    predict(dual)
+    activate(dual)
+    with c.store.write() as tx:
+        pointer = c.tags.sources.pointer(tx)
+        context = {key: pointer[key] for key in ("source_set_id", "activation_revision")}
+        first = c.store.bump(tx, "prediction")
+        deferred.record_pending(tx, {"publication_context": context}, first, asset_ids=["same-image"])
+        pending = deferred.read_pending(tx)
+        pending.update(queued_revision=first, queued_count=1, publication_job_id="test")
+        deferred.save_pending(tx, pending)
+        second = c.store.bump(tx, "prediction")
+        deferred.record_pending(tx, {"publication_context": context}, second, asset_ids=["same-image"])
+        assert deferred.pending_asset_count(tx, deferred.read_pending(tx)) == 1
+        deferred.acknowledge(tx, {**context, "prediction_revision": first})
+        queued = deferred.read_pending(tx)
+        assert queued["revision"] == second and queued["count"] == 1
+        assert "publication_job_id" not in queued
+        assert deferred.pending_asset_count(tx, queued) == 1
+        deferred.acknowledge(tx, {**context, "prediction_revision": second})
+        assert not deferred.read_pending(tx)
+
+
+def test_old_automatic_build_resumes_saved_prediction_without_inline_publish(dual, tmp_path, monkeypatch):
+    import json
+    from threading import Event
+
+    from pvi_core.kernel.tag_types import canonical, checksum
+    from pvi_core.kernel.types import PVIError, now
+    from pvi_core.taxonomy.source_input_artifact import prepare
+    from pvi_core.workflows.tag_publication_pending import pending_asset_count, read_pending
+
+    c, api, *_ = dual
+    predict(dual)
+    activate(dual)
+    root = tmp_path / "old-automatic"
+    root.mkdir()
+    for i in range(3):
+        Image.new("RGB", (25 + i, 21), (10, i, 90)).save(root / f"{i}.png")
+    body = {"action": "add", "root": str(root), "auto_tags": True}
+    preview = api.post("/api/collections/lifecycle/preview", json=body).json()
+    receipt = post(api, "/api/collections/lifecycle/confirm", body | {"preview": preview["preview"]})
+    run_worker(c, once=True)
+    run_worker(c, once=True)
+    old = c.jobs.claim("old-worker")
+    assert old["kind"] == "workflows.tags.predict"
+    job_id, token, run_id = old["job_id"], old["lease_token"], old["payload"]["run_id"]
+    with c.store.write() as tx:
+        manifest, = tx.connection.execute(text(
+            "SELECT manifest_json FROM tag_prediction_runs WHERE run_id=:run"
+        ), {"run": run_id}).one()
+        frozen = json.loads(manifest)
+        frozen.pop("publish_after_batch")
+        tx.connection.execute(text(
+            "UPDATE tag_prediction_runs SET manifest_json=:manifest,checksum=:digest WHERE run_id=:run"
+        ), {"manifest": canonical(frozen), "digest": checksum(frozen), "run": run_id})
+        first = frozen["assets"][0]
+        tagger = c.taggers.manifest(tx, frozen["fingerprint"])
+        output = c.taggers.save(tx, c.taggers.prepare_output(first, frozen["fingerprint"], tagger, [0.2, 0.9]))
+        c.tags.assignment(tx, frozen["profile_id"], first["asset_id"], "READY",
+                          prediction_id=output["prediction_id"])
+        c.store.bump(tx, "prediction")
+        c.jobs.item(tx, job_id, token, first["asset_id"], "SUCCEEDED", asset_id=first["asset_id"])
+        snapshot = c.source_sets.freeze(tx, frozen["publication_context"]["source_set_id"])
+        payload, digest, pages, artifact = prepare(c.taggers.root, snapshot)
+        bid = uid()
+        c.source_sets.pub.add_build(tx, {
+            "build_id": bid, "job_id": job_id, "input_json": payload, "checksum": digest,
+            "chunks_json": "[]", "state": "RUNNING", "projection_id": None, "created_at": now(),
+            "input_artifact": artifact,
+        }, pages)
+        c.jobs.checkpoint(tx, job_id, token, {
+            "stage": "BUILD", "processed": 286, "total": 26209,
+            "prediction_progress": {"processed": 1, "total": 3, "succeeded": 1, "failed": 0},
+        })
+        tx.connection.execute(text("UPDATE jobs SET lease_until=0 WHERE job_id=:job"), {"job": job_id})
+
+    def no_inline(*args):
+        pytest.fail("legacy automatic job started inline publication")
+
+    monkeypatch.setattr(c.tagging, "on_publish", no_inline)
+    resumed = c.jobs.claim("new-worker")
+    assert resumed["job_id"] == job_id
+
+    def lose_lease(*args):
+        raise PVIError("LEASE_LOST", "interrupted after adoption", 409)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(c.taggers, "validated_output", lose_lease)
+        with pytest.raises(PVIError, match="interrupted after adoption"):
+            c.tagging.run(resumed, Event())
+    with c.store.write() as tx:
+        pending = read_pending(tx)
+        assert pending and pending_asset_count(tx, pending) == 1
+        assert c.jobs.get(tx, job_id)["checkpoint"]["processed"] == 1
+        tx.connection.execute(text("UPDATE jobs SET lease_until=0 WHERE job_id=:job"), {"job": job_id})
+    resumed = c.jobs.claim("replacement-worker")
+    assert resumed["job_id"] == job_id
+    c.tagging.run(resumed, Event())
+    with c.store.read() as tx:
+        result = c.jobs.get(tx, job_id)
+        assert result["checkpoint"]["legacy_automatic_continued"]
+        assert result["checkpoint"]["succeeded"] == 3
+        assert c.source_sets.pub.build(tx, bid)["state"] == "SUPERSEDED"
+        predictions = c.tags.assignment_records(tx, frozen["profile_id"])
+        recovered = next(row for row in predictions if row["asset_id"] == first["asset_id"])
+        assert recovered["prediction_id"] == output["prediction_id"]
+    drain(c)
+    search = api.post("/api/browse/home?explanations=false", json={
+        "filters": {"library_ids": [receipt["library_id"]]}, "filter_query": "raw_tag:test_shape",
+        "query_schema_version": 3, "prediction_scope": {"selection": "ALL_ACTIVE", "support": "ANY", "source_ids": []},
+    })
+    assert search.status_code == 200 and search.json()["total_count"] == 3, search.text
+
+
+def test_unchanged_published_segments_reuse_index_without_loading_rows(dual, monkeypatch):
+    from threading import Event
+
+    from pvi_core.workflows import source_sets
+    from pvi_core.workflows.browse_tag_masks import PublishedMasks, published_index
+    from pvi_core.workflows.tag_publication_pending import PURPOSE
+
+    c, *_ = dual
+    predict(dual)
+    activate(dual)
+    monkeypatch.setattr(source_sets, "STABLE_CHUNK_MIN_ASSETS", 1)
+
+    def publish():
+        prepared = c.source_sets.prepare_rebuild(omit_unprocessed=True)
+        with c.store.write() as tx:
+            result = c.source_sets.accept_activation(tx, prepared, purpose=PURPOSE)
+        claimed = c.jobs.claim("exact-segment-test")
+        assert claimed["job_id"] == result["job_id"]
+        c.source_sets.run(claimed, Event())
+        with c.store.read() as tx:
+            job = c.jobs.get(tx, result["job_id"])
+            assert job["state"] == "SUCCEEDED"
+            return job["checkpoint"]
+
+    publish()
+    with c.store.read() as tx:
+        first = published_index(c.tag_governance, tx, c.tag_governance.projection(tx, paged=True))
+        assert first.built_segments > 0
+    with c.store.write() as tx:
+        c.store.bump(tx, "prediction")
+    cp = publish()
+    assert cp["prediction_artifacts_checked"] == 0
+    assert cp["directory_reused_chunks"] == cp["chunks"] > 0
+    with c.store.read() as tx:
+        view = c.tag_governance.projection(tx, paged=True)
+        delta = published_index(c.tag_governance, tx, view)
+        oracle = PublishedMasks(view)
+        assert delta.built_segments == 0 and delta.reused_segments == cp["chunks"]
+        assert delta.positions == oracle.positions
+        assert delta.base.masks("raw_tag", "test_shape", "EFFECTIVE") == oracle.base.masks(
+            "raw_tag", "test_shape", "EFFECTIVE"
+        )
+        sources = list(delta.view["source_views"])
+        assert delta.label_order_keys(sources) == oracle.label_order_keys(sources)
+        assert delta.label_presence({"support": "ANY"}, sources, "EFFECTIVE") == oracle.label_presence(
+            {"support": "ANY"}, sources, "EFFECTIVE"
+        )
+        assert {key: dict(masks.items()) for key, masks in delta.observed.items()} == {
+            key: dict(masks.items()) for key, masks in oracle.observed.items()
+        }

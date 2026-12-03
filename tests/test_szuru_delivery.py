@@ -87,3 +87,25 @@ def test_people_match_accepts_a_bounded_same_origin_batch(container, monkeypatch
         assert web.post(endpoint, headers={"Origin": origin}, json=body).json() == {"assets": selected[:3]}
         too_many = body | {"assets": [*selected, str(UUID(int=513))]}
         assert web.post(endpoint, headers={"Origin": origin}, json=too_many).status_code == 422
+
+def test_shipped_digikam_settings_and_workstation_actions(container, monkeypatch):
+    from services.webui.client import PVI
+    from services.webui.delivery import DIST
+
+    bundle = (DIST / "js/app.min.js").read_text(encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(PVI, "read", lambda self, path, body=None, **kw: calls.append((path, body)) or {})
+    origin = f"http://127.0.0.1:{container.settings.api.port}"
+    with TestClient(create_app(container, "desktop-fixture"), base_url=origin) as web:
+        ticket = web.post("/api/runtime/ui-ticket", headers={"Authorization": "Bearer desktop-fixture"},
+                          json={"epoch": container.store.epoch()}).json()["ticket"]
+        web.post("/ui-session", headers={"Origin": origin, "Authorization": "Bearer " + ticket}).raise_for_status()
+        for action, target, payload in (
+            ("digikam_settings", "/api/collections/digikam", None),
+            ("digikam_detect", "/api/collections/digikam/detect", None),
+            ("digikam_save", "/api/collections/digikam", {"enabled": False, "thumbnail_database": ""}),
+        ):
+            assert action in bundle
+            web.post("/api/pvi/workstation", json={"action": action, "body": payload or {}},
+                     headers={"Origin": origin, "Idempotency-Key": "735e875e-135f-4427-9754-aaf7e7f54bfb"}).raise_for_status()
+            assert calls[-1] == (target, payload)

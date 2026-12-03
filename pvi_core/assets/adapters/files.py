@@ -25,19 +25,24 @@ from pvi_core.platform.file_safety import check_case_sensitive, has_link, path_k
 
 
 class LocalImageFiles:
-    def verify_root_mapping(self, snapshot, target_root):
+    def verify_root_mapping(self, snapshot, target_root, *, max_seconds=None, pin_files=True, evidence=None):
         from pvi_core.assets.adapters.path_recovery import verify_mapping
 
-        return verify_mapping(self, snapshot, target_root)
+        return verify_mapping(self, snapshot, target_root, max_seconds=max_seconds, pin_files=pin_files, evidence=evidence)
 
-    def __init__(self, data_dir: Path, limits, display_cache_bytes=1024**3, stages=None):
+    def __init__(self, data_dir: Path, limits, display_cache_bytes=1024**3, stages=None, *, digikam_settings=None):
         from pvi_core.platform.config import ImageStageBudgets
 
         self.data_dir, self.limits = data_dir, limits
+        self.digikam_settings = digikam_settings
+        self.digikam = None
         self.stages = stages or ImageStageBudgets()
         from pvi_core.assets.adapters.renditions import RenditionFiles
 
         self.renditions = RenditionFiles(data_dir, limits, display_cache_bytes)
+
+    def digikam_source(self):
+        return self.digikam or (self.digikam_settings.adapter() if self.digikam_settings else None)
 
     def rendition_recipe(self, name):
         from pvi_core.assets.adapters.renditions import recipe
@@ -101,6 +106,16 @@ class LocalImageFiles:
         stage_limit = getattr(self.stages, stage + "_source_bytes")
         return stage_limit if inline == INLINE_SOURCE_BYTES else min(inline, stage_limit)
 
+    def source_budget(self, stage):
+        maximum = self.source_limit(stage)
+        stage_key = stage + "_source_bytes"
+        settings = []
+        if getattr(self.stages, stage_key) == maximum:
+            settings.append("image_stages." + stage_key)
+        if self.limits.max_bytes != INLINE_SOURCE_BYTES and self.limits.max_bytes == maximum:
+            settings.append("images.max_bytes")
+        return {"limit_bytes": maximum, "limiting_settings": settings}
+
     def stream_source(self, path, root, maximum, *, expected=None, output=None, guard=lambda: None):
         from pvi_core.assets.adapters.scope_files import directory_guard, final_path
 
@@ -119,13 +134,15 @@ class LocalImageFiles:
                 if not stat.S_ISREG(before.st_mode):
                     raise PVIError("UNSUPPORTED_FILE", "Only regular files are supported", 422)
                 if before.st_size > maximum:
-                    raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422)
+                    raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422,
+                                   size_bytes=before.st_size)
                 digest, count = hashlib.sha256(), 0
                 for part in iter(lambda: stream.read(1024 * 1024), b""):
                     guard()
                     count += len(part)
                     if count > maximum:
-                        raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422)
+                        raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422,
+                                       size_bytes=os.fstat(stream.fileno()).st_size)
                     digest.update(part)
                     if output is not None:
                         output.write(part)
@@ -149,11 +166,20 @@ class LocalImageFiles:
         except OSError as exc:
             raise PVIError("ASSET_FILE_MISSING", "Original file is not readable", 404) from exc
         if size > maximum:
-            raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422)
+            raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422,
+                           size_bytes=size)
         if size <= INLINE_SOURCE_BYTES:
-            raw, info = self.snapshot(path, root)
+            try:
+                raw, info = self.snapshot(path, root)
+            except PVIError as exc:
+                if exc.code == "FILE_TOO_LARGE":
+                    inline = min(INLINE_SOURCE_BYTES, self.limits.max_bytes)
+                    setting = "images.max_bytes" if inline < INLINE_SOURCE_BYTES else "内存读取安全边界"
+                    exc.details.update(limit_bytes=inline, limiting_settings=[setting])
+                raise
             if len(raw) > maximum:
-                raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422)
+                raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422,
+                               size_bytes=len(raw))
             if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
                 raise PVIError("ASSET_CONTENT_CHANGED", "原图内容变化，请重新入库。", 409)
             yield raw, info
@@ -173,14 +199,16 @@ class LocalImageFiles:
                 if not stat.S_ISREG(before.st_mode):
                     raise PVIError("UNSUPPORTED_FILE", "Only regular files are supported", 422)
                 if before.st_size > min(INLINE_SOURCE_BYTES, self.limits.max_bytes):
-                    raise PVIError("FILE_TOO_LARGE", "File exceeds the configured byte limit", 422)
+                    raise PVIError("FILE_TOO_LARGE", "File exceeds the configured byte limit", 422,
+                                   size_bytes=before.st_size)
                 data = stream.read(before.st_size + 1)
                 after = os.fstat(stream.fileno())
             current = path.stat()
         except OSError as exc:
             raise PVIError("ASSET_FILE_MISSING", "Original file is not readable", 404) from exc
         if len(data) > min(INLINE_SOURCE_BYTES, self.limits.max_bytes):
-            raise PVIError("FILE_TOO_LARGE", "File exceeds the configured byte limit", 422)
+            raise PVIError("FILE_TOO_LARGE", "File exceeds the configured byte limit", 422,
+                           size_bytes=len(data))
         if (before.st_size, before.st_mtime_ns, before.st_ino) != (
             after.st_size,
             after.st_mtime_ns,
@@ -243,7 +271,7 @@ class LocalImageFiles:
                                   verified_digest=digest, repair_thumbnail=repair_thumbnail)
 
     def inspect_bytes(self, data, info, limits=None, *, warm_display=True, defer_thumbnail=False,
-                      verified_digest=None, repair_thumbnail=False):
+                      verified_digest=None, repair_thumbnail=False, rebuild_ref=None):
         """Decode and derive metadata from the exact already-verified byte snapshot."""
         from pvi_core.platform.config import ImagesConfig
 
@@ -267,70 +295,82 @@ class LocalImageFiles:
                         for y in range(8)
                         for x in range(8)
                     )
-                    thumb = (
-                        display.convert("RGBA")
-                        if "A" in display.getbands() or "transparency" in display.info
-                        else display.convert("RGB")
-                    )
-                    thumb.thumbnail((limits.thumbnail_size,) * 2, Image.Resampling.LANCZOS)
-                    ref = f"thumb-v1-{limits.thumbnail_size}/{digest}.png"
-                    encoded = None
-                    compact_ref = ref[:-4] + ".webp"
-                    if not defer_thumbnail and (not warm_display or (self.data_dir / "thumbnails" / compact_ref).is_file()):
-                        png = io.BytesIO()
-                        thumb.save(png, format="PNG", compress_level=1)
-                        encoded = png.getvalue()
-                        webp = io.BytesIO()
-                        thumb.save(webp, format="WEBP", lossless=True, exact=True, method=3,
-                                   icc_profile=thumb.info.get("icc_profile", b""))
-                        if webp.tell() < len(encoded):
-                            encoded = webp.getvalue()
-                            ref = compact_ref
-                    destination = self.data_dir / "thumbnails" / ref
-                    from pvi_core.assets.adapters.scope_files import directory_guard
+                    ref = None
+                    thumbnail_written = False
+                    if rebuild_ref is None and fmt in {"JPEG", "PNG", "WEBP"}:
+                        digikam = self.digikam_source()
+                        if digikam is not None:
+                            orientation = image.getexif().get(274, 1)
+                            if orientation in range(1, 9):
+                                ref = digikam.reference(data, info, digest, orientation, (w, h), limits.thumbnail_size)
+                    if ref is None:
+                        thumb = (
+                            display.convert("RGBA")
+                            if "A" in display.getbands() or "transparency" in display.info
+                            else display.convert("RGB")
+                        )
+                        thumb.thumbnail((limits.thumbnail_size,) * 2, Image.Resampling.LANCZOS)
+                        ref = rebuild_ref or f"thumb-v1-{limits.thumbnail_size}/{digest}.png"
+                        encoded = None
+                        compact_ref = ref[:-4] + ".webp"
+                        if rebuild_ref is None and not defer_thumbnail and (not warm_display or (self.data_dir / "thumbnails" / compact_ref).is_file()):
+                            png = io.BytesIO()
+                            thumb.save(png, format="PNG", compress_level=1)
+                            encoded = png.getvalue()
+                            webp = io.BytesIO()
+                            thumb.save(webp, format="WEBP", lossless=True, exact=True, method=3,
+                                       icc_profile=thumb.info.get("icc_profile", b""))
+                            if webp.tell() < len(encoded):
+                                encoded = webp.getvalue()
+                                ref = compact_ref
+                        destination = self.data_dir / "thumbnails" / ref
+                        from pvi_core.assets.adapters.scope_files import directory_guard
 
-                    try:
-                        with directory_guard(self.data_dir):
-                            (self.data_dir / "thumbnails").mkdir(exist_ok=True)
-                        with directory_guard(self.data_dir / "thumbnails"):
-                            destination.parent.mkdir(exist_ok=True)
-                        with directory_guard(destination.parent):
-                            if has_link(destination):
-                                raise PVIError("CACHE_STORAGE_INVALID", "缩略图路径异常。", 409)
-                            if not destination.exists() or repair_thumbnail:
-                                temporary = destination.with_suffix(f".{uid()}.tmp")
-                                created = False
-                                try:
-                                    with temporary.open("xb") as stream:
-                                        created = True
-                                        if encoded is None:
-                                            thumb.save(stream, format="PNG", compress_level=1)
+                        try:
+                            with directory_guard(self.data_dir):
+                                (self.data_dir / "thumbnails").mkdir(exist_ok=True)
+                            with directory_guard(self.data_dir / "thumbnails"):
+                                destination.parent.mkdir(exist_ok=True)
+                            with directory_guard(destination.parent):
+                                if has_link(destination):
+                                    raise PVIError("CACHE_STORAGE_INVALID", "缩略图路径异常。", 409)
+                                if not destination.exists() or repair_thumbnail:
+                                    temporary = destination.with_suffix(f".{uid()}.tmp")
+                                    created = False
+                                    try:
+                                        with temporary.open("xb") as stream:
+                                            created = True
+                                            if encoded is None:
+                                                thumb.save(stream, format="PNG", compress_level=1)
+                                            else:
+                                                stream.write(encoded)
+                                        if os.name == "nt" and not repair_thumbnail:
+                                            try:
+                                                os.rename(temporary, destination)
+                                                thumbnail_written = True
+                                            except (FileExistsError, PermissionError):
+                                                # Another scanner published the same digest first.
+                                                if has_link(destination) or not destination.is_file():
+                                                    raise
                                         else:
-                                            stream.write(encoded)
-                                    if os.name == "nt" and not repair_thumbnail:
-                                        try:
-                                            os.rename(temporary, destination)
-                                        except (FileExistsError, PermissionError):
-                                            # Another scanner published the same digest first.
-                                            if has_link(destination) or not destination.is_file():
-                                                raise
-                                    else:
-                                        os.replace(temporary, destination)
-                                finally:
-                                    if created:
-                                        temporary.unlink(missing_ok=True)
-                    except OSError as exc:
-                        code = "DISK_FULL" if exc.errno == errno.ENOSPC else "CACHE_STORAGE_INVALID"
-                        raise PVIError(
-                            code, "Thumbnail cache could not be written", 507 if code == "DISK_FULL" else 409
-                        ) from exc
+                                            os.replace(temporary, destination)
+                                            thumbnail_written = True
+                                    finally:
+                                        if created:
+                                            temporary.unlink(missing_ok=True)
+                        except OSError as exc:
+                            code = "DISK_FULL" if exc.errno == errno.ENOSPC else "CACHE_STORAGE_INVALID"
+                            raise PVIError(
+                                code, "Thumbnail cache could not be written", 507 if code == "DISK_FULL" else 409
+                            ) from exc
                     if warm_display:
                         try:
                             self.renditions.generate_image(display, digest, "fit1600")
                         except (PVIError, OSError, ValueError):
                             # The optional screen cache is recoverable via prepare.
                             pass
-                    return ImageInfo(digest, fmt, w, h, f"{bits:016x}", info.st_size, info.st_mtime_ns, ref)
+                    return ImageInfo(digest, fmt, w, h, f"{bits:016x}", info.st_size, info.st_mtime_ns, ref,
+                                     thumbnail_written)
         except PVIError:
             raise
         except (
@@ -350,6 +390,19 @@ class LocalImageFiles:
             raise PVIError("ASSET_CONTENT_CHANGED", "File bytes changed; rescan before opening", 409)
         return data
 
+    def rebuild_digikam_thumbnail(self, ref, path, root, expected):
+        from pvi_core.assets.adapters.digikam_thumbnails import REF
+
+        match = REF.fullmatch(ref)
+        if not match or match[2] != expected or not 64 <= int(match[1]) <= 2048:
+            raise PVIError("THUMBNAIL_NOT_READY", "Thumbnail unavailable", 404)
+        limits = self.limits.model_copy(
+            update={"max_bytes": self.source_limit("ingest"), "thumbnail_size": int(match[1])}
+        )
+        with self.processing_input(path, root, "ingest", expected=expected) as (raw, info):
+            self.inspect_bytes(raw, info, limits, warm_display=False, rebuild_ref=ref)
+        return self.thumbnail(ref)
+
     def thumbnail(self, ref):
         root = self.data_dir / "thumbnails"
         path = root / ref
@@ -364,6 +417,18 @@ class LocalImageFiles:
         try:
             return path.read_bytes()
         except FileNotFoundError:
+            from pvi_core.assets.adapters.digikam_thumbnails import REF
+
+            digikam = self.digikam_source() if REF.fullmatch(ref) else None
+            if digikam is not None and (raw := digikam.read(ref)) is not None:
+                return raw
+            if match := REF.fullmatch(ref):
+                local_ref = f"thumb-v1-{match[1]}/{match[2]}.png"
+                try:
+                    return self.thumbnail(local_ref)
+                except PVIError as exc:
+                    if exc.code != "THUMBNAIL_NOT_READY":
+                        raise
             # A live compaction may have switched a PNG reference after this read began.
             alternative = path.with_suffix(".webp")
             if path.suffix == ".png" and alternative.resolve() == alternative and alternative.is_file():

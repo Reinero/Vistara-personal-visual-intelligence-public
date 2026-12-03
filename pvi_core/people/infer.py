@@ -5,6 +5,7 @@ import json
 import sys
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from io import BytesIO
 from itertools import islice
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
 
+from pvi_core.assets.external_decode_cache import model_decode_cache
 from pvi_core.assets.raster import INLINE_SOURCE_BYTES, MODEL_EDGE, DiskRaster, model_source
 
 from .ccip import box_detector, deepghs, detector_input, session
@@ -81,7 +83,9 @@ def detect_faces(folder):
     # Keep at most two decoded sources in flight; commit vectors in frozen asset order.
     def process(asset):
         vectors = BytesIO()
-        items = list(detect_asset(folder, asset, face_detect, detect, embed, vectors, hashes))
+        scope = model_decode_cache(folder.parent.parent) if config.get("share_model_decodes") else nullcontext()
+        with scope:
+            items = list(detect_asset(folder, asset, face_detect, detect, embed, vectors, hashes))
         return items, vectors.getvalue()
 
     assets = iter(config["assets"])
@@ -97,7 +101,9 @@ def detect_faces(folder):
             output.write(vectors)
             faces.extend(items)
             completed += 1
-            (folder / f"progress-{completed}").touch()
+            marker = folder / "detected-progress.tmp"
+            marker.write_text(str(len(faces)))
+            marker.replace(folder / f"progress-{completed}")
             asset = next(assets, None)
             if asset is not None and not (folder / "stop").exists():
                 pending.append(pool.submit(process, asset))
@@ -139,7 +145,9 @@ def cluster(folder):
     config = json.loads((folder / "request.json").read_text("utf8"))
     old = np.fromfile(folder / "old.vec", dtype="<f4").reshape(-1, 768)
     n = len(old)
-    old_dist = np.fromfile(folder / "old.dist", dtype="<f4").reshape(n, n)
+    old_dist = folder / "old.dist"
+    if old_dist.stat().st_size != 4 * n * n:
+        raise ValueError("既有人物距离矩阵与观测数不一致")
     new = np.fromfile(folder / "new.vec", dtype="<f4").reshape(-1, 768)
     metric_path = Path(config["weights"]) / "ccip_onnx/model_metrics.onnx"
     with metric_path.open("rb") as handle:
@@ -147,7 +155,8 @@ def cluster(folder):
             raise ValueError("模型摘要不符: ccip_onnx/model_metrics.onnx")
     metric = session(metric_path)
     d = np.empty((n + len(new), n + len(new)), dtype="<f4")
-    d[:n, :n] = old_dist
+    if n:
+        d[:n, :n] = np.memmap(old_dist, dtype="<f4", mode="r", shape=(n, n))
     if len(new):
         # Rectangular equivalent of the pinned CCIP ONNX metric's normalized matmul.
         def unit(x):

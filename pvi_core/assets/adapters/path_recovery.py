@@ -12,6 +12,7 @@ from sqlalchemy import text
 
 from pvi_core.assets.adapters.files import path_key
 from pvi_core.assets.adapters.scope_files import final_path, identity
+from pvi_core.assets.adapters.windows_file_revision import open_journal
 from pvi_core.kernel.tag_types import checksum, require
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.file_safety import directory_guard, has_link
@@ -129,7 +130,7 @@ def readonly_handle(path):
 
 
 @contextmanager
-def verify_mapping(images, data, target_root):
+def verify_mapping(images, data, target_root, *, max_seconds=None, pin_files=True, evidence=None):
     root = images.validate_root(target_root)
     old_root = Path(data["library"]["root"])
     require(
@@ -139,18 +140,21 @@ def verify_mapping(images, data, target_root):
         "新旧根目录不得互相嵌套",
     )
     require(0 < len(data["files"]) <= MAX_FILES, "PATH_RECOVERY_EMPTY", "没有可按内容身份核验的已登记路径")
-    deadline = time.monotonic() + MAX_SECONDS
-    total, items, handles = 0, [], []
+    max_seconds = MAX_SECONDS if max_seconds is None else max_seconds
+    deadline = time.monotonic() + max_seconds
+    total = hashed = reused = 0
+    items, handles, proofs = [], [], {}
     counts = {"MATCHED": 0, "MISSING": 0, "CHANGED": 0, "UNVERIFIED": 0, "UNREADABLE": 0}
     with ExitStack() as stack:
         stack.enter_context(directory_guard(root))
         root_id = identity(root)
+        journal = stack.enter_context(open_journal(root, evidence is not None))
         guarded = set()
         for row in data["files"]:
             require(
                 time.monotonic() <= deadline,
                 "PATH_RECOVERY_LIMIT",
-                "预检超过120秒，请缩小已登记范围或另行评估规模",
+                f"预检超过{max_seconds}秒，请缩小已登记范围或另行评估规模",
             )
             original = Path(row["normalized_path"])
             require(original.is_relative_to(old_root), "ROOT_POLICY_VIOLATION")
@@ -162,6 +166,7 @@ def verify_mapping(images, data, target_root):
                 "relative_path": relative.as_posix(),
             }
             state = "UNVERIFIED"
+            stream = None
             try:
                 if row["sha256"] is None:
                     items.append(item | {"state": state, "reason_code": "NO_REGISTERED_CONTENT_IDENTITY"})
@@ -181,26 +186,41 @@ def verify_mapping(images, data, target_root):
                 require(before.st_size <= images.source_limit("ingest"), "FILE_TOO_LARGE")
                 total += before.st_size
                 require(total <= MAX_BYTES, "PATH_RECOVERY_LIMIT", "累计核验字节超过30GiB；未进行部分更新")
-                digest = hashlib.sha256()
-                while chunk := stream.read(1024**2):
-                    require(
-                        time.monotonic() <= deadline, "PATH_RECOVERY_LIMIT", "预检超过120秒；未进行部分更新"
-                    )
-                    digest.update(chunk)
+                revision = journal.revision(stream) if journal else None
+                prior = evidence.get(row["file_id"]) if evidence is not None else None
+                proof = (str(path), stamp(before), revision, row["sha256"])
+                if revision is not None and proof == prior:
+                    digest = row["sha256"]
+                    reused += 1
+                else:
+                    sha256 = hashlib.sha256()
+                    while chunk := stream.read(1024**2):
+                        require(
+                            time.monotonic() <= deadline, "PATH_RECOVERY_LIMIT",
+                            f"预检超过{max_seconds}秒；未进行部分更新",
+                        )
+                        sha256.update(chunk)
+                        hashed += len(chunk)
+                    digest = sha256.hexdigest()
                 after, current = os.fstat(stream.fileno()), path.stat()
                 require(stamp(before) == stamp(after) == stamp(current), "CHANGED_DURING_READ")
-                state = "MATCHED" if digest.hexdigest() == row["sha256"] else "CHANGED"
+                state = "MATCHED" if digest == row["sha256"] else "CHANGED"
+                if revision is not None:
+                    require(journal.revision(stream) == revision, "CHANGED_DURING_READ")
+                    if state == "MATCHED":
+                        proofs[row["file_id"]] = proof
                 item.update(
                     state=state,
                     size=after.st_size,
                     mtime_ns=after.st_mtime_ns,
                     device=after.st_dev,
                     inode=after.st_ino,
-                    sha256=digest.hexdigest(),
+                    sha256=digest,
                 )
                 if state == "CHANGED":
                     item["reason_code"] = "CONTENT_IDENTITY_CHANGED"
-                handles.append((path, stream, stamp(after)))
+                if pin_files:
+                    handles.append((path, stream, stamp(after), revision))
             except (OSError, PVIError) as exc:
                 if isinstance(exc, PVIError) and exc.code == "PATH_RECOVERY_LIMIT":
                     raise
@@ -208,6 +228,9 @@ def verify_mapping(images, data, target_root):
                 item.update(
                     state=state, reason_code=exc.code if isinstance(exc, PVIError) else "PATH_UNREADABLE"
                 )
+            finally:
+                if not pin_files and stream is not None:
+                    stream.close()
             counts[state] += 1
             items.append(item)
         require(identity(root) == root_id, "ROOT_POLICY_VIOLATION")
@@ -222,7 +245,13 @@ def verify_mapping(images, data, target_root):
             "can_apply": counts["MATCHED"] == len(items),
         }
         result["mapping_checksum"] = checksum(result)
+        if evidence is not None:
+            result.update(hashed_bytes=hashed, reused_files=reused, proofs=proofs)
         # Keep all verified descriptors and pinned directories through the caller's commit.
-        for path, stream, expected in handles:
+        for path, stream, expected, revision in handles:
             require(stamp(os.fstat(stream.fileno())) == expected == stamp(path.stat()), "CHANGED_DURING_READ")
+            if revision is not None:
+                require(journal.revision(stream) == revision, "CHANGED_DURING_READ")
+        if journal:
+            journal.check()
         yield result

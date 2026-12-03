@@ -41,8 +41,24 @@ function fileInfo(post) {
     const people = peopleInfo(post.id);
     card.append(heading, details, status, people);
     call("files", post.id).then(result => {
+        if (!card.isConnected) return;
+        if (result.digikam_ratings && result.digikam_ratings.length) {
+            const row = element("div");
+            row.append(element("dt", "digiKam 评分"),
+                element("dd", result.digikam_ratings.map(value => value + " 星").join("、")));
+            details.append(row);
+        }
+        const commentNames = {1: "digiKam 说明", 2: "digiKam 简介", 3: "digiKam 标题"};
+        for (const comment of result.digikam_comments || []) {
+            const row = element("div");
+            const body = element("dd", comment.body, {class: "vistara-source-description"});
+            const source = [comment.language, comment.author, comment.comment_date].filter(Boolean).join(" · ");
+            if (source) body.append(element("small", source, {class: "vistara-source-attribution"}));
+            row.append(element("dt", commentNames[comment.kind]), body);
+            details.append(row);
+        }
         const file = result.files[0];
-        if (!file || !card.isConnected) return;
+        if (!file) return;
         const row = element("div", "", {class: "vistara-detail-path"});
         const label = element("span", file.path, {title: file.path});
         const copy = button("复制路径", () => navigator.clipboard.writeText(file.path)

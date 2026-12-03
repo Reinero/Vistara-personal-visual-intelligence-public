@@ -20,13 +20,29 @@ class Command(BaseModel, extra="forbid"):
 
 
 ROUTES = {
+    "digikam_import_preview": ("GET", "/api/collections/digikam/import"),
+    "digikam_import_confirm": ("WRITE", "/api/collections/digikam/import"),
+    "digikam_import_labels": ("GET", "/api/collections/digikam/import/labels"),
+    "digikam_import_remove": ("WRITE", "/api/collections/digikam/import/{id}/remove"),
+    "digikam_import_picture": ("WRITE", "/api/collections/digikam/import/{id}/picture"),
+    "digikam_settings": ("GET", "/api/collections/digikam"),
+    "tag_prediction_runs": ("GET", "/api/tags/prediction-runs"),
+    "digikam_catalog_status": ("GET", "/api/collections/digikam/catalog"),
+    "digikam_catalog_mode": ("WRITE", "/api/collections/digikam/catalog/{id}"),
+    "digikam_catalog_items": ("GET", "/api/collections/digikam/catalog/{id}"),
+    "digikam_detect": ("GET", "/api/collections/digikam/detect"),
+    "digikam_save": ("WRITE", "/api/collections/digikam"),
     "system_logs": ("GET", "/api/system/logs"),
     "system_activity": ("GET", "/api/system/activity"),
+    "log_ingest_failures": ("GET", "/api/system/logs/jobs/{id}/failures"),
+    "log_retry_tags": ("WRITE", "/api/system/logs/jobs/{id}/retry-tags"),
     "collection": ("WRITE", "/api/collections/local"),
     "collection_preview": ("POST", "/api/collections/lifecycle/preview"),
+    "collection_merge_candidates": ("GET", "/api/collections/{id}/merge-candidates"),
     "collection_confirm": ("WRITE", "/api/collections/lifecycle/confirm"),
     "collection_receipts": ("GET", "/api/collections/lifecycle"),
     "collection_receipt": ("GET", "/api/collections/lifecycle/{id}"),
+    "collection_failures": ("GET", "/api/collections/lifecycle/{id}/failures"),
     "collection_retry": ("WRITE", "/api/collections/lifecycle/{id}/retry"),
     "job": ("GET", "/api/jobs/{id}"),
     "job_cancel": ("WRITE", "/api/jobs/{id}/cancel"),
@@ -152,6 +168,22 @@ def register_workstation(app, pvi, host, error):
                 except OSError as exc:
                     raise error(503, "Windows 文件管理器未能定位该文件。") from exc
                 return {"opened": True}
+            if command.action in {"reveal_ingest_failure", "reveal_log_ingest_failure"} and command.identity:
+                if command.action == "reveal_log_ingest_failure":
+                    lookup = f"/api/system/logs/jobs/{command.identity}/failure-file?" + urlencode({
+                        "key": command.body.get("key", ""),
+                    })
+                else:
+                    lookup = f"/api/collections/lifecycle/{command.identity}/failure-file?" + urlencode({
+                        "job_id": command.body.get("job_id", ""),
+                        "key": command.body.get("key", ""),
+                    })
+                row = pvi.read(lookup)
+                try:
+                    reveal_file(row["path"])
+                except (AttributeError, OSError) as exc:
+                    raise error(503, "Windows 文件管理器未能定位该文件。") from exc
+                return {"opened": True}
             raise error(422, "未知工作站操作。")
         if command.action == "register":
             path_value = command.body.get("root")
@@ -176,11 +208,13 @@ def register_workstation(app, pvi, host, error):
             raise error(422, "工作站需要显式预检模型和手动发布。")
         if command.query:
             path += "?" + urlencode(command.query)
+        long_merge = (command.action in {"collection_preview", "collection_confirm"}
+                      and command.body.get("action") == "merge")
         result = pvi.read(
             path,
             None if method == "GET" else command.body,
             operation=key,
-            timeout=180 if command.action in {
+            timeout=660 if long_merge else 180 if command.action in {
                 "estimate", "queue", "review", "publish", "retry", "installed_models", "people_move_confirm",
                 "collection_cleanup_preview", "collection_cleanup_confirm",
                 "collection_cleanup_all_preview", "collection_cleanup_all_confirm",

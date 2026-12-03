@@ -272,7 +272,8 @@ function renderDetailTags(host, rows, parameters) {
             const item = element("li", "", {"data-raw-tag":row.raw_tag});
             const tag = button("", () => applyTerm(parameters, {field:row.field, value:row.value}, "new"), "搜索 "+row.raw_tag);
             tag.title = [row.name, ...row.aliases, row.support].filter(Boolean).join(" · ");
-            tag.append(element("span", row.raw_tag), element("small", String(row.count)));
+            tag.append(element("span", row.raw_tag));
+            if (row.count != null) tag.append(element("small", String(row.count)));
             item.append(tag);
             list.append(item);
         }
@@ -280,6 +281,8 @@ function renderDetailTags(host, rows, parameters) {
         host.append(group);
     }
 }
+
+let detailCountLoad = Promise.resolve();
 
 function detailTags(host, parameters, assetId, projection) {
     const panel = element("section", "", {class: "vistara-inspector-card vistara-detail-tags", "aria-label": "当前图片标签"});
@@ -326,21 +329,30 @@ function detailTags(host, parameters, assetId, projection) {
         sessionStorage.setItem("pvi-detail-tag-view", value ? "pills" : "list");
     }
     renderMode(sessionStorage.getItem("pvi-detail-tag-view") !== "list");
-    function read(query, at, source) {
-        return get("pvi/tag-index", {source, q:query, cursor:at, asset_id:assetId, projection});
+    function read(query, at, source, firstPaint, version) {
+        return get("pvi/tag-index", {source, q:query, cursor:at, asset_id:assetId, projection:version || projection, first_paint:firstPaint || undefined});
     }
-    async function load(at) {
+    async function load(at, fillVersion, validationRetry = 0) {
         if (at && busy) return;
         const attempt = ++revision;
         const source = model.input.value;
         sourceText.textContent = "数字为全库命中 · " + scopes[source];
-        if (!at) { rows = []; list.replaceChildren(); cursor = null; }
+        if (!at && !fillVersion) { rows = []; list.replaceChildren(); cursor = null; }
         busy = true;
         more.hidden = true;
-        status.textContent = at ? "" : "正在读取标签…";
+        status.textContent = at || fillVersion ? "" : "正在读取标签…";
         try {
-            const result = await read(search.value.trim(), at, source);
+            const result = await read(search.value.trim(), at, source, !at && !fillVersion, fillVersion);
             if (!panel.isConnected || attempt !== revision) return;
+            if (fillVersion) rows = [];
+            if (result.counts_pending && result.items.length) {
+                sourceText.textContent = scopes[source] + " · 全库命中数待加载";
+                setTimeout(() => {
+                    detailCountLoad = detailCountLoad.then(() => {
+                        if (panel.isConnected && revision === attempt) return load(null, result.projection_version);
+                    }).catch(() => {});
+                }, 450);
+            }
             count.textContent = result.asset_tag_count;
             rows.push(...result.items.map(row=>Object.assign({}, row, {
                 support:row.source_ids.map(id=>modelNames[result.models[id]] || result.models[id] || id).join(" · "),
@@ -358,6 +370,11 @@ function detailTags(host, parameters, assetId, projection) {
             if (attempt === revision) {
                 status.textContent = error.message;
                 more.hidden = !cursor;
+                if (error.response && error.response.code === "TAG_PROJECTION_VALIDATING" && validationRetry < 8) {
+                    setTimeout(() => {
+                        if (panel.isConnected && revision === attempt) load(at, fillVersion, validationRetry + 1);
+                    }, Math.min(4000, 250 * Math.pow(2, validationRetry)));
+                }
             }
         } finally {
             if (attempt === revision) busy = false;
@@ -406,6 +423,8 @@ function feedback(host, assetId) {
     let state = null;
     const stars = [1, 2, 3, 4, 5].map(value => button("☆", () => save({rating: value}), value + " 星"));
     const clear = button("清除", () => save({rating: null}), "清除评分");
+    const inherit = button("恢复使用 digiKam 评分", () => save({inherit_rating: true}));
+    inherit.hidden = true;
     const favorite = button("♡", () => save({favorite: !state.favorite}), "收藏图片");
     for (const star of stars) star.className = "vistara-rating-star";
     favorite.className = "vistara-rating-favorite";
@@ -415,9 +434,9 @@ function feedback(host, assetId) {
     const heading = element("header");
     const score = element("span", "未评分", {class: "vistara-tag-count"});
     heading.append(element("h2", "评分与收藏"), score);
-    panel.append(heading, actions, status, require("./vistara_mine.js").assignControl(assetId));
+    panel.append(heading, actions, inherit, status, require("./vistara_mine.js").assignControl(assetId));
     host.append(panel);
-    const controls = [...stars, favorite, clear];
+    const controls = [...stars, favorite, clear, inherit];
     const path = "pvi/feedback/" + assetId;
     function render() {
         for (const control of controls) control.disabled = !state;
@@ -429,7 +448,10 @@ function feedback(host, assetId) {
         }
         clear.hidden = state.rating === null;
         clear.disabled = state.rating === null;
-        score.textContent = state.rating ? state.rating + " / 5" : "未评分";
+        inherit.hidden = !["pvi", "cleared"].includes(state.rating_origin) || !state.digikam_ratings.length;
+        score.textContent = state.rating_origin === "conflict"
+            ? "digiKam 评分不一致，选择星级确认"
+            : state.rating ? state.rating + " / 5" + (state.rating_origin === "digikam" ? " · digiKam" : "") : "未评分";
         const label = state.favorite ? "取消收藏" : "收藏图片";
         favorite.textContent = state.favorite ? "♥ 1 喜欢" : "♡ 0 喜欢";
         favorite.setAttribute("aria-pressed", String(state.favorite));
@@ -472,6 +494,10 @@ function feedback(host, assetId) {
 function postTags(host, parameters, assetId, navigation, metadata) {
     feedback(host, assetId);
     host.append(metadata);
+    if (!parameters.snapshot || parameters.projection) {
+        mountPostTags(host, parameters, assetId, parameters.projection);
+        return;
+    }
     navigation.then(around => {
         if (host.isConnected) mountPostTags(host, parameters, assetId, around && around.projection);
     });

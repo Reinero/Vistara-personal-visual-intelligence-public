@@ -2,6 +2,72 @@
 
 const router = require("./router.js");
 
+let selectedPage;
+function rememberPage(home, source, reply) {
+    const ids = reply.items.map(item => item.id);
+    if (!ids.length || !ids.every(id => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id))
+            || new Set(ids).size !== ids.length) return;
+    const scope = JSON.stringify([home, null, null, source, null, null, null, null]);
+    selectedPage = {scope, time: performance.now(), data: {
+        filmstrip: ids, filmstrip_start: reply.offset, total_count: reply.total_count,
+    }};
+}
+
+let navigationWindow, priorWindow;
+let pendingWindow;
+let activeScope;
+let navigationGeneration = 0;
+
+function neighbors(scope, id, fetchAround) {
+    if (activeScope !== scope) {
+        activeScope = scope;
+        navigationGeneration++;
+        pendingWindow = navigationWindow = priorWindow = null;
+    }
+    const generation = navigationGeneration;
+    if (selectedPage) {
+        if (selectedPage.scope === scope) navigationWindow = selectedPage;
+        selectedPage = null;
+    }
+    function request(anchor) {
+        if (pendingWindow && pendingWindow.anchor === anchor) return pendingWindow.promise;
+        const pending = {anchor};
+        pendingWindow = pending;
+        pending.promise = fetchAround(anchor).then(data => {
+            if (generation === navigationGeneration && pendingWindow === pending) {
+                priorWindow = navigationWindow;
+                navigationWindow = {data, time: performance.now()};
+            }
+            return data;
+        }).finally(() => {
+            if (pendingWindow === pending) pendingWindow = null;
+        });
+        return pending.promise;
+    }
+    let window = navigationWindow;
+    if ((!window || !window.data || !window.data.filmstrip || !window.data.filmstrip.includes(id))
+            && priorWindow && priorWindow.data && priorWindow.data.filmstrip && priorWindow.data.filmstrip.includes(id)) {
+        window = priorWindow;
+    }
+    const data = window && window.data;
+    const strip = data && data.filmstrip;
+    const at = strip ? strip.indexOf(id) : -1;
+    if (at < 0 || performance.now() - window.time > 120000) return request(id);
+    const position = data.filmstrip_start + at;
+    const leftEdge = data.filmstrip_start > 0;
+    const rightEdge = data.filmstrip_start + strip.length < data.total_count;
+    if ((leftEdge && at === 0) || (rightEdge && at === strip.length - 1)) return request(id);
+    if (window === navigationWindow && leftEdge && at <= 2) request(strip[0]).catch(() => {});
+    else if (window === navigationWindow && rightEdge && at >= strip.length - 4) request(strip[strip.length - 1]).catch(() => {});
+    else if (performance.now() - window.time > 5000 && !pendingWindow) request(id).catch(() => {});
+    const start = Math.max(0, Math.min(at - 3, strip.length - 8));
+    return Promise.resolve(Object.assign({}, data, {position,
+        filmstrip: strip.slice(start, start + 8), filmstrip_start: data.filmstrip_start + start,
+        prev: at ? {id: strip[at - 1]} : null,
+        next: at + 1 < strip.length ? {id: strip[at + 1]} : null,
+    }));
+}
+
 const prepared = new Map();
 let activeEntry;
 let activeIndicator;
@@ -94,7 +160,11 @@ router.exit(null, (_, next) => {
     next();
 });
 router.enter(null, (ctx, next) => {
-    if (!ctx.path.startsWith("/post/")) clear();
+    if (!ctx.path.startsWith("/post/")) {
+        navigationGeneration++;
+        pendingWindow = navigationWindow = priorWindow = null;
+        clear();
+    }
     next();
 });
 
@@ -129,4 +199,4 @@ function originalSupported(post) {
     return browserFormats.includes(post.mimeType) && post.canvasWidth * post.canvasHeight * 4 <= budget && post.fileSize <= budget;
 }
 
-module.exports = {take, warm, clear, release, prepare, opening, originalSupported, psdCompositeUrl};
+module.exports = {rememberPage, neighbors, take, warm, clear, release, prepare, opening, originalSupported, psdCompositeUrl};

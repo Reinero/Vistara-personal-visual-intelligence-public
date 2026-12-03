@@ -1,10 +1,13 @@
 """Batch exact tag counts for the published browsing sidebar."""
 
 import unicodedata
+
+from sqlalchemy import text
 from collections import defaultdict
 
+from pvi_core.taxonomy.multi_source_query import prepare
 from pvi_core.kernel.tag_types import checksum, require
-from pvi_core.workflows.browse_tag_masks import published_masks
+from pvi_core.workflows.browse_tag_masks import VISIBLE_IDS, published_masks
 from pvi_core.workflows.model_label_catalogue import candidate_names
 
 MATCH_ORDER = {"exact": 0, "prefix": 1, "other": 2, None: 0}
@@ -21,7 +24,7 @@ def _match_kind(needle, names):
     return None
 
 
-def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, category=None):
+def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, category=None, *, first_paint=False):
     pointer = c.tags.sources.pointer(tx)
     require(pointer["projection_id"] == projection_id, "QUERY_CONTEXT_CHANGED")
     scope = "PREDICTED" if source == "all" else "EFFECTIVE"
@@ -59,14 +62,25 @@ def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, c
         offset = int(start)
     projection = c.tag_governance.projection(tx, paged=True)
     require(projection.get("format_version") == 3, "SOURCE_SET_UPGRADE_REQUIRED")
-    index, (visible, total) = published_masks(c, tx, projection)
-    view = index.view
+    cached = getattr(c.tag_governance, "_home_tag_index", None)
+    cache_key = (projection_id, projection["checksum"], c.tag_governance.repo.read_integrity(tx))
+    deferred = bool(first_paint and asset_id and not cursor and projection.get("load_assets")
+                    and (not cached or cached[0] != cache_key))
+    if deferred:
+        index = None
+        visible = tx.connection.execute(text(VISIBLE_IDS + " AND a.asset_id=:aid"), {"aid": asset_id}).first() is not None
+        total = 0
+        view = projection["data"]
+    else:
+        index, (visible, total) = published_masks(c, tx, projection)
+        view = index.view
     concepts = {concept["concept_id"]: concept for concept in projection["data"]["concepts"]}
     observed_mask = visible
     if asset_id:
         require(not c.assets.detail(tx, asset_id)["hidden"], "NOT_FOUND", status=404)
-        position = index.positions.get(asset_id)
-        observed_mask = visible & (1 << position) if position is not None else 0
+        if index is not None:
+            position = index.positions.get(asset_id)
+            observed_mask = visible & (1 << position) if position is not None else 0
     raw_names = defaultdict(list)
     for record in c.tag_governance.user_aliases.raw_mappings(tx):
         raw_names[record["fingerprint"], record["raw_tag"]].append(record["name"])
@@ -80,12 +94,22 @@ def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, c
     for row in c.tag_governance.user_aliases.rows(tx):
         aliases[row["concept_id"]].append(row["alias"])
 
-    counts = index.scoped(prediction, ids)
-    observed = {
-        key: sources
-        for key, masks in index.observed.items()
-        if (sources := [sid for sid, bits in masks.items() if bits & observed_mask])
-    }
+    counts = index.scoped(prediction, ids) if index is not None else None
+    if asset_id and observed_mask and projection.get("load_assets"):
+        # Point-read the selected picture, preserving cross-model suppression and conflicts.
+        data = projection["load_assets"]([asset_id])
+        point = prepare(data, list(data["source_views"]), prediction)
+        observed = defaultdict(set)
+        for sid, source_view in point["source_views"].items():
+            for tag in source_view["assets"].get(asset_id, {}).get("predicted", ()):
+                key = (unicodedata.normalize("NFC", tag["raw_tag"]), tag["category"], tag["concept_id"] or "")
+                observed[key].add(sid)
+    else:
+        observed = {} if not observed_mask else {
+            key: sources
+            for key, masks in index.observed.items()
+            if observed_mask and (sources := [sid for sid, bits in masks.items() if bits & observed_mask])
+        }
     needle = unicodedata.normalize("NFC", q.strip()).casefold()
     items = []
     for (raw, row_category, cid), sources in observed.items():
@@ -111,7 +135,7 @@ def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, c
         if needle and match_kind is None:
             continue
         field, value = ("canonical", concept["slug"]) if concept else ("raw_tag", raw)
-        hits, unknown = counts.count_visible(field, value, scope, visible, total)
+        hits, unknown = counts.count_visible(field, value, scope, visible, total) if counts else (None, None)
         items.append(
             dict(
                 raw_tag=raw,
@@ -129,7 +153,7 @@ def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, c
     items.sort(
         key=lambda item: (
             MATCH_ORDER[item["match_kind"]],
-            -item["count"],
+            -(item["count"] or 0),
             item["raw_tag"],
             item["category"],
             item["value"],
@@ -146,5 +170,6 @@ def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, c
         "alias_revision": revision,
         "asset_tag_count": len(observed) if asset_id else None,
         "common_unknown": common_unknown,
-        "coverage": index.coverage(asset_id) if asset_id else None,
+        "coverage": index.coverage(asset_id) if asset_id and index else None,
+        **({"counts_pending": True, "next_cursor": None} if deferred else {}),
     }

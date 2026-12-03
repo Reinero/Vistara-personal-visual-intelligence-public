@@ -140,7 +140,7 @@ def verify(settings, source):
             return _summary(source, manifest, revision)
 
 
-def migrate(settings, backup_destination=None, *, preflight=None):
+def migrate(settings, backup_destination=None, *, preflight=None, progress=None):
     from services.desktop.runtime_controller import offline
 
     with offline(settings):
@@ -160,8 +160,9 @@ def migrate(settings, backup_destination=None, *, preflight=None):
             target = _new_target(settings, backup_destination)
             with directory_guard(target.parent):
                 # Both runtime locks remain owned by offline() until migration completes.
-                operations().backup(store, settings.data_dir, target, locked=True)
-                operations().inspect_backup(target)
+                operations().backup_for_upgrade(store, settings.data_dir, target, locked=True, progress=progress)
+            if progress:
+                progress("UPGRADING", "备份校验已通过，正在升级数据库…")
             try:
                 store.initialize()
                 store.check_schema()

@@ -3,12 +3,19 @@
 import hashlib
 import io
 import time
+from contextlib import nullcontext
 from threading import BoundedSemaphore, Lock
 
 from PIL import Image, ImageOps
 
 from pvi_core.assets.query_types import BrowseFilters, uses_people_order
-from pvi_core.assets.raster import BROWSER_ORIGINAL_FORMATS, MIME, psd_display_composite, raster_source
+from pvi_core.assets.raster import (
+    BROWSER_ORIGINAL_FORMATS,
+    MIME,
+    animated_webp,
+    psd_display_composite,
+    raster_source,
+)
 from pvi_core.collections.mixed_rule import base_only
 from pvi_core.kernel.navigation import NavigationTokens, film_neighbors
 from pvi_core.kernel.tag_types import canonical, checksum, require
@@ -16,6 +23,8 @@ from pvi_core.kernel.types import PVIError
 
 MEDIA_BUDGET = 128 * 1024**2
 ORIGINAL_SUPPORTED_BYTES = 32 * 1024**2
+WEBP_PLAYBACK_FRAMES = 256
+WEBP_PLAYBACK_PIXELS = 128_000_000
 
 
 class BrowseNavigation:
@@ -72,8 +81,14 @@ class BrowseNavigation:
             value.update(album=album["revision"], query_schema=album["definition"]["query_schema_version"])
         return value
 
+    def detail_stamp(self, tx, original):
+        # A detail ticket is authorized by the specific file and its verified bytes.
+        return {"detail": True, "asset_bound": True, "allow_original": original,
+                "store_id": self.store.local_user(tx), "boot_epoch": self.store.epoch(tx)}
+
     def assert_stamp(self, tx, origin, expected):
-        current = self.stamp(tx, origin, detail=expected.get("detail") is True)
+        current = (self.detail_stamp(tx, expected["allow_original"]) if expected.get("asset_bound")
+                   else self.stamp(tx, origin, detail=expected.get("detail") is True))
         if "people" in expected and "people" not in current:
             # Signed media tickets omit the original catalog filters.
             from pvi_core.people.catalog import gallery_revision
@@ -116,15 +131,17 @@ class BrowseNavigation:
         return result | {"items": selected}
 
     @staticmethod
-    def describe(raw, *, allow_gif=False):
+    def describe(raw, *, allow_animation=False):
         try:
             with Image.open(io.BytesIO(raw)) as image:
-                require(
-                    image.format in MIME and (
-                        (allow_gif and image.format == "GIF") or getattr(image, "n_frames", 1) == 1
-                    ),
-                    "MEDIA_DESCRIPTION_INVALID",
-                )
+                require(image.format in MIME, "MEDIA_DESCRIPTION_INVALID")
+                if allow_animation and image.format == "WEBP":
+                    frames = image.n_frames
+                    require(frames == 1 or (frames <= WEBP_PLAYBACK_FRAMES
+                            and image.width * image.height * frames <= WEBP_PLAYBACK_PIXELS),
+                            "MEDIA_RESOURCE_LIMIT", "动画 WebP 超过播放预算，可查看静态预览。", 422)
+                elif not (allow_animation and image.format == "GIF"):
+                    require(getattr(image, "n_frames", 1) == 1, "MEDIA_DESCRIPTION_INVALID")
                 require(image.width * image.height * 4 <= MEDIA_BUDGET, "MEDIA_RESOURCE_LIMIT")
                 result = {"width": image.width, "height": image.height, "format": image.format}
                 image.verify()
@@ -156,7 +173,7 @@ class BrowseNavigation:
             raw
         ).hexdigest()
 
-    def navigate(self, body, *, detail=False):
+    def navigate(self, body, *, detail=False, original=False, asset_only=False):
         origin = body["origin"]
         context = self.tokens.open(body["context"], "navigation") if body["context"] else None
         if context:
@@ -167,7 +184,7 @@ class BrowseNavigation:
                 status=403,
             )
         with self.store.read() as tx:
-            stamp = self.stamp(tx, origin, detail=detail)
+            stamp = self.detail_stamp(tx, original) if detail else self.stamp(tx, origin)
             if context:
                 require(
                     context["stamp"]["store_id"] == stamp["store_id"],
@@ -177,12 +194,20 @@ class BrowseNavigation:
                 require(context["stamp"] == stamp, "NAVIGATION_STALE")
             if origin["kind"] not in {"CATALOG", "QUERY"}:
                 require(origin["expected_album_revision"] == stamp["album"], "NAVIGATION_STALE")
-            result = self.window(tx, body)
+            if asset_only:
+                filters = BrowseFilters.model_validate(origin["filters"]).model_dump()
+                rows = self.assets.browse_candidates(
+                    tx, filters | {"cursor": None, "limit": 1}, [body["current_asset_id"]],
+                )["items"]
+                require(rows, "NAVIGATION_CURRENT_UNAVAILABLE", "当前原图不可用。", 404)
+                result = {"items": rows, "position": 0, "window_start": 0, "total_count": 1}
+            else:
+                result = self.window(tx, body)
         expires = context["expires_at"] if context else time.time() + 1800
         position, start = result["position"], result["window_start"]
         rows = []
         for index, item in enumerate(result["items"], start):
-            rows.append(self.present(item, origin, stamp, expires, index == position))
+            rows.append(self.present(item, origin, stamp, expires, index == position and (not detail or original)))
         with self.store.read() as tx:
             self.assert_stamp(tx, origin, stamp)
         current = rows[position - start]
@@ -400,7 +425,9 @@ class BrowseNavigation:
         detail = variant == "detail" or (variant == "psd-composite" and item["format"] == "PSD")
         require(variant in value["variants"] or (detail and "fit1600" in value["variants"]),
                 "NAVIGATION_CONTEXT_INVALID", status=403)
-        require(not value["stamp"].get("detail") or detail, "NAVIGATION_CONTEXT_INVALID", status=403)
+        require(not value["stamp"].get("detail") or detail
+                or (variant == "original" and value["stamp"].get("allow_original")),
+                "NAVIGATION_CONTEXT_INVALID", status=403)
         require(self.slots.acquire(blocking=False), "MEDIA_BUSY", status=429)
         try:
             with self.store.read() as tx:
@@ -410,12 +437,23 @@ class BrowseNavigation:
                 require(
                     item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES, "MEDIA_RESOURCE_LIMIT"
                 )
-            play_gif = (variant == "detail" and item["format"] == "GIF"
-                        and item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES
-                        and binding["size"] <= ORIGINAL_SUPPORTED_BYTES)
+            small_detail_source = (variant == "detail" and item["format"] in {"GIF", "WEBP"}
+                                   and item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES
+                                   and binding["size"] <= ORIGINAL_SUPPORTED_BYTES)
+            raw = description = webp_source = None
             # Verify precisely this source copy even for a cached thumbnail. No invalidation writes.
-            if variant == "original" or play_gif:
+            if variant == "original" or (small_detail_source and item["format"] == "GIF"):
                 raw = self.assets.navigation_content(binding)
+            elif small_detail_source:
+                webp_source = self.assets.navigation_content(binding)
+                if animated_webp(webp_source):
+                    try:
+                        description = self.describe(webp_source, allow_animation=True)
+                    except PVIError as exc:
+                        if exc.code != "MEDIA_RESOURCE_LIMIT":
+                            raise
+                    else:
+                        raw = webp_source
             elif variant == "psd-composite":
                 raw = self._psd_composite(binding, value["sha256"])
             elif variant != "detail":
@@ -423,22 +461,23 @@ class BrowseNavigation:
             if variant == "preview":
                 raw = self.preview_content(item["asset_id"])
                 require(hashlib.sha256(raw).hexdigest() == value["preview_sha256"], "NAVIGATION_STALE")
-            if variant == "detail" and not play_gif:
-                raw = None
-            if variant == "detail" and not play_gif and value["renditions"]["fit1600"]["state"] == "READY":
+            if variant == "detail" and raw is None and value["renditions"]["fit1600"]["state"] == "READY":
                 try:
                     cached, current = self.assets.rendition_content(value["sha256"], "fit1600")
                     if checksum(current) == value["renditions"]["fit1600"]["meta_hash"]:
-                        self.assets.verify_navigation_source(binding)
+                        if webp_source is None:
+                            self.assets.verify_navigation_source(binding)
                         raw = cached
                 except (OSError, PVIError) as exc:
                     if isinstance(exc, PVIError) and exc.code not in {"RENDITION_NOT_READY", "RENDITION_CORRUPT"}:
                         raise
             if variant == "detail" and raw is None:
+                source_context = (nullcontext(webp_source) if webp_source is not None
+                                  else self.assets.navigation_source(binding))
                 try:
                     with (
-                        self.assets.navigation_source(binding) as raw,
-                        raster_source(raw, self.max_pixels, 1600) as (source, _, original_size),
+                        source_context as original_bytes,
+                        raster_source(original_bytes, self.max_pixels, 1600) as (source, _, original_size),
                     ):
                         if original_size is None:
                             source.draft("RGB", (1600, 1600))
@@ -461,7 +500,9 @@ class BrowseNavigation:
                 raw, current = self.assets.rendition_content(value["sha256"], variant)
                 require(checksum(current) == meta["meta_hash"], "NAVIGATION_STALE")
             require(len(raw) <= 32 * 1024**2, "MEDIA_RESOURCE_LIMIT")
-            description = self.describe(raw, allow_gif=play_gif or variant == "original")
+            description = description or self.describe(
+                raw, allow_animation=variant == "original" or (small_detail_source and item["format"] == "GIF"),
+            )
             expected = (
                 current
                 if variant in {"fit1600", "fit2560"}

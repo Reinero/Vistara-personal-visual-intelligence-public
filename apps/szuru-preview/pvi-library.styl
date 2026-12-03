@@ -1464,12 +1464,12 @@ body.darktheme
         border: 1px solid var(--border-default, #8885)
         border-radius: .65rem
         background: var(--bg-surface, Canvas)
-    .pvi-system-activity-header, .pvi-system-task-title, .pvi-system-task-bottom, .pvi-system-log-title
+    .pvi-system-activity-header, .pvi-system-task-title, .pvi-system-log-title
         display: flex
         flex-wrap: wrap
         align-items: center
         gap: .45rem .85rem
-    .pvi-system-activity-header, .pvi-system-task-bottom
+    .pvi-system-activity-header
         justify-content: space-between
     .pvi-system-activity-header h2, .pvi-system-task-title h3
         margin: 0
@@ -1482,12 +1482,28 @@ body.darktheme
         &:empty
             display: none
         li
-            padding: .75rem
+            display: grid
+            grid-template-columns: minmax(0, 1fr) max-content
+            align-items: start
+            gap: .65rem
+            padding: .6rem
             min-width: 0
             border: 1px solid var(--border-default, #8885)
             border-radius: .5rem
             p
-                margin: .4rem 0
+                margin: .25rem 0
+    .pvi-system-task-content time
+        display: block
+        margin-top: .35rem
+        overflow-wrap: anywhere
+    .pvi-system-active-list .pvi-system-task-actions
+        display: grid
+        gap: .3rem
+        button
+            margin: 0
+            min-height: 28px
+            padding: .25rem .45rem
+            white-space: nowrap
     .pvi-system-task-state
         padding: .12rem .5rem
         border-radius: 1rem
@@ -1495,7 +1511,7 @@ body.darktheme
         background: var(--bg-active, #8882)
     li[data-state=RUNNING] .pvi-system-task-state
         color: var(--accent, #1885c5)
-    .pvi-system-task-note, .pvi-system-task-bottom time, .pvi-system-published
+    .pvi-system-task-note, .pvi-system-task-content time, .pvi-system-published
         color: var(--text-secondary, GrayText)
     .pvi-system-metrics
         display: flex
@@ -1814,3 +1830,61 @@ body.darktheme
             grid-template-columns: 1fr
         .collection-card-actions
             width: 100%
+
+.digikam-settings label
+    display: block
+    margin-bottom: .75rem
+
+.digikam-settings label.digikam-reuse-option
+    display: grid
+    grid-template-columns: auto minmax(0, 1fr)
+    gap: .25rem .7rem
+    align-items: center
+    cursor: pointer
+    padding-block: .4rem
+
+    input[type="checkbox"]
+        appearance: auto
+        display: inline-block
+        position: static
+        opacity: 1
+        width: 1.15rem
+        height: 1.15rem
+        margin: 0
+
+    input[type="checkbox"]:focus-visible
+        outline: 2px solid currentColor
+        outline-offset: 3px
+
+    .digikam-reuse-state
+        grid-column: 2
+        font-size: .85em
+
+.pvi-tag-dialog.digikam-catalog
+    width: min(68rem, 94vw)
+
+.digikam-catalog-grid
+    display: grid
+    grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr))
+    gap: .7rem
+    margin-bottom: .8rem
+    figure, a
+        margin: 0
+        min-width: 0
+        display: grid
+        align-content: end
+        min-height: 7rem
+    img
+        width: 100%
+        height: 7rem
+        object-fit: contain
+    span
+        overflow: hidden
+        text-overflow: ellipsis
+        white-space: nowrap
+
+.digikam-settings input[type="text"]
+    box-sizing: border-box
+    display: block
+    width: 100%
+    margin-top: .35rem

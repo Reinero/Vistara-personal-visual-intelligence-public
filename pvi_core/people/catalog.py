@@ -17,6 +17,101 @@ VISIBLE_FILE_ROWS = """FROM asset_files f JOIN libraries l USING(library_id)
 VISIBLE = f"SELECT DISTINCT f.asset_id {VISIBLE_FILE_ROWS}"
 
 
+def original_face_source(tx, mode, group):
+    """Return a bound SQL source for original-image face counts and natural order."""
+    if not group:
+        return "SELECT asset_id,position AS ordinal FROM people_faces", {}
+    saved = """FROM json_each((
+        SELECT state FROM people_edits ORDER BY rev DESC LIMIT 1
+    ), '$.groups') AS saved WHERE saved.key=:original_group"""
+    args = {"original_group": group}
+    if tx.connection.execute(text("SELECT 1 " + saved), args).scalar():
+        return ("""
+            SELECT f.asset_id, faces.key AS ordinal
+            FROM people_faces f JOIN json_each((
+                SELECT saved.value """ + saved + """
+            ), '$.items') faces ON f.id=faces.value
+        """), args
+
+    return candidate_face_source(tx, mode, group)
+
+
+def clustering_step(heights, mode):
+    threshold = 0.06254200637340546
+    if mode.startswith("step-"):
+        try:
+            step = int(mode[5:])
+        except ValueError:
+            step = -1
+        if not 0 <= step <= len(heights):
+            raise PVIError("INVALID_STEP", "粒度已变化，请刷新", 409)
+        return step
+    if mode == "hdb":
+        return bisect_right(heights, threshold)
+    if mode not in {"fine", "standard", "coarse"}:
+        raise PVIError("INVALID_MODE", "未知算法或粒度", 422)
+    return bisect_right(heights, threshold * {"fine": 0.85, "standard": 1, "coarse": 1.15}[mode])
+
+
+def candidate_face_source(tx, mode, group):
+    # Cluster ordinals index the ordered observations, including hidden ones.
+    # Membership and exclusion of saved faces are resolved before aggregating assets.
+    if mode == "hdb":
+        source = """SELECT f.asset_id, f.ordinal, f.id FROM indexed_faces f
+            JOIN json_each((SELECT density FROM people_index)) d ON d.key=f.ordinal
+            WHERE (CASE WHEN d.value >= 0 THEN 'h' || d.value ELSE 'single-' || f.id END)=:candidate_group"""
+        args = {"candidate_group": group}
+    else:
+        tree = json.loads(tx.connection.execute(text("SELECT tree FROM people_index")).scalar_one())
+        heights = sorted({row[2] for row in tree})
+        step = clustering_step(heights, mode)
+        count = tx.connection.execute(text("SELECT count(*) FROM people_faces")).scalar_one()
+        positions = tree_group_positions(tree, heights[step - 1] if step else None, count, group)
+        source = """SELECT f.asset_id, leaf.key AS ordinal, f.id FROM json_each(:candidate_positions) leaf
+            JOIN indexed_faces f ON f.ordinal=leaf.value"""
+        args = {"candidate_positions": json.dumps(positions)}
+    return ("""
+        WITH indexed_faces AS (
+            SELECT id,asset_id,row_number() OVER (ORDER BY position)-1 AS ordinal FROM people_faces
+        ), matching_faces AS (""" + source + """)
+        SELECT asset_id,ordinal FROM matching_faces
+        WHERE id NOT IN (
+            SELECT member.value FROM json_each((
+                SELECT state FROM people_edits ORDER BY rev DESC LIMIT 1
+            ), '$.groups') g JOIN json_each(g.value, '$.items') member
+            WHERE member.type='text'
+        )
+    """), args
+
+
+def tree_group_positions(tree, cut, count, group):
+    try:
+        node = int(group[1:])
+    except ValueError:
+        return []
+    if node < 0 or group != f"t{node}":
+        return []
+    children, joined = {}, set()
+    if cut is not None:
+        for index, (left, right, height, _) in enumerate(tree):
+            if height > cut:
+                break
+            leaves = int(left), int(right)
+            children[count + index] = leaves
+            joined.update(leaves)
+    if node in joined or (node >= count and node not in children):
+        return []
+
+    positions, pending = [], [node]
+    while pending:
+        current = pending.pop()
+        if current < count:
+            positions.append(current)
+        else:
+            pending.extend(reversed(children[current]))
+    return positions
+
+
 def current(tx):
     row = tx.connection.execute(
         text("SELECT rev,state,previous FROM people_edits ORDER BY rev DESC LIMIT 1")
@@ -130,15 +225,6 @@ def people_filmstrip(assets, anchor):
     return film_neighbors(ids[first:first + count], position, len(ids), first)
 
 
-def people_filmstrip(assets, anchor):
-    ids = list(dict.fromkeys(assets))
-    if anchor not in ids:
-        return film_neighbors([anchor], 0, 1, 0)
-    position = ids.index(anchor)
-    first, count = film_window(len(ids), position)
-    return film_neighbors(ids[first:first + count], position, len(ids), first)
-
-
 class Catalog:
     def __init__(self, tx, *, membership_only=False):
         columns = "revision,tree,density" if membership_only else "revision,tree,density,distances"
@@ -169,19 +255,7 @@ class Catalog:
         return min(items, key=lambda a: (sum(self.distance(a, b) for b in items), a))
 
     def groups(self, mode, *, portraits=True):
-        threshold = 0.06254200637340546
-        step = bisect_right(self.heights, threshold)
-        if mode.startswith("step-"):
-            try:
-                step = int(mode[5:])
-            except ValueError:
-                step = -1
-            if not 0 <= step <= len(self.heights):
-                raise PVIError("INVALID_STEP", "粒度已变化，请刷新", 409)
-        elif mode != "hdb":
-            if mode not in {"fine", "standard", "coarse"}:
-                raise PVIError("INVALID_MODE", "未知算法或粒度", 422)
-            step = bisect_right(self.heights, threshold * {"fine": 0.85, "standard": 1, "coarse": 1.15}[mode])
+        step = clustering_step(self.heights, mode)
         taken = set()
         rows = []
 
@@ -257,8 +331,10 @@ class Catalog:
             )
         return sorted(result, key=lambda r: (r["distance"], r["key"]))[:3]
 
-    def view(self, mode):
-        groups, step = self.groups(mode)
+    def view(self, mode, *, portraits=None):
+        groups, step = self.groups(mode, portraits=portraits is None)
+        if portraits is not None:
+            portraits(groups)
         assigned = {i for g in groups if g["saved"] for i in g["items"]}
         return dict(
             version=self.version,

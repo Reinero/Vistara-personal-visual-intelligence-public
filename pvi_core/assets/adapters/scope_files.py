@@ -41,6 +41,29 @@ def final_path(stream):
     return Path(buffer.value.removeprefix("\\\\?\\"))
 
 
+def change_time_ns(path, info):
+    if os.name != "nt":
+        return info.st_ctime_ns
+    # Windows stat on Python 3.11 reports creation time in st_ctime.
+    # FileBasicInfo exposes the NTFS change time even if mtime was restored.
+    from ctypes import wintypes
+    api = ctypes.windll.kernel32
+    create = api.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    handle = create(str(path), 0x80, 7, None, 3, 0x00200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        return None
+    try:
+        basic = (ctypes.c_longlong * 5)()
+        if api.GetFileInformationByHandleEx(wintypes.HANDLE(handle), 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+            return (basic[3] - 116444736000000000) * 100 if basic[3] else None
+        return None
+    finally:
+        api.CloseHandle(wintypes.HANDLE(handle))
+
+
 class ScopeFiles:
     def __init__(self, images):
         self.images = images
@@ -171,7 +194,7 @@ class ScopeFiles:
                 ) from exc
             raise
 
-    def prepare(self, library, selection, limits, expected_root, progress):
+    def prepare(self, library, selection, limits, expected_root, progress, known=None, record=None):
         root, root_id = self.root(library)
         require(root_id == expected_root, "ROOT_POLICY_VIOLATION")
         started = time.monotonic()
@@ -185,16 +208,18 @@ class ScopeFiles:
             "errors": 0,
             "skipped_by_reason": {},
         }
+        known = known or {}
+        change_times = {}
+        counts.update(reused=0, originals_read=0)
         seen, directories, rows = set(), set(), []
         manifest_bytes = 0
 
         def check(size=0):
             counts["read_bytes"] += size
-            require(
-                counts["read_bytes"] <= limits["max_total_bytes"]
-                and time.monotonic() - started < limits["max_seconds"],
-                "SCOPE_LIMIT_EXCEEDED",
-            )
+            require(counts["read_bytes"] <= limits["max_total_bytes"], "SCOPE_LIMIT_EXCEEDED",
+                    f"本次读取超过 {limits['max_total_bytes']} 字节，重新准备可复用已核验文件。")
+            require(time.monotonic() - started < limits["max_seconds"], "SCOPE_LIMIT_EXCEEDED",
+                    f"范围准备超过 {limits['max_seconds']} 秒，重新准备可复用已完成的文件。")
             progress(counts)
 
         def excluded(rel):
@@ -218,7 +243,8 @@ class ScopeFiles:
                 return
             seen.add(key)
             counts["enumerated"] += 1
-            require(counts["enumerated"] <= limits["max_files"], "SCOPE_LIMIT_EXCEEDED")
+            require(counts["enumerated"] <= limits["max_files"], "SCOPE_LIMIT_EXCEEDED",
+                    f"扫描文件数超过上限 {limits['max_files']}。")
             check()
             rel = path.relative_to(root).as_posix()
             if excluded(rel):
@@ -237,7 +263,25 @@ class ScopeFiles:
                 skip("MODIFIED_TIME_FILTER")
             else:
                 counts["candidates"] += 1
-                item = self.hash_file(path, root, expected_root, limits["max_bytes"], check)
+                # Published catalog digests are provisional until the scoped consumer
+                # verifies content through inspect_item. Never use an in-flight asset.
+                saved = known.get(key)
+                changed = change_time_ns(path, info)
+                stamp = [info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino, changed]
+                change_times[key] = changed
+                catalog_match = (saved and len(saved) == 3 and saved[0] == stamp[:2]
+                                 and changed is not None and changed <= saved[2])
+                if saved and info.st_ino and changed is not None and (saved[0] == stamp or catalog_match):
+                    relative = path.relative_to(root).as_posix()
+                    normalized = os.path.normcase(relative).replace(chr(92), "/")
+                    item = dict(manifest_item_id=item_id(normalized), relative_path=relative, path_key=normalized,
+                                size=info.st_size, mtime_ns=info.st_mtime_ns, sha256=saved[1],
+                                file_identity={"device": info.st_dev, "inode": info.st_ino}, state="HASHED_PENDING_DECODE")
+                    item["hash_reused"] = True
+                    counts["reused"] += 1
+                else:
+                    counts["originals_read"] += 1
+                    item = self.hash_file(path, root, expected_root, limits["max_bytes"], check)
                 require(
                     item["size"] == info.st_size
                     and item["mtime_ns"] == info.st_mtime_ns
@@ -245,19 +289,24 @@ class ScopeFiles:
                     "CHANGED_DURING_READ",
                 )
                 manifest_bytes += len(canonical(item).encode("utf-8")) + 1
-                require(manifest_bytes <= limits["max_manifest_bytes"], "SCOPE_LIMIT_EXCEEDED")
+                require(manifest_bytes <= limits["max_manifest_bytes"], "SCOPE_LIMIT_EXCEEDED",
+                    f"扫描清单字节数超过上限 {limits['max_manifest_bytes']}。")
+                if record and (not saved or saved[0] != stamp):
+                    record(key, stamp, item["sha256"])
                 rows.append(item)
                 counts["hashed"] += 1
 
         def directory(path, recursive, depth):
             if excluded(path.relative_to(root).as_posix() if path != root else ""):
                 return
-            require(depth <= limits["max_depth"], "SCOPE_LIMIT_EXCEEDED")
+            require(depth <= limits["max_depth"], "SCOPE_LIMIT_EXCEEDED",
+                    f"扫描目录深度超过上限 {limits['max_depth']}。")
             key = path_key(path)
             if key not in directories:
                 directories.add(key)
                 counts["directories"] += 1
-            require(counts["directories"] <= limits["max_directories"], "SCOPE_LIMIT_EXCEEDED")
+            require(counts["directories"] <= limits["max_directories"], "SCOPE_LIMIT_EXCEEDED",
+                    f"扫描目录数超过上限 {limits['max_directories']}。")
             check()
             for child in self.entries(root, path.relative_to(root)):
                 check()
@@ -268,7 +317,8 @@ class ScopeFiles:
                     if child_key not in directories:
                         directories.add(child_key)
                         counts["directories"] += 1
-                    require(counts["directories"] <= limits["max_directories"], "SCOPE_LIMIT_EXCEEDED")
+                    require(counts["directories"] <= limits["max_directories"], "SCOPE_LIMIT_EXCEEDED",
+                    f"扫描目录数超过上限 {limits['max_directories']}。")
                     if not excluded(child.relative_to(root).as_posix()):
                         self.inspect_metadata(child, root)
                         if recursive:
@@ -285,5 +335,14 @@ class ScopeFiles:
             else:
                 file(path)
         check()
+        for item in rows:
+            path = root / item["relative_path"]
+            info = self.inspect_metadata(path, root)
+            require(change_time_ns(path, info) == change_times[path_key(path)], "CHANGED_DURING_READ")
+            require((info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino) ==
+                    (item["size"], item["mtime_ns"], item["file_identity"]["device"], item["file_identity"]["inode"]),
+                    "CHANGED_DURING_READ")
+            check()
+        require(identity(root) == expected_root, "ROOT_POLICY_VIOLATION")
         rows.sort(key=lambda row: row["path_key"])
         return rows, counts

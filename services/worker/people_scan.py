@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import psutil
@@ -17,6 +18,7 @@ from pvi_core.people.ann import active_pointer, delta_watermark
 from pvi_core.people.capacity import VECTOR_BYTES, check_exact_index, check_staging
 from pvi_core.people.catalog import VISIBLE
 from pvi_core.platform.file_safety import directory_guard
+from pvi_core.platform.process_owner import WindowsOwner
 
 
 def runtime():
@@ -44,15 +46,62 @@ def exact_budget(tx, path, old_count, count):
     )
 
 
+def stage_exact_distances(tx, destination):
+    rowid, size = tx.connection.execute(text("SELECT rowid,length(distances) FROM people_index")).one()
+    with destination.open("xb") as output:
+        if size:
+            db = tx.connection.connection.driver_connection
+            with db.blobopen("people_index", "distances", rowid, readonly=True) as distances:
+                shutil.copyfileobj(distances, output, length=1024**2)
+
+
+def people_command(interpreter, folder, phase):
+    if os.name != "nt":
+        return [interpreter, "-m", "pvi_core.people.infer", str(folder), phase], None
+
+    python = Path(interpreter)
+    venv = python.parent.parent
+    config = venv / "pyvenv.cfg"
+    environment = os.environ.copy()
+    if python.parent.name.lower() == "scripts" and config.is_file():
+        paths = dict(
+            (name.strip().lower(), value.strip())
+            for line in config.read_text(encoding="utf-8-sig").splitlines()
+            if "=" in line
+            for name, value in [line.split("=", 1)]
+        )
+        python = Path(paths.get("home", "")) / python.name
+        if not python.is_absolute() or not python.is_file():
+            raise PVIError("PEOPLE_RUNTIME_UNAVAILABLE", "人物扫描解释器的基础运行环境不可用。", 503)
+        site = str(venv / "Lib" / "site-packages")
+        previous = environment.get("PYTHONPATH")
+        environment["PYTHONPATH"] = os.pathsep.join([site, previous]) if previous else site
+    # Do not start native inference until the real interpreter belongs to the job.
+    bootstrap = (
+        "import sys;\n"
+        "if sys.stdin.buffer.read(1) == b'1':\n"
+        " import runpy; sys.argv = sys.argv[1:]; runpy.run_module(sys.argv[0], run_name='__main__')"
+    )
+    return [str(python), "-c", bootstrap, "pvi_core.people.infer", str(folder), phase], environment
+
+
 def run_model(c, cfg, folder, phase, jid, token, counts, stopping):
+    command, environment = people_command(cfg["python"], folder, phase)
     with (folder / f"{phase}.log").open("wb") as err:
         proc = subprocess.Popen(
-            [cfg["python"], "-m", "pvi_core.people.infer", str(folder), phase],
+            command,
             cwd=Path(__file__).resolve().parents[2],
+            stdin=subprocess.PIPE if environment is not None else None,
             stderr=err,
+            env=environment,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        owner = None
         try:
+            if environment is not None:
+                owner = WindowsOwner(proc)
+                proc.stdin.write(b"1")
+                proc.stdin.close()
             while proc.poll() is None:
                 if stopping.is_set():
                     break
@@ -62,13 +111,30 @@ def run_model(c, cfg, folder, phase, jid, token, counts, stopping):
                     previous = counts["scanned"]
                     while (folder / f"progress-{counts['scanned'] + 1}").exists():
                         counts["scanned"] += 1
+                        cumulative = (folder / f"progress-{counts['scanned']}").read_text()
+                        if cumulative.isdecimal():
+                            counts["faces"] = int(cumulative)
                     if counts["scanned"] != previous:
                         c.jobs.checkpoint(tx, jid, token, counts)
                 stopping.wait(0.35)
         finally:
-            if proc.poll() is None:
-                (folder / "stop").touch()
-            proc.wait()
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+                if proc.poll() is None:
+                    (folder / "stop").touch()
+                if not owner:
+                    proc.wait()
+                else:
+                    try:
+                        proc.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        owner.close()
+                        owner = None
+                        proc.wait()
+            finally:
+                if owner:
+                    owner.close()
     return proc.returncode
 
 
@@ -84,17 +150,35 @@ def model_succeeded(c, jid, token, stopping, returncode):
     return True
 
 
-def visible_selection(tx, selected):
+def visible_selection(tx, selected, progress=None):
     visible = text(VISIBLE + " AND f.asset_id IN :ids").bindparams(bindparam("ids", expanding=True))
-    return {
-        asset
-        for start in range(0, len(selected), 500)
-        for asset in tx.connection.execute(visible, {"ids": selected[start : start + 500]}).scalars()
-    }
+    found = set()
+    for start in range(0, len(selected), 500):
+        batch = selected[start:start + 500]
+        found.update(tx.connection.execute(visible, {"ids": batch}).scalars())
+        if progress:
+            progress(start + len(batch))
+    return found
 
 
 def run(c, job, stopping):
     jid, token = job["job_id"], job["lease_token"]
+    counts = {"selected": len(job["payload"]["assets"])}
+    def publish_stage(name):
+        counts["stage"] = name
+        with c.store.write() as tx:
+            c.jobs.checkpoint(tx, jid, token, counts)
+
+    last_selection_report = 0.0
+    def selection_progress(checked):
+        nonlocal last_selection_report
+        counts["checked"] = checked
+        now = time.monotonic()
+        if now - last_selection_report >= 1:
+            publish_stage("PEOPLE_SELECT")
+            last_selection_report = now
+
+    publish_stage("PEOPLE_SELECT")
     with c.store.read() as tx:
         selected = job["payload"]["assets"]
         auto_library = job["payload"].get("auto_library_id")
@@ -108,10 +192,11 @@ def run(c, job, stopping):
             text("SELECT asset_id FROM people_scans WHERE asset_id IN (SELECT value FROM json_each(:ids))"),
             {"ids": json.dumps(selected)},
         ).scalars())
-        if not set(selected) <= visible_selection(tx, selected):
+        if not set(selected) <= visible_selection(tx, selected, selection_progress):
             raise PVIError("SOURCE_CHANGED", "所选资产已变化，请重新选择。", 409)
         fresh = [k for k in selected if k not in seen]
-    counts = dict(selected=len(selected), reused=len(selected) - len(fresh), scanned=0, faces=0)
+    counts.update(selected=len(selected), reused=len(selected) - len(fresh), scanned=0, faces=0, prepared=0, prepared_bytes=0)
+    publish_stage("PEOPLE_PREPARE")
 
     def finish(tx):
         c.jobs.checkpoint(tx, jid, token, counts)
@@ -143,7 +228,24 @@ def run(c, job, stopping):
             else:
                 exact_budget(tx, folder, old_count, old_count)
         hashes = {}
+        next_cancel_check = 0.0
+
+        def staging_guard():
+            nonlocal next_cancel_check
+            if stopping.is_set():
+                raise PVIError("TASK_CANCELLED", "人物扫描暂存已停止", 409)
+            now = time.monotonic()
+            if now >= next_cancel_check:
+                next_cancel_check = now + 0.75
+                with c.store.write() as tx:
+                    counts["file_bytes"] = staged.tell()
+                    c.jobs.checkpoint(tx, jid, token, counts)
+                    if c.jobs.guard(tx, jid, token)["cancel_requested"]:
+                        raise PVIError("TASK_CANCELLED", "人物扫描已取消", 409)
+
         for asset in fresh:
+            if stopping.is_set():
+                return
             with c.store.read() as tx:
                 detail = c.assets.detail(tx, asset)
                 available = [f for f in detail["files"] if f["enabled"] and f["status"] == "AVAILABLE"]
@@ -152,27 +254,43 @@ def run(c, job, stopping):
                 src = available[0]
                 lib = c.scopes.library(tx, src["library_id"])
             check_staging(folder, src["size"])
-            with (folder / asset).open("xb") as staged:
-                _, hashes[asset] = files.stream_source(
-                    Path(src["normalized_path"]), Path(lib["root"]),
-                    min(files.source_limit("people"), src["size"]), expected=detail["sha256"], output=staged,
-                )
-        (folder / "request.json").write_text(json.dumps(dict(cfg, assets=fresh, source_hashes=hashes)), encoding="utf8")
+            try:
+                with (folder / asset).open("xb") as staged:
+                    _, hashes[asset] = files.stream_source(
+                        Path(src["normalized_path"]), Path(lib["root"]),
+                        min(files.source_limit("people"), src["size"]), expected=detail["sha256"], output=staged,
+                        guard=staging_guard,
+                    )
+                counts["prepared"] += 1
+                counts["prepared_bytes"] += src["size"]
+            except PVIError as exc:
+                if exc.code != "TASK_CANCELLED":
+                    raise
+                if not stopping.is_set():
+                    with c.store.write() as tx:
+                        c.jobs.finish(tx, jid, token, "CANCELLED")
+                return
+        request = dict(cfg, assets=fresh, source_hashes=hashes)
+        if job.get("parallel_people"):
+            request["share_model_decodes"] = True
+        (folder / "request.json").write_text(json.dumps(request), encoding="utf8")
+        counts.pop("file_bytes", None)
+        publish_stage("PEOPLE_DETECT")
         returncode = run_model(c, cfg, folder, "detect", jid, token, counts, stopping)
         if not model_succeeded(c, jid, token, stopping, returncode):
             return
         faces = json.loads((folder / "detected.json").read_text("utf8"))
         if (folder / "new.vec").stat().st_size != VECTOR_BYTES * len(faces):
             raise PVIError("PEOPLE_INDEX_INVALID", "新人物向量与观测数不一致。", 409)
+        counts.update(scanned=len(fresh), faces=len(faces))
         if faces and not bounded:
+            publish_stage("PEOPLE_CLUSTER")
             with c.store.read() as tx:
                 revision = tx.connection.execute(text("SELECT revision FROM people_index")).scalar_one()
                 if revision != index.revision:
                     raise PVIError("GENERATION_CHANGED", "扫描水位已变化，请重试", 409)
                 exact_budget(tx, folder, old_count, old_count + len(faces))
-                raw = tx.connection.execute(text("SELECT distances FROM people_index")).scalar_one()
-                (folder / "old.dist").write_bytes(raw)
-                del raw
+                stage_exact_distances(tx, folder / "old.dist")
                 with (folder / "old.vec").open("wb") as out:
                     for vec in tx.connection.execute(
                         text("SELECT feature FROM people_faces ORDER BY position")
@@ -185,6 +303,7 @@ def run(c, job, stopping):
                 return
             if (folder / "new.dist").stat().st_size != 4 * (old_count + len(faces)) ** 2:
                 raise PVIError("PEOPLE_INDEX_INVALID", "新人物距离与观测数不一致。", 409)
+        publish_stage("PEOPLE_COMMIT")
         with c.store.write() as tx:
             if c.jobs.guard(tx, jid, token)["cancel_requested"]:
                 c.jobs.finish(tx, jid, token, "CANCELLED")

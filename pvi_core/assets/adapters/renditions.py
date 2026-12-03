@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import re
 import time
 from pathlib import Path
@@ -182,12 +183,17 @@ class RenditionFiles:
 
     def _cache_files(self):
         files = {}
-        for path in self.root.iterdir():
-            try:
-                if path.suffix in {".bin", ".json", ".tmp"} and not has_link(path) and path.is_file():
-                    files[path.name] = path.stat()
-            except OSError:
-                continue
+        with os.scandir(self.root) as entries:
+            for entry in entries:
+                try:
+                    if not entry.name.endswith((".bin", ".json", ".tmp")) or entry.name in {".bin", ".json", ".tmp"}:
+                        continue
+                    entry_stat = entry.stat(follow_symlinks=False)
+                    if (stat.S_ISREG(entry_stat.st_mode) and not entry.is_symlink()
+                            and not getattr(entry_stat, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                        files[entry.name] = entry_stat
+                except OSError:
+                    continue
         return files
 
     def _cache_pairs(self, files):
@@ -297,10 +303,8 @@ class RenditionFiles:
             with directory_guard(self.root.parent):
                 self.root.mkdir(exist_ok=True)
             require(not has_link(self.root / (key + ".lock")), "ROOT_POLICY_VIOLATION")
-            require(not has_link(self.root / ".cache.lock"), "ROOT_POLICY_VIOLATION")
             with (
                 directory_guard(self.root),
-                FileLock(str(self.root / ".cache.lock"), timeout=10),
                 FileLock(str(self.root / (key + ".lock")), timeout=10),
             ):
                 try:
@@ -358,25 +362,28 @@ class RenditionFiles:
                     "byte_size": len(encoded),
                     "file": filename,
                 }
-                guard()
-                self._reserve_cache(self.cache_charge(len(encoded)) + self.cache_charge(16384), key)
-                guard()
-                for target, content in [
-                    (self.root / filename, encoded),
-                    (
-                        self.root / (key + ".json"),
-                        canonical({"data": data, "checksum": checksum(data)}).encode(),
-                    ),
-                ]:
-                    temporary = self.root / (uid() + ".tmp")
-                    try:
-                        require(not has_link(target), "ROOT_POLICY_VIOLATION")
-                        with temporary.open("xb") as stream:
-                            stream.write(content)
-                            stream.flush()
-                            os.fsync(stream.fileno())
-                        guard()
-                        os.replace(temporary, target)
-                    finally:
-                        temporary.unlink(missing_ok=True)
-                return self.metadata(sha, name)
+                lock = self.root / ".cache.lock"
+                require(not has_link(lock), "ROOT_POLICY_VIOLATION")
+                with FileLock(str(lock), timeout=10):
+                    guard()
+                    self._reserve_cache(self.cache_charge(len(encoded)) + self.cache_charge(16384), key)
+                    guard()
+                    for target, content in [
+                        (self.root / filename, encoded),
+                        (
+                            self.root / (key + ".json"),
+                            canonical({"data": data, "checksum": checksum(data)}).encode(),
+                        ),
+                    ]:
+                        temporary = self.root / (uid() + ".tmp")
+                        try:
+                            require(not has_link(target), "ROOT_POLICY_VIOLATION")
+                            with temporary.open("xb") as stream:
+                                stream.write(content)
+                                stream.flush()
+                                os.fsync(stream.fileno())
+                            guard()
+                            os.replace(temporary, target)
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                    return self.metadata(sha, name)

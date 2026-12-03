@@ -5,12 +5,14 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import Request
+from fastapi.responses import JSONResponse
 from pydantic import Field
 from sqlalchemy import text
 
 from pvi_core.assets.adapters.files import path_key
 from pvi_core.assets.adapters.scope_files import final_path
 from pvi_core.assets.scope_types import relative_path
+from pvi_core.kernel.people_move_reservation import file_reserved, require_unreserved_file
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.config import StrictModel
@@ -81,7 +83,13 @@ def checked_file(source, expected, digest):
     handle = create(str(source), 0x80010000, 1, None, 3, 0x00200000, None)
     if handle == wintypes.HANDLE(-1).value:
         raise PVIError("FILE_BUSY", "文件正在使用或不可访问。", 409)
-    with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), "rb") as stream:
+    api.CloseHandle.argtypes = [wintypes.HANDLE]
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        api.CloseHandle(handle)
+        raise
+    with os.fdopen(descriptor, "rb") as stream:
         info = os.fstat(stream.fileno())
         require(
             not has_link(source) and path_key(final_path(stream)) == path_key(source)
@@ -125,11 +133,23 @@ def selected_file(c, tx, aid, body):
 
 
 def register_gallery_files(app, c, mutate):
+    from services.api.local_file_moves import (
+        execute,
+        operation_lock,
+        recover_pending,
+        register_recovery,
+        reserve,
+        validate_catalogue,
+    )
+
+    register_recovery(c)
+
     @app.post("/api/assets/{aid}/delete-file")
     def delete(aid: str, body: Delete, request: Request):
         require(os.name == "nt", "WINDOWS_REQUIRED")
 
         def write(tx):
+            require_unreserved_file(tx, body.file_id)
             asset, row = selected_file(c, tx, aid, body)
             require(not c.jobs.busy(tx, row["library_id"]), "LIBRARY_BUSY", "请等待此合集扫描结束后再删除。")
             source = Path(row["normalized_path"])
@@ -152,8 +172,13 @@ def register_gallery_files(app, c, mutate):
 
     @app.get("/api/assets/{aid}/file-actions")
     def locations(aid: str):
+        from pvi_core.assets.adapters.digikam_ratings import source_ratings
+        from pvi_core.workflows.digikam_import import source_comments
+
         with c.store.read() as tx:
             asset = c.assets.detail(tx, aid)
+            ratings = source_ratings(tx, aid)
+            comments = source_comments(tx, aid)
         require(not asset["hidden"], "NOT_FOUND", status=404)
         files = []
         for row in asset["files"]:
@@ -166,7 +191,11 @@ def register_gallery_files(app, c, mutate):
                         "identity": identity(path),
                     }
                 )
-        return {"files": files}
+        if not files:
+            with c.store.read() as tx:
+                recovering = any(file_reserved(tx, row["file_id"]) for row in asset["files"])
+            require(not recovering, "PEOPLE_MOVE_BUSY", "原图正在改名、移动或恢复，请稍后刷新。")
+        return {"files": files, "digikam_ratings": ratings, "digikam_comments": comments}
 
     @app.post("/api/assets/{aid}/rename-file")
     def rename(aid: str, body: Rename, request: Request):
@@ -177,48 +206,51 @@ def register_gallery_files(app, c, mutate):
                 raise ValueError()
         except ValueError as exc:
             raise PVIError("INVALID_NAME", "请输入同目录下的合法文件名。", 422) from exc
-        moved = []
+        key = request.headers.get("idempotency-key", "")
+        require(bool(key) and len(key) <= 128, "IDEMPOTENCY_KEY_REQUIRED", "缺少有效的操作标识。", 422)
+        args = (request.method, request.url.path, key, request.state.payload)
+        with operation_lock(c):
+            replayed = c.store.replay(*args)
+            if replayed:
+                status, result = replayed
+                return JSONResponse(result, status_code=status)
+            recover_pending(c)
+            with c.store.read() as tx:
+                asset, row = selected_file(c, tx, aid, body)
+                library_id = row["library_id"]
+                old = Path(row["normalized_path"])
+                new = old.with_name(name)
+                require(old.is_relative_to(Path(row["root"])) and new.suffix.lower() == old.suffix.lower(),
+                        "INVALID_NAME", "请保留原扩展名。")
+                require(path_key(old) != path_key(new), "INVALID_NAME", "新旧文件名相同或仅大小写不同。")
+                occupied = tx.connection.execute(
+                    text("SELECT 1 FROM asset_files WHERE library_id=:lib AND normalized_path=:path"),
+                    {"lib": library_id, "path": path_key(new)},
+                ).scalar()
+                require(not occupied, "NAME_CONFLICT", "此名称已有登记。")
+            require(not has_link(old) and not has_link(new), "ROOT_POLICY_VIOLATION")
+            require(not (old.exists() and new.exists()), "NAME_CONFLICT", "同目录已有同名文件。")
+            intent = {
+                "folder": str(old.parent), "create": False, "library_id": library_id,
+                "roots": {library_id: row["root"]},
+                "rows": [{
+                    "file_id": body.file_id, "asset_id": aid, "library_id": library_id,
+                    "revision": body.revision, "sha256": asset["sha256"], "identity": body.identity,
+                    "source": str(old), "target": str(new), "target_key": path_key(new),
+                }],
+            }
+            with c.store.write() as tx:
+                reserve(c, tx, intent, conflict_code="FILE_REVISION_CONFLICT")
 
-        def write(tx):
-            data, row = selected_file(c, tx, aid, body)
-            old = Path(row["normalized_path"])
-            new = old.with_name(name)
-            require(
-                old.is_relative_to(Path(row["root"])) and new.suffix.lower() == old.suffix.lower(),
-                "INVALID_NAME",
-                "请保留原扩展名。",
-            )
-            require(path_key(old) != path_key(new), "INVALID_NAME", "新旧文件名相同或仅大小写不同。")
-            with directory_guard(old.parent):
-                require(not has_link(old) and not has_link(new), "ROOT_POLICY_VIOLATION")
-                require(
-                    not tx.connection.execute(
-                        text("SELECT 1 FROM asset_files WHERE library_id=:lib AND normalized_path=:path"),
-                        {"lib": row["library_id"], "path": path_key(new)},
-                    ).scalar(),
-                    "NAME_CONFLICT",
-                    "此名称已有登记。",
-                )
-                source = old if old.exists() else new
-                require(source.is_file() and identity(source) == body.identity, "FILE_CHANGED")
-                if source == old:
-                    require(not new.exists(), "NAME_CONFLICT", "同目录已有同名文件。")
-                checked_rename(source, new, body.identity, data["sha256"])
-                if source == old:
-                    moved.append((old, new))
+            def finalize(tx):
+                validate_catalogue(c, tx, intent, conflict_code="FILE_REVISION_CONFLICT")
                 tx.connection.execute(
-                    text("UPDATE asset_files SET normalized_path=:p,revision=revision+1 WHERE file_id=:id"),
-                    {"p": path_key(new), "id": body.file_id},
+                    text("UPDATE asset_files SET normalized_path=:path,revision=revision+1 WHERE file_id=:id"),
+                    {"path": path_key(new), "id": body.file_id},
                 )
                 c.store.bump(tx, "catalog")
                 c.store.audit(tx, "assets.rename", aid, {"file_id": body.file_id})
                 return 200, {"asset_id": aid, "file_id": body.file_id, "name": name}
 
-        try:
-            return mutate(request, write)
-        except Exception:
-            for old, new in moved:
-                with directory_guard(old.parent):
-                    if not old.exists() and new.is_file() and identity(new) == body.identity:
-                        new.rename(old)
-            raise
+            status, result = execute(c, args, intent, finalize)
+            return JSONResponse(result, status_code=status)

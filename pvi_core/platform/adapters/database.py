@@ -16,7 +16,7 @@ from sqlalchemy.exc import OperationalError
 from pvi_core.kernel.time_bounds import iso_utc_nanoseconds
 from pvi_core.kernel.types import PVIError, now, uid
 
-SCHEMA_HEAD = "0037_source_build_checkpoints"
+SCHEMA_HEAD = "0045_digikam_comments"
 
 
 def file_birth_ns(path):
@@ -30,6 +30,7 @@ def file_birth_ns(path):
 @dataclass
 class SQLTransaction:
     connection: Connection
+    organization_checked_at: int | None = None
 
 
 class Database:
@@ -52,6 +53,11 @@ class Database:
             )
             dbapi.create_function("pvi_iso_ns", 1, lru_cache(maxsize=4096)(iso_utc_nanoseconds), deterministic=True)
             dbapi.create_function("pvi_file_birth_ns", 1, file_birth_ns)
+            from pvi_core.platform.file_safety import path_key
+
+            dbapi.create_function(
+                "pvi_scan_path", 2, lambda root, relative: path_key(Path(root) / relative), deterministic=True
+            )
 
     def initialize(self):
         new_database = not self.path.exists() or self.path.stat().st_size == 0
@@ -133,6 +139,14 @@ class Database:
                 "0034_source_input_artifact",
                 "0035_source_input_page_codec",
                 "0036_source_input_page_pool",
+                "0037_source_build_checkpoints",
+                "0038_ingest_failure_details",
+                "0039_home_exact_count",
+                "0040_digikam_catalog",
+                "0041_people_asset_lookup",
+                "0042_sidebar_visibility",
+                "0043_digikam_import",
+                "0044_digikam_ratings",
             }
         ):
             raise PVIError("SCHEMA_MISMATCH", "Unsupported database revision", 503)

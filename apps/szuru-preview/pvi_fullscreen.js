@@ -2,7 +2,7 @@
 
 const PostList = require("./models/post_list.js");
 const Post = require("./models/post.js");
-const { originalSupported, psdCompositeUrl } = require("./pvi_detail_preview.js");
+const { originalSupported, psdCompositeUrl, neighbors, prepare, release } = require("./pvi_detail_preview.js");
 const router = require("./router.js");
 const { call } = require("./pvi_workstation.js");
 
@@ -24,6 +24,38 @@ function register() {
             pendingImage,
             sequence = 0,
             ownsFullscreen = false;
+        const scope = JSON.stringify([params.home,params.query,params.terms,params.source,params.mode,
+            params.sort,params.snapshot,params.people]);
+        const cache = new Map();
+        const thumbnails = new Map();
+        function smallFrame(asset) {
+            let frame = thumbnails.get(asset);
+            if (!frame) {
+                frame = new Image();
+                frame.src = "/media/" + encodeURIComponent(asset) + "/thumbnail";
+                frame.decode().catch(() => {});
+                thumbnails.set(asset, frame);
+            }
+            return frame;
+        }
+        function preview(asset) {
+            const entry = prepare(asset);
+            entry.ready = false;
+            entry.promise.then(() => {entry.ready = true;}, () => {});
+            return entry;
+        }
+        let activePreview, loadingThumbnail, queuedSteps = 0;
+        function discard(entry) {
+            if (!entry) return;
+            entry.abort.abort();
+            entry.promise.then(img => { if (img !== image) release(img); }, () => {});
+        }
+        function move(direction) {
+            const target = direction > 0 ? nextId : prevId;
+            if (target) load(target);
+            else if (navigating) queuedSteps += direction;
+        }
+        let navigating = false;
         function control(label, fn) {
             const button = document.createElement("button");
             button.textContent = label;
@@ -31,8 +63,8 @@ function register() {
             bar.append(button);
             return button;
         }
-        const previous = control("← 上一张", () => load(prevId));
-        const next = control("下一张 →", () => load(nextId));
+        const previous = control("← 上一张", () => move(-1));
+        const next = control("下一张 →", () => move(1));
         const close = control("退出全屏", () => dialog.close());
         bar.append(status);
         dialog.append(image, bar);
@@ -44,8 +76,14 @@ function register() {
             "close",
             () => {
                 sequence++;
+                for (const frame of thumbnails.values()) frame.removeAttribute("src");
+                thumbnails.clear();
+                for (const entry of cache.values()) discard(entry);
+                discard(activePreview);
+                if (loadingThumbnail && loadingThumbnail !== image) loadingThumbnail.removeAttribute("src");
+                release(image);
                 document.removeEventListener("fullscreenchange", changed);
-                if (pendingImage) pendingImage.removeAttribute("src");
+                if (pendingImage && pendingImage !== image) pendingImage.removeAttribute("src");
                 image.removeAttribute("src");
                 delete document.body.dataset.pviViewerFullscreen;
                 if (ownsFullscreen && document.fullscreenElement)
@@ -77,50 +115,96 @@ function register() {
         async function load(asset) {
             if (!asset) return;
             const ticket = ++sequence;
-            if (pendingImage) pendingImage.removeAttribute("src");
+            if (pendingImage && pendingImage !== image) pendingImage.removeAttribute("src");
             pendingImage = null;
-            previous.disabled = next.disabled = true;
-            status.textContent = "正在读取原图…";
-            try {
-                const adjacent = PostList.getAround(asset, params, {noProgress: true}).catch(() => null);
-                const post = await Post.get(asset, {noProgress: true});
-                if (ticket !== sequence) return;
-                const original = originalSupported(post);
-                const replacement = new Image();
-                pendingImage = replacement;
-                const psd = post.assetFormat === "PSD";
-                const regular = "/media/" + encodeURIComponent(asset) + (original ? "/original" : "/detail");
-                replacement.alt = psd ? "PSD 原始合成" : original ? "原图" : "适屏预览";
-                replacement.src = psd ? psdCompositeUrl(asset) : regular;
-                let high = psd;
-                try {
-                    await replacement.decode();
-                } catch (error) {
-                    if (!psd || ticket !== sequence) throw error;
-                    high = false;
-                    replacement.src = regular;
-                    await replacement.decode();
-                }
-                if (ticket !== sequence) return;
+            discard(activePreview);
+            if (loadingThumbnail && loadingThumbnail !== image) loadingThumbnail.removeAttribute("src");
+            loadingThumbnail = null;
+            const entry = cache.get(asset) || preview(asset);
+            cache.delete(asset);
+            activePreview = entry;
+            function paint(replacement) {
+                if (ticket !== sequence || !dialog.open) return false;
                 replacement.dataset.assetId = asset;
                 image.replaceWith(replacement);
+                release(image);
                 image.removeAttribute("src");
                 image = replacement;
-                status.textContent = high ? "PSD 高清原始合成" : original ? "" : "正在全屏显示适屏预览";
-                const around = await adjacent;
+                return true;
+            }
+            prevId = nextId = null;
+            navigating = true;
+            previous.disabled = next.disabled = false;
+            neighbors(scope,asset,id => PostList.getAround(id,params,{noProgress:true})).then(around => {
                 if (ticket !== sequence) return;
-                prevId = around && around.prev && around.prev.id;
-                nextId = around && around.next && around.next.id;
-            } catch (error) {
-                if (ticket === sequence)
-                    status.textContent = "无法显示此原图：" + error.message;
-            } finally {
-                if (ticket === sequence) {
-                    if (pendingImage && pendingImage !== image) pendingImage.removeAttribute("src");
-                    pendingImage = null;
-                    previous.disabled = !prevId;
-                    next.disabled = !nextId;
+                navigating = false;
+                prevId = around.prev && around.prev.id;
+                nextId = around.next && around.next.id;
+                previous.disabled = !prevId;
+                next.disabled = !nextId;
+                const keep = [nextId,prevId].filter(Boolean);
+                for (const [id,frame] of thumbnails) {
+                    if (!keep.includes(id) && id !== asset) {
+                        if (frame !== image) frame.removeAttribute("src");
+                        thumbnails.delete(id);
+                    }
                 }
+                for (const id of keep) smallFrame(id);
+                for (const [id, old] of cache) {
+                    if (!keep.includes(id)) { cache.delete(id); discard(old); }
+                }
+                for (const id of keep) if (!cache.has(id)) {
+                    const warm = preview(id);
+                    cache.set(id,warm);
+                    warm.promise.catch(() => { if (cache.get(id) === warm) cache.delete(id); });
+                }
+                if (queuedSteps) {
+                    const step = Math.sign(queuedSteps);
+                    queuedSteps -= step;
+                    if (step > 0 ? nextId : prevId) move(step);
+                    else queuedSteps = 0;
+                }
+            }).catch(() => {
+                if (ticket === sequence) {
+                    navigating = false; queuedSteps = 0;
+                    previous.disabled = next.disabled = true;
+                    status.textContent = "相邻图片暂不可用";
+                }
+            });
+            status.textContent = "";
+            let fitted = false;
+            if (!entry.ready) {
+                const low = smallFrame(asset);
+                thumbnails.delete(asset);
+                loadingThumbnail = low;
+                low.decode().then(() => {
+                    if (!fitted && image.dataset.assetId !== asset) paint(low);
+                }).catch(() => {});
+            }
+            const fit = entry.promise.then(ready => {
+                if (!fitted && paint(ready)) fitted = true;
+                else release(ready);
+            });
+            fit.catch(() => {});
+            try {
+                // A held arrow can advance several frames before a full-resolution decode finishes.
+                await new Promise(resolve => setTimeout(resolve, 90));
+                if (ticket !== sequence) return;
+                const post = await Post.get(asset, {noProgress:true});
+                if (ticket !== sequence) return;
+                const psd = post.assetFormat === "PSD";
+                if (!psd && !originalSupported(post)) { await fit; return; }
+                const high = new Image();
+                pendingImage = high;
+                high.src = psd ? psdCompositeUrl(asset) : "/media/"+encodeURIComponent(asset)+"/original";
+                await high.decode();
+                if (paint(high)) {
+                    fitted = true;
+                    high.alt = psd ? "PSD 高清原始合成" : "原图";
+                }
+            } catch (error) {
+                if (ticket === sequence) status.textContent = image.dataset.assetId === asset
+                    ? "正在全屏显示适屏预览" : "无法显示图片：" + error.message;
             }
         }
         viewer = { dialog, previous, next };
@@ -147,8 +231,11 @@ function register() {
     }
     function target(node) {
         const tile = node && node.closest(".pvi-library-tile");
-        if (tile)
-            return [tile.dataset.assetId, tile, { home: tile.dataset.home }];
+        if (tile) {
+            tile.dispatchEvent(new Event("pvi-fullscreen-select"));
+            const home = tile.dataset.home;
+            return [tile.dataset.assetId, tile, {home,source:home ? JSON.parse(home).source : undefined}];
+        }
         const detail = document.querySelector(".post-view [data-asset-id]");
         if (detail)
             return [
@@ -297,7 +384,7 @@ function register() {
                     return;
                 event.preventDefault();
                 event.stopImmediatePropagation();
-                if (event.repeat) return;
+                if (event.repeat && !event.key.startsWith("Arrow")) return;
                 if (event.key === "ArrowLeft") viewer.previous.click();
                 else if (event.key === "ArrowRight") viewer.next.click();
                 else viewer.dialog.close();

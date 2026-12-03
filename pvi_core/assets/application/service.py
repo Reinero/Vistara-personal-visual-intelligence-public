@@ -17,8 +17,8 @@ class Assets:
     def path_recovery_snapshot(self, tx, library_id):
         return self.repository.path_recovery_snapshot(tx, library_id)
 
-    def verify_root_mapping(self, snapshot, target_root):
-        return self.files.verify_root_mapping(snapshot, target_root)
+    def verify_root_mapping(self, snapshot, target_root, *, max_seconds=None, pin_files=True, evidence=None):
+        return self.files.verify_root_mapping(snapshot, target_root, max_seconds=max_seconds, pin_files=pin_files, evidence=evidence)
 
     def relocate_root(self, tx, expected, verified):
         return self.repository.relocate_root(tx, expected, verified)
@@ -137,6 +137,12 @@ class Assets:
     def personal_library(self, tx, *args):
         return self.repository.personal_library(tx, *args)
 
+    def rating_history_scope(self, tx, rating, start_ns, before_ns):
+        return self.repository.rating_history_scope(tx, rating, start_ns, before_ns)
+
+    def rating_history_events(self, tx, asset_id, rating, start_ns, before_ns, offset, limit):
+        return self.repository.rating_history_events(tx, asset_id, rating, start_ns, before_ns, offset, limit)
+
     def path_state(self, tx, library_id, path):
         return self.repository.path_state(tx, library_id, path)
 
@@ -209,12 +215,15 @@ class Assets:
     def failed_file(self, tx, *args, **kwargs):
         return self.repository.failed_file(tx, *args, **kwargs)
 
+    def ingest_source_budget(self):
+        return self.files.source_budget("ingest")
+
     def finish_scan(self, tx, *args):
         return self.repository.finish_scan(tx, *args)
 
-    def reuse(self, tx, library_id, path, scan_id):
+    def reuse(self, tx, library_id, path, scan_id, *, stamp=None, mark_seen=True):
         """Use metadata only for an unchanged, previously verified file."""
-        identity = self.repository.reuse(tx, library_id, path, scan_id)
+        identity = self.repository.reuse(tx, library_id, path, scan_id, stamp=stamp, mark_seen=mark_seen)
         if identity:
             info = self.repository.detail(tx, identity)
             try:
@@ -252,9 +261,29 @@ class Assets:
                 asset["hidden"] or not any(f["enabled"] and f["status"] == "AVAILABLE" for f in asset["files"])
             ):
                 raise PVIError("ASSET_NOT_FOUND", "图像不在当前图库。", 404)
-        if not asset["thumbnail_ref"]:
+        ref = asset["thumbnail_ref"]
+        if not ref:
             raise PVIError("THUMBNAIL_NOT_READY", "Thumbnail not ready", 404)
-        return self.files.thumbnail(asset["thumbnail_ref"])
+        try:
+            return self.files.thumbnail(ref)
+        except PVIError as exc:
+            from pvi_core.assets.adapters.digikam_thumbnails import REF
+
+            if exc.code != "THUMBNAIL_NOT_READY" or not REF.fullmatch(ref):
+                raise
+            for entry in asset["files"]:
+                if entry["enabled"] and entry["status"] == "AVAILABLE":
+                    try:
+                        return self.files.rebuild_digikam_thumbnail(
+                            ref, Path(entry["normalized_path"]), Path(entry["root"]), asset["sha256"]
+                        )
+                    except PVIError as fallback:
+                        if fallback.code not in {
+                            "ASSET_FILE_MISSING", "ASSET_CONTENT_CHANGED", "CHANGED_DURING_READ",
+                            "PATH_OUTSIDE_LIBRARY", "FILE_TOO_LARGE",
+                        }:
+                            raise
+            raise
 
     def legacy_metadata(self, asset_id, formats, library_ids=None):
         from pvi_core.assets.adapters.legacy_metadata import read_legacy

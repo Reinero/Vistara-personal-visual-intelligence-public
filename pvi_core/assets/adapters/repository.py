@@ -7,6 +7,7 @@ from sqlalchemy import bindparam, text
 from pvi_core.assets.adapters.browse import CatalogBrowse
 from pvi_core.assets.adapters.files import path_key
 from pvi_core.assets.adapters.organization import AssetOrganization
+from pvi_core.kernel.people_move_reservation import file_reserved, require_unreserved_libraries
 from pvi_core.kernel.types import PVIError, now, uid
 
 
@@ -17,6 +18,7 @@ class SQLAssets:
         return snapshot(self, tx, library_id)
 
     def relocate_root(self, tx, expected, verified):
+        require_unreserved_libraries(tx, (expected["library"]["library_id"],))
         from pvi_core.assets.adapters.path_recovery import relocate
 
         return relocate(self, tx, expected, verified)
@@ -138,6 +140,16 @@ class SQLAssets:
 
         return personal_library(self.store, self.organization, tx, *args)
 
+    def rating_history_scope(self, tx, rating, start_ns, before_ns):
+        from pvi_core.assets.adapters.personal_library import rating_history_scope
+
+        return rating_history_scope(self.organization, tx, rating, start_ns, before_ns)
+
+    def rating_history_events(self, tx, asset_id, rating, start_ns, before_ns, offset, limit):
+        from pvi_core.assets.adapters.personal_library import rating_history_events
+
+        return rating_history_events(tx, asset_id, rating, start_ns, before_ns, offset, limit)
+
     def path_state(self, tx, library_id, path):
         row = (
             tx.connection.execute(
@@ -152,6 +164,8 @@ class SQLAssets:
         return dict(row) if row else None
 
     def invalidate_revision(self, tx, file_id, revision, code):
+        if file_reserved(tx, file_id):
+            return
         result = tx.connection.execute(
             text("""UPDATE asset_files SET status='UNREADABLE',error_code=:e,
           revision=revision+1 WHERE file_id=:f AND revision=:r"""),
@@ -223,6 +237,7 @@ class SQLAssets:
         return self.library(tx, identity)
 
     def set_enabled(self, tx, library_id, enabled, expected_revision):
+        require_unreserved_libraries(tx, (library_id,))
         library = self.library(tx, library_id)
         if library["retired_at"]:
             raise PVIError("LIBRARY_RETIRED", "合集登记已退役", 409)
@@ -263,6 +278,7 @@ class SQLAssets:
         """), {"sha": digest}).mappings().one_or_none()
 
     def record(self, tx, library_id, path, info, scan_id):
+        require_unreserved_libraries(tx, (library_id,))
         c = tx.connection
         asset_id = c.execute(
             text("SELECT asset_id FROM assets WHERE sha256=:sha AND retired_at IS NULL"), {"sha": info.sha256}
@@ -327,7 +343,22 @@ class SQLAssets:
             self.store.bump(tx, catalog_append=old is None)
         return asset_id
 
+    def attach_verified_original(self, tx, library_id, path, asset_id, stamp):
+        require_unreserved_libraries(tx, (library_id,))
+        file_id = uid()
+        row = tx.connection.execute(text("""
+            INSERT INTO asset_files(file_id,library_id,normalized_path,asset_id,size,mtime_ns,status)
+            SELECT :file,:library,:path,a.asset_id,:size,:mtime,'AVAILABLE' FROM assets a
+            WHERE a.asset_id=:asset AND a.retired_at IS NULL
+            ON CONFLICT(library_id,normalized_path) DO NOTHING RETURNING file_id
+        """), {"file": file_id, "library": library_id, "path": path_key(path), "asset": asset_id,
+               "size": stamp[0], "mtime": stamp[1]}).scalar()
+        if row is None:
+            raise PVIError("DIGIKAM_IMPORT_STALE", "原文件登记已变化，请重试导入。", 409)
+        return row
+
     def failed_file(self, tx, library_id, path, code, scan_id, *, stamp=(None, None)):
+        require_unreserved_libraries(tx, (library_id,))
         tx.connection.execute(
             text("""INSERT INTO asset_files(file_id,library_id,normalized_path,last_seen_scan,status,error_code,size,mtime_ns)
             VALUES(:id,:lib,:p,:scan,'UNREADABLE',:err,:size,:mtime) ON CONFLICT(library_id,normalized_path)
@@ -339,6 +370,8 @@ class SQLAssets:
         self.store.bump(tx)
 
     def invalidate(self, tx, file_id, code):
+        if file_reserved(tx, file_id):
+            return
         tx.connection.execute(
             text(
                 "UPDATE asset_files SET status='UNREADABLE',error_code=:err,revision=revision+1 WHERE file_id=:id"
@@ -364,7 +397,7 @@ class SQLAssets:
             {"s": scan_id, "l": library_id, "p": path_key(path)},
         )
 
-    def reuse(self, tx, library_id, path, scan_id):
+    def reuse(self, tx, library_id, path, scan_id, *, stamp=None, mark_seen=True):
         row = (
             tx.connection.execute(
                 text(
@@ -376,12 +409,17 @@ class SQLAssets:
             .mappings()
             .first()
         )
-        try:
-            stat = path.stat()
-        except OSError:
+        if not row or not row["asset_id"]:
             return None
-        if row and row["asset_id"] and row["size"] == stat.st_size and row["mtime_ns"] == stat.st_mtime_ns:
-            self.seen(tx, library_id, path, scan_id)
+        if stamp is None:
+            try:
+                stat = path.stat()
+            except OSError:
+                return None
+            stamp = (stat.st_size, stat.st_mtime_ns)
+        if (row["size"], row["mtime_ns"]) == stamp:
+            if mark_seen:
+                self.seen(tx, library_id, path, scan_id)
             return row["asset_id"]
         return None
 

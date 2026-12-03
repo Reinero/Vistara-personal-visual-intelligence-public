@@ -58,6 +58,77 @@ def scan(container, client, receipt):
     return result
 
 
+def finish_thumbnail_compaction(container, operation):
+    job_id = operation["scan"]["checkpoint"]["thumbnail_job_id"]
+    with container.store.read() as tx:
+        assert container.jobs.get(tx, job_id)["state"] == "QUEUED"
+    run_worker(container, once=True)
+    with container.store.read() as tx:
+        job = container.jobs.get(tx, job_id)
+    assert job["state"] == "SUCCEEDED", job
+    return job["checkpoint"]
+
+
+def test_background_removal_waits_for_existing_ingest(container, client, source):
+    added = add(client, source)
+    library = added["library_id"]
+    selection = {"action": "remove", "library_id": library, "background": True}
+    view = preview(client, selection)
+    assert view["wait_for_tasks"] and not view["blockers"]
+    operation = str(uuid4())
+    accepted = confirm(client, selection, view, operation)
+    assert accepted.status_code == 202, accepted.text
+    assert catalog(container, "SELECT retired_at FROM libraries WHERE library_id=:lib", lib=library) == [(None,)]
+    assert client.get(BASE + "/" + operation).json()["scan"]["state"] == "QUEUED"
+    run_worker(container, once=True)
+    run_worker(container, once=True)
+    finished = client.get(BASE + "/" + operation).json()
+    assert finished["scan"]["error"]["code"] == "COLLECTION_PREVIEW_STALE", finished
+    fresh = confirm(client, selection)
+    assert fresh.status_code == 202
+    for _ in range(4):
+        run_worker(container, once=True)
+    assert client.get(BASE + "/" + fresh.json()["operation_id"]).json()["scan"]["state"] == "SUCCEEDED"
+    assert catalog(container, "SELECT retired_at FROM libraries WHERE library_id=:lib", lib=library)[0][0]
+    assert any(source.iterdir())
+
+
+def test_background_removal_preserves_asset_added_after_confirmation(container, client, source):
+    added = add(client, source)
+    finish_thumbnail_compaction(container, scan(container, client, added))
+    library = added["library_id"]
+    selection = {"action": "remove", "library_id": library, "background": True}
+    operation = confirm(client, selection).json()["operation_id"]
+    Image.new("RGB", (13, 19), "magenta").save(source / "after-confirm.png")
+    with container.store.write() as tx:
+        container.workflows.queue(tx, library, catalog_only=True)
+    run_worker(container, once=True)
+    run_worker(container, once=True)
+    assert client.get(BASE + "/" + operation).json()["scan"]["error"]["code"] == "COLLECTION_PREVIEW_STALE"
+    assert catalog(container, """SELECT a.retired_at FROM asset_files f JOIN assets a USING(asset_id)
+                                 WHERE normalized_path LIKE '%after-confirm.png'""") == [(None,)]
+
+
+def test_waiting_removal_skips_claim_until_dependency_finishes(container, client, source):
+    added = add(client, source)
+    finish_thumbnail_compaction(container, scan(container, client, added))
+    library = added["library_id"]
+    with container.store.write() as tx:
+        dependency = container.jobs.submit_thumbnail_compaction(tx, {"library_id": library})
+    selection = {"action": "remove", "library_id": library, "background": True}
+    accepted = confirm(client, selection).json()
+    run_worker(container, once=True)
+    waiting = client.get(BASE + "/" + accepted["operation_id"]).json()["scan"]
+    assert waiting["checkpoint"]["waiting_job_ids"] == [dependency["job_id"]]
+    claim = container.jobs.claim("dependency")
+    assert claim["job_id"] == dependency["job_id"]
+    assert container.jobs.claim("another-worker") is None
+    with container.store.write() as tx:
+        container.jobs.finish(tx, claim["job_id"], claim["lease_token"], "SUCCEEDED")
+    run_worker(container, once=True)
+    assert client.get(BASE + "/" + accepted["operation_id"]).json()["scan"]["state"] == "SUCCEEDED"
+
+
 def snapshots(container):
     return {
         table: catalog(container, "SELECT * FROM " + table + " ORDER BY rowid")
@@ -420,9 +491,9 @@ def test_catalog_compaction_preserves_published_thumbnail_when_png_is_open(conta
 
     with old_png.open("rb") as reader:
         result = scan(container, client, receipt)
-        checkpoint = result["scan"]["checkpoint"]
-        assert checkpoint["thumbnails_compacted"] == 1
-        assert checkpoint["thumbnail_cleanup_pending"] == 1
+        checkpoint = finish_thumbnail_compaction(container, result)
+        assert checkpoint["converted"] == 1
+        assert checkpoint["cleanup_pending"] == 1
         assert reader.read(8) == bytes.fromhex("89504e470d0a1a0a")
         asset_id, ref = catalog(container, "SELECT asset_id,thumbnail_ref FROM assets")[0]
         assert ref.endswith(".webp")
@@ -446,7 +517,7 @@ def test_rescan_reuses_compacted_thumbnail_only_when_source_hash_matches(contain
 
     write_same_length("blue")
     receipt = add(client, root)
-    scan(container, client, receipt)
+    finish_thumbnail_compaction(container, scan(container, client, receipt))
     original_stat = original.stat()
     asset, ref = catalog(container, "SELECT asset_id,thumbnail_ref FROM assets")[0]
     assert ref.endswith(".webp")
@@ -461,7 +532,8 @@ def test_rescan_reuses_compacted_thumbnail_only_when_source_hash_matches(contain
     monkeypatch.setattr(container.assets.files, "inspect_bytes", track_decode)
     selection = {"action": "rescan", "library_id": receipt["library_id"]}
     unchanged = scan(container, client, confirm(client, selection).json())
-    assert unchanged["scan"]["checkpoint"]["thumbnails_compacted"] == 0
+    assert unchanged["scan"]["checkpoint"]["thumbnail_candidates"] == 0
+    assert "thumbnail_job_id" not in unchanged["scan"]["checkpoint"]
     assert not inspected
     assert by_file(container)["image.png"] == asset
 
@@ -469,13 +541,57 @@ def test_rescan_reuses_compacted_thumbnail_only_when_source_hash_matches(contain
     os.utime(original, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
     assert original.stat().st_size == original_stat.st_size
     replacement = scan(container, client, confirm(client, selection).json())
-    assert replacement["scan"]["checkpoint"]["thumbnails_compacted"] == 1
+    assert finish_thumbnail_compaction(container, replacement)["converted"] == 1
     assert inspected == [True]
     assert by_file(container)["image.png"] != asset
 
 
+def test_rescan_validates_png_and_repairs_corrupt_preview_thumbnail(container, client, source, monkeypatch):
+    receipt = add(client, source)
+    scan(container, client, receipt)
+    asset, current = catalog(container, "SELECT asset_id,thumbnail_ref FROM assets")[0]
+    folder = container.settings.data_dir / "thumbnails"
+    old = folder / current
+    png = old.with_suffix(".png")
+    with Image.open(old) as image:
+        image.load()
+        image.save(png)
+    with container.store.write() as tx:
+        tx.connection.execute(text("UPDATE assets SET thumbnail_ref=:ref WHERE asset_id=:asset"),
+                              {"ref": png.relative_to(folder).as_posix(), "asset": asset})
+    from pvi_core.platform.adapters import prediction_maintenance
+
+    monkeypatch.setattr(prediction_maintenance, "compact_thumbnails", lambda *a, **k: {
+        "converted": 0, "cleanup_pending": 0,
+    })
+    inspected = []
+    inspect = container.assets.files.inspect_bytes
+
+    def observed(*args, **kwargs):
+        inspected.append(True)
+        return inspect(*args, **kwargs)
+
+    monkeypatch.setattr(container.assets.files, "inspect_bytes", observed)
+    rescan = {"action": "rescan", "library_id": receipt["library_id"]}
+    before = png.read_bytes()
+    scan(container, client, confirm(client, rescan).json())
+    assert inspected == []
+    assert png.read_bytes() == before
+    png.write_bytes(b"corrupt")
+    scan(container, client, confirm(client, rescan).json())
+    assert inspected == [True]
+    with Image.open(png) as image:
+        image.load()
+    png.unlink()
+    scan(container, client, confirm(client, rescan).json())
+    assert inspected == [True, True]
+    assert png.is_file()
+    assert by_file(container)["blue.png"] == asset
+
+
 def test_browser_thumbnail_checks_session_and_current_visibility(container, client, source):
     from fastapi.testclient import TestClient
+
     from services.api.app import create_app
 
     receipt = add(client, source)
@@ -546,6 +662,24 @@ def test_retry_only_opens_failed_originals(container, client, tmp_path, monkeypa
                                            "FROM asset_files WHERE status='AVAILABLE'")
 
 
+def test_missing_failed_file_does_not_offer_retry_until_restored(container, client, tmp_path):
+    root = tmp_path / "missing-retry"
+    root.mkdir()
+    path = root / "recover.png"
+    path.write_bytes(b"invalid png")
+    receipt = add(client, root)
+    run_worker(container, once=True)
+    path.unlink()
+    assert client.get("/api/runtime/activity").json()["retryable"] == []
+    assert client.get(BASE + "/" + receipt["operation_id"]).json()["scan"]["retryable_count"] == 0
+    endpoint = BASE + "/" + receipt["operation_id"] + "/retry"
+    assert post(client, endpoint, {"job_id": receipt["job_id"]}).status_code == 409
+    Image.new("RGB", (10, 10), "blue").save(path)
+    assert client.get("/api/runtime/activity").json()["retryable"][0]["retryable_count"] == 1
+    assert post(client, endpoint, {"job_id": receipt["job_id"]}).status_code == 200
+    assert scan(container, client, receipt)["scan"]["checkpoint"]["retry_attempted"] == 1
+
+
 def test_interrupted_retry_skips_completed_and_finishes_unprocessed_files(container, client, tmp_path, monkeypatch):
     root = tmp_path / "interrupted"
     root.mkdir()
@@ -576,3 +710,43 @@ def test_interrupted_retry_skips_completed_and_finishes_unprocessed_files(contai
     assert sorted(visited) == ["failed.png", "pending.png"]
     assert (checkpoint["retry_reused"], checkpoint["retry_attempted"], checkpoint["succeeded"]) == (1, 2, 3)
     assert catalog(container, "SELECT status FROM asset_files WHERE asset_id=:id", id=asset) == [("AVAILABLE",)]
+
+
+def test_collection_preview_cleanup_keeps_shared_originals_and_thumbnail(container, client, tmp_path):
+    left = tmp_path / "left"
+    right = tmp_path / "right"
+    for root in (left, right):
+        root.mkdir()
+    exclusive = left / "exclusive.png"
+    shared = left / "shared.png"
+    Image.new("RGB", (64, 48), "orange").save(exclusive)
+    Image.new("RGB", (64, 48), "purple").save(shared)
+    shutil.copyfile(shared, right / "shared.png")
+    collection = scan(container, client, add(client, left))["library_id"]
+    scan(container, client, add(client, right))
+    left_sha, duplicate_sha = (hashlib.sha256(path.read_bytes()).hexdigest() for path in (exclusive, shared))
+    for path, sha in ((exclusive, left_sha), (shared, duplicate_sha)):
+        for variant in ("fit1600", "fit2560"):
+            container.assets.generate_rendition(path.read_bytes(), sha, variant, lambda: None)
+    root = f"/api/collections/{collection}/storage"
+    stored = client.get(root).json()
+    preview = client.post(root + "/cleanup/preview", json={"kind": "previews"}).json()
+    assert preview["preview_entries"] == 2 and preview["shared_assets"] == 1
+    assert 0 < preview["preview_bytes"] < stored["preview_bytes"]
+    body = {"kind": "previews", "preview": preview["preview"]}
+    response = client.post(root + "/cleanup/confirm", json=body, headers={"Idempotency-Key": "preview-clean"})
+    assert response.status_code == 200, response.text
+    cleared = response.json()
+    assert cleared["released_bytes"] == preview["preview_bytes"]
+    after = client.get(root).json()
+    assert after == stored | {"preview_bytes": stored["preview_bytes"] - cleared["released_bytes"]}
+    assert exclusive.is_file() and shared.is_file()
+    assert not container.assets.files.renditions.cache_pairs({left_sha})
+    assert len(container.assets.files.renditions.cache_pairs({duplicate_sha})) == 2
+    rebuilt = container.assets.generate_rendition(exclusive.read_bytes(), left_sha, "fit1600", lambda: None)
+    assert rebuilt["state"] == "READY"
+    duplicate = client.post(root + "/cleanup/confirm", json=body, headers={"Idempotency-Key": "preview-clean"})
+    assert duplicate.json() == cleared
+    assert container.assets.rendition_metadata(left_sha, "fit1600")["state"] == "READY"
+    stale = client.post(root + "/cleanup/confirm", json=body, headers={"Idempotency-Key": "stale-clean"})
+    assert stale.status_code == 409

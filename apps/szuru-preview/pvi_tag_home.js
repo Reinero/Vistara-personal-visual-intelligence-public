@@ -170,6 +170,157 @@ function cleanupActions(libraryId,status,onSuccess){
     }
     return actions;
 }
+function digikamSettings(){
+    const name="digiKam 缩略图";
+    const panel=element("section","",{class:"collection-row","aria-label":name});
+    const summary=element("p","正在读取…",{role:"status"});
+    const caption=element("div");
+    caption.append(element("strong",name),summary);
+    function show(state){
+        summary.textContent=!state.enabled?"未启用":
+            !state.decoder_available?"已启用，解码器不可用":
+            state.database_ready?"已启用。后台分批核对已有图片，入库时优先复用。":"已启用，缩略图库目前不可用";
+    }
+    async function open(){
+        const state=await call("digikam_settings");
+        if(!panel.isConnected)return;
+        show(state);
+        const opener=document.activeElement;
+        const dialog=element("dialog","",{class:"pvi-tag-dialog digikam-settings","aria-label":name});
+        const path=element("input","",{type:"text",placeholder:"thumbnails-digikam.db 的绝对路径",maxlength:"2048"});
+        const enabled=element("input","",{type:"checkbox"});
+        const pathLabel=element("label","缩略图库路径");
+        const enabledLabel=element("label","",{class:"digikam-reuse-option"});
+        const enabledText=element("span","在当前图库复用 digiKam 缩略图");
+        const enabledStatus=element("span","",{class:"digikam-reuse-state","aria-hidden":"true"});
+        const status=element("p","",{role:"status"});
+        const actions=element("div","",{class:"collection-actions"});
+        path.value=state.thumbnail_database;
+        enabled.checked=state.enabled;
+        pathLabel.append(path);
+        enabledLabel.append(enabled,enabledText,enabledStatus);
+        const showEnabled=()=>{enabledStatus.textContent=enabled.checked?"已开启":"已关闭";};
+        enabled.addEventListener("change",showEnabled);
+        showEnabled();
+        const detect=button("自动检测",()=>run(find));
+        const save=button("保存",()=>run(async()=>{
+            const updated=await call("digikam_save",null,{enabled:enabled.checked,thumbnail_database:path.value});
+            show(updated);
+            dialog.close();
+        }));
+        const cancel=button("取消",()=>dialog.close());
+        let running=false;
+        async function find(){
+            status.textContent="正在检测本机 digiKam 配置…";
+            const result=await call("digikam_detect");
+            if(result.thumbnail_database)path.value=result.thumbnail_database;
+            status.textContent=result.database_ready?"已找到缩略图库。勾选复用后保存。":
+                result.source==="unsupported"?"检测到 digiKam 使用其他数据库类型。可手动指定本地 SQLite 缩略图库。":
+                "未找到可读取的 SQLite 缩略图库。可以手动输入路径。";
+            if(!state.decoder_available)status.textContent+=" 本机尚未找到 PGF 解码器。";
+        }
+        async function run(fn){
+            if(running)return;
+            running=true;
+            for(const control of [path,enabled,detect,save,cancel])control.disabled=true;
+            try{await fn();}catch(error){status.textContent=error.message;}
+            finally{
+                running=false;
+                for(const control of [path,enabled,detect,save,cancel])control.disabled=false;
+                if(dialog.open)path.focus();
+            }
+        }
+        if(!state.decoder_available)status.textContent="本机尚未找到 PGF 解码器。";
+        actions.append(detect,cancel,save);
+        dialog.append(element("h2",name),pathLabel,enabledLabel,status,actions);
+        dialog.addEventListener("cancel",event=>{if(running)event.preventDefault();});
+        dialog.addEventListener("close",()=>{
+            dialog.remove();
+            if(opener&&opener.isConnected)opener.focus();
+        });
+        document.body.append(dialog);
+        dialog.showModal();
+        if(!path.value)void run(find);
+    }
+    const controls=element("div","",{class:"collection-actions"});
+    controls.append(safe("设置 digiKam",open,summary));
+    controls.append(safe("导入 digiKam 合集",async()=>{
+        const result=await call("digikam_import_preview");
+        const view=popup("导入 digiKam 合集");
+        if(result.unmapped.length) view.body.append(element("p","仅 PVI 中有的合集 · "+result.unmapped.join("、")));
+        const labels={add:"新增合集",update:"覆盖配置",offline:"离线",conflict:"路径冲突"};
+        for(const row of result.choices){
+            const group=element("section");
+            group.append(element("p",[labels[row.mode],row.label,row.root].filter(Boolean).join(" · ")));
+            if(["add","update"].includes(row.mode)){
+                group.append(safe("确认"+labels[row.mode],async()=>{
+                    const job=await call("digikam_import_confirm",null,{
+                        preview:result.preview,root_id:row.root_id,library_id:row.library_id,
+                    });
+                    view.body.replaceChildren(element("p","已排入清单和标签导入。"));
+                    view.body.append(element("a","查看导入日志",{href:"/system?q="+encodeURIComponent(job.job_id)}));
+                },view.status));
+            }
+            view.body.append(group);
+        }
+    },summary));
+    controls.append(safe("查找 digiKam 标签",async()=>{
+        const view=popup("digiKam 标签");
+        const q=element("input","",{type:"search","aria-label":"筛选已导入标签"});
+        const results=element("ul");
+        async function search(){
+            const data=await call("digikam_import_labels",null,{}, {q:q.value});
+            results.replaceChildren(...data.items.map(row=>{
+                const item=element("li");
+                item.append(element("a",row.label,{href:homeUrl({tab:"tags",terms:JSON.stringify(
+                    [{field:"digikam",value:row.tag_key,label:row.label.slice(0,1024),group:"include"}]
+                )})}));
+                return item;
+            }));
+            view.status.textContent=data.items.length?"":"暂无匹配的导入标签。";
+        }
+        view.body.append(q,safe("查找",search,view.status),results);
+        await search();
+    },summary));
+    panel.append(caption,controls);
+    call("digikam_settings").then(show).catch(error=>{summary.textContent=error.message;});
+    return panel;
+}
+function browseDigikam(library){
+    const title="合集图片 · "+library.display_name;
+    const {d,body,status}=popup(title);
+    d.classList.add("digikam-catalog");
+    d.setAttribute("aria-label",title);
+    const grid=element("div","",{class:"digikam-catalog-grid"});
+    let after="";
+    const next=safe("下一页",()=>load(after),status);
+    const first=safe("返回首页",()=>load(""),status);
+    body.append(grid,element("div","",{class:"collection-actions"}));
+    body.lastChild.append(first,next);
+    async function load(cursor){
+        const page=await call("digikam_catalog_items",library.library_id,{}, {after:cursor});
+        if(!d.open)return;
+        after=page.next;
+        next.hidden=!after;
+        grid.replaceChildren(...page.items.map(item=>{
+            const path=item.asset_id?"/media/"+item.asset_id+"/thumbnail":
+                "/media/digikam/"+library.library_id+"?"+new URLSearchParams({path:item.path});
+            const tile=element(item.asset_id?"a":"figure","",item.asset_id?{href:"/post/"+item.asset_id}:{});
+            const image=element("img","",{src:path,alt:item.name,loading:"lazy",decoding:"async"});
+            image.addEventListener("error",()=>image.hidden=true,{once:true});
+            tile.append(image,element("span",item.name,{title:item.name}));
+            if(!item.asset_id && library.digikamImported) tile.append(safe("登记此图片",async()=>{
+                await call("digikam_import_picture",library.library_id,{path:item.path});
+                status.textContent="已安排定向登记，可在日志查看进度。";
+            },status));
+            return tile;
+        }));
+        status.textContent=!page.ready?"正在读取 digiKam 清单…":page.items.length?"":"这一页没有可用图片。";
+        if(!page.ready)setTimeout(()=>{if(d.open)load("").catch(error=>status.textContent=error.message);},1200);
+    }
+    next.hidden=true;
+    load("").catch(error=>status.textContent=error.message);
+}
 function setting(){
     require("./vistara_shell.js").activate("setting");
     nav.activate("tags");nav.setTitle("本地合集");
@@ -324,9 +475,11 @@ function setting(){
     }
     const states={QUEUED:"排队中",RUNNING:"进行中",SUCCEEDED:"已完成",PARTIAL:"部分成功",FAILED:"失败",CANCELLED:"已取消"};
     let busy=false,lastReceipts="";
+    const completedRemovals=new Set();
 
     async function refresh(){
-        const libs=(await call("libraries")).items;
+        const [libraryResult,catalogModes]=await Promise.all([call("libraries"),call("digikam_catalog_status")]);
+        const libs=libraryResult.items;
         openLoaders.length=0;
         coverageCards.clear();
         syncRows.clear();
@@ -353,7 +506,27 @@ function setting(){
             const controls=element("div","",{class:"collection-actions"});
             if(!l.enabled)controls.append(safe("重新启用",()=>showPreview({action:"add",root:l.root}),status));
             else controls.append(safe("重新扫描",()=>showPreview({action:"rescan",library_id:l.library_id}),status));
-            controls.append(safe("移除",()=>showPreview({action:"remove",library_id:l.library_id}),rowStatus));
+            if(l.enabled){
+                const useCatalog=Object.prototype.hasOwnProperty.call(catalogModes.libraries,l.library_id);
+                const imported=(catalogModes.imported||[]).includes(l.library_id);
+                l.digikamImported=imported;
+                if(useCatalog)controls.append(button("浏览合集图片",()=>browseDigikam(l)));
+                if(imported) controls.append(button("撤销 digiKam 导入",()=>{
+                    const view=popup("撤销 digiKam 导入");
+                    view.body.append(element("p","恢复导入前的清单设置，并移除该合集的 digiKam 标签关联。"));
+                    view.body.append(safe("确认撤销",async()=>{
+                        await call("digikam_import_remove",l.library_id);
+                        view.d.close();
+                        await refresh();
+                    },view.status));
+                }));
+                else controls.append(safe(useCatalog?"关闭清单复用并入库":"复用 digiKam 清单",async()=>{
+                    await call("digikam_catalog_mode",l.library_id,{enabled:!useCatalog});
+                    await refresh();
+                    if(!useCatalog)browseDigikam(l);
+                },rowStatus));
+            }
+            controls.append(safe("移除",()=>showPreview({action:"remove",library_id:l.library_id,background:true}),rowStatus));
             const coverage=element("div","",{class:"pvi-collection-coverage","aria-label":"扫描完成度"});
             coverageCards.set(l.library_id,{card:coverage,badge,library:l,status:rowStatus});
             const {box,inputs,read}=automationFields(l);
@@ -419,6 +592,11 @@ function setting(){
         const {items}=await call("collection_receipts");
         if(!page.isConnected)return false;
         const active=items.some(r=>[r.scan,r.projection].some(job=>job&&["QUEUED","RUNNING"].includes(job.state)));
+        if(items.some(r=>{
+            if(r.kind!=="remove"||!r.scan||r.scan.state!=="SUCCEEDED"||completedRemovals.has(r.operation_id))return false;
+            completedRemovals.add(r.operation_id);
+            return coverageCards.has(r.library_id);
+        }))void refresh().catch(error=>{status.textContent=error.message;});
         const view=JSON.stringify([historyFilter,items]);
         if(view===lastReceipts)return active;
         lastReceipts=view;
@@ -436,18 +614,30 @@ function setting(){
             detail.append(heading,element("p",r.root));
             if(r.scan){
                 const checkpoint=r.scan.checkpoint;
-                detail.append(element("p","入库"+states[r.scan.state]+" · 成功 "+(checkpoint.succeeded||0)+
+                detail.append(element("p",r.kind==="remove"?"移除"+states[r.scan.state]:
+                    "入库"+states[r.scan.state]+" · 成功 "+(checkpoint.succeeded||0)+
                     " · 跳过 "+(checkpoint.skipped||0)+" · 失败 "+(checkpoint.failed||0)));
+                if (Number.isInteger(r.scan.retryable_count)) {
+                    const reasons = Object.entries(r.scan.retry_blocked || {}).map(([label,n]) => label+" "+n);
+                    detail.append(element("p", ["当前可重试 "+r.scan.retryable_count+" 项"].concat(reasons).join(" · ")));
+                }
+                const issues = r.scan.current_issues;
+                if (issues && issues.resolved) {
+                    detail.append(element("p", (issues.failed || issues.skipped ? "部分已解决" : "已解决") +
+                        " " + issues.resolved + " 项 · 当前失败 " + issues.failed + " · 待处理跳过 " + issues.skipped +
+                        (issues.ignored ? " · 非导入格式 " + issues.ignored : "")));
+                }
                 if (Number.isInteger(checkpoint.retry_attempted)) {
                     detail.append(element("p", "沿用 " + checkpoint.retry_reused + " 项 · 本次处理 " + checkpoint.retry_attempted + " 项"));
                 }
                 const oversized = (r.scan.failure_counts || {}).PIXEL_LIMIT_EXCEEDED;
                 if (oversized) detail.append(element("p", oversized + " 张图片超过入库像素上限。"));
                 if(r.scan.error)detail.append(element("p",r.scan.error.message||r.scan.error.code||"入库中断"));
-                if (r.scan.state === "FAILED" || r.scan.state === "PARTIAL") {
+                if (r.kind!=="remove" && (r.scan.state === "FAILED" || r.scan.state === "PARTIAL") &&
+                    !(issues && issues.resolved && !issues.failed && !issues.skipped)) {
                     detail.append(button("查看入库日志", () => showSystem("library", r.scan.state === "FAILED" ? "ERROR" : "WARNING")));
                 }
-                if(["FAILED","PARTIAL","CANCELLED"].includes(r.scan.state) && !items.some(
+                if(r.kind!=="remove" && r.scan.retryable_count !== 0 && ["FAILED","PARTIAL","CANCELLED"].includes(r.scan.state) && !items.some(
                     newer=>newer.libraries.some(lib=>lib.library_id===r.library_id) &&
                     ["remove","takeover"].includes(newer.kind)
                 )){
@@ -470,6 +660,7 @@ function setting(){
     async function showPreview(selection){
         if(busy)return;
         busy=true;
+        if(selection.action==="remove")status.textContent="正在核对移除范围…";
         try{
             let p;
             try{p=await call("collection_preview",null,selection);}
@@ -495,6 +686,7 @@ function setting(){
                 d.append(roots);
             }
             if(p.kind==="remove"){
+                if(p.wait_for_tasks)d.append(element("p","移除可先排队，相关任务完成后执行。"));
                 const details=Object.entries(counts).filter(([key])=>!["roots","files","assets","exclusive","shared"].includes(key));
                 d.append(element("p","确认后释放根目录，清理独占资产的当前数据。磁盘原图保留，其他登记的共享结果保留。历史回执、历史工件和已有备份可供查证。"));
                 const effects=element("ul");
@@ -520,7 +712,8 @@ function setting(){
                     localStorage.setItem(pendingName,JSON.stringify({key,body}));
                     message.textContent="正在提交…";
                     try{
-                        try{await call("collection_confirm",null,body,{},key);}
+                        let result;
+                        try{result=await call("collection_confirm",null,body,{},key);}
                         catch(e){
                             if(e.status && e.status<500)throw e;
                             await call("collection_receipt",key).catch(()=>{throw e;});
@@ -530,6 +723,9 @@ function setting(){
                         status.textContent=titles[p.kind]+"已提交。";
                         window.dispatchEvent(new Event("pvi-collection-scan"));
                         await refresh();
+                        if(body.digikam_catalog && result && result.library_id && ["add","restore","takeover"].includes(p.kind)){
+                            browseDigikam({library_id:result.library_id,display_name:p.root});
+                        }
                     }catch(e){
                         message.textContent=e.message;
                         if(e.status && e.status<500){
@@ -552,10 +748,13 @@ function setting(){
     }
     const add=safe("添加合集",async()=>{
         const root=input.value.trim()||(await call("pick_folder")).folder;
-        if(root)await showPreview(Object.assign({action:"add",root},initialAutomation.read()));
+        if(root)await showPreview(Object.assign({action:"add",root,digikam_catalog:reuseCatalog.checked},initialAutomation.read()));
     },status);
     const actions=element("div","",{class:"collection-actions"});
     const initialAutomation=automationFields({});
+    const reuseCatalog=element("input","",{type:"checkbox"});
+    const reuseLabel=element("label","");
+    reuseLabel.append(reuseCatalog,document.createTextNode(" 复用 digiKam 扫描清单"));
     const addPanel=element("section","",{class:"vistara-add-collection"});
     const addBody=element("div","",{class:"collection-add-body"});
     const pick=safe("选择文件夹",async()=>{
@@ -568,7 +767,7 @@ function setting(){
     input.addEventListener("keydown",event=>{if(event.key==="Enter"&&!event.isComposing)add.click();});
     addBody.append(addHeading,actions);
     const initialOptions=element("div","",{class:"collection-options"});
-    initialOptions.append(element("small","入库后自动处理"),initialAutomation.box);
+    initialOptions.append(reuseLabel,element("small","入库后自动处理"),initialAutomation.box);
     addPanel.append(addBody,initialOptions);
     const header=element("header","",{class:"collection-page-heading"});
     const intro=element("div");
@@ -576,7 +775,7 @@ function setting(){
     header.append(intro,coverageControls);
     const listHeading=element("div","",{class:"collection-section-title"});
     listHeading.append(element("h2","已配置合集"),totalBadge);
-    page.append(header,overviewCards,addPanel,listHeading,list,bulk,history);
+    page.append(header,overviewCards,addPanel,digikamSettings(),listHeading,list,bulk,history);
     document.getElementById("content-holder").replaceChildren(page);
     (async()=>{
         const pending=JSON.parse(localStorage.getItem(pendingName)||"null");
@@ -721,6 +920,7 @@ async function dictionary(){
 function attach(layout,panel,state,go){
     const heading=panel.querySelector(".vistara-sidebar-header");
     heading.insertBefore(button("查看词表",dictionary),heading.lastElementChild);
+    heading.insertBefore(button("预测历史",predictionHistory),heading.lastElementChild);
     const scope=element("section","",{class:"tag-scan-scope"});
     const status=element("p","",{role:"status"}),modelBox=element("div");
     const albums=require("./pvi_album_scope.js").albumScope("pvi-tag-albums",status,false);
@@ -850,6 +1050,35 @@ function attach(layout,panel,state,go){
         if(layout.isConnected)timer=setTimeout(progress,interval);
     }
     init().catch(e=>status.textContent=e.message);progress();
+}
+
+function predictionHistory(){
+    const view=popup("标签预测历史");
+    const rows=element("ul"), states={QUEUED:"排队中",RUNNING:"运行中",SUCCEEDED:"已完成",
+        PARTIAL:"部分完成",FAILED:"失败",CANCELLED:"已取消"};
+    const published={PUBLISHED:"已发布",PENDING:"等待发布",SOURCE_CHANGED:"来源已切换"};
+    let cursor;
+    const more=safe("加载更多",load,view.status);
+    more.hidden=true;
+    view.body.append(rows,more);
+    async function load(){
+        view.status.textContent="正在加载预测记录…";
+        const page=await call("tag_prediction_runs",null,{},cursor?{cursor}:{});
+        if(!view.d.open)return;
+        for(const r of page.items){
+            const item=element("li");
+            const action=r.kind==="workflows.tags.predict"?"模型打标":"导入已有标签";
+            const state=[action,states[r.state]||r.state,r.asset_count+" 张",
+                r.search_updated?"已发布":published[r.publication]].filter(Boolean);
+            item.append(element("span",state.join(" · ")),
+                element("time"," "+new Date(r.created_at).toLocaleString(),{datetime:r.created_at}),
+                element("a"," 查看任务日志",{href:"/system?q="+encodeURIComponent(r.job_id)}));
+            rows.append(item);
+        }
+        cursor=page.next_cursor;more.hidden=!cursor;
+        view.status.textContent=rows.childElementCount?"":"暂无预测记录。";
+    }
+    void load().catch(error=>{view.status.textContent=error.message;});
 }
 function watchIngest(){
     if(document.getElementById("collection-progress"))return;

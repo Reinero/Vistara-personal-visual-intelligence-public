@@ -26,6 +26,9 @@ function metrics(row) {
         }
         result.append(element("span", label));
     }
+    if (row.state === "RUNNING" && !(row.progress && row.progress.total)) {
+        result.append(element("progress", "", {"aria-label":row.phase || "任务进行中"}));
+    }
     for (const count of row.counts || []) {
         result.append(element("span", count.label + " " + number.format(count.value)));
     }
@@ -35,7 +38,7 @@ function metrics(row) {
 function currentActivity(openHistory, published) {
     const section = element("section", "", {class: "pvi-system-activity", "aria-labelledby": "pvi-activity-heading"});
     const header = element("header", "", {class: "pvi-system-activity-header"});
-    const heading = element("h2", "后台任务", {id: "pvi-activity-heading"});
+    const heading = element("h2", "后台任务", {id: "pvi-activity-heading", tabindex: "-1"});
     const summary = element("p", "正在读取后台任务…", {role: "status"});
 
     const items = element("ul", "", {class: "pvi-system-active-list"});
@@ -46,20 +49,23 @@ function currentActivity(openHistory, published) {
     section.append(header, summary, items, overflow);
 
     function task(row) {
-        const entry = element("li", "", {"data-state": row.state});
+        const entry = element("li", "", {"data-state": row.state, "data-task": row.id});
+        const content = element("div", "", {class: "pvi-system-task-content"});
         const title = element("div", "", {class: "pvi-system-task-title"});
-        title.append(element("h3", row.title), element("span", row.status, {class: "pvi-system-task-state"}));
-        entry.append(title);
-        if (row.collection) entry.append(element("p", row.collection, {class: "pvi-system-collection"}));
-        if (row.phase) entry.append(element("p", row.phase));
+        title.append(element("h3", row.title), element("span", row.next_ready ? "预计下一项" : row.status, {class: "pvi-system-task-state"}));
+        content.append(title);
+        if (row.collection) content.append(element("p", row.collection, {class: "pvi-system-collection"}));
+        if (row.model) content.append(element("p", row.model, {class: "pvi-system-collection"}));
+        if (row.phase) content.append(element("p", row.phase));
+        if (row.queue_reason) content.append(element("p", row.queue_reason, {class:"pvi-system-task-note"}));
         const numbers = metrics(row);
-        if (numbers.childElementCount) entry.append(numbers);
-        if (row.outcome) entry.append(element("p", row.outcome, {class: "pvi-system-task-note"}));
-        const bottom = element("div", "", {class: "pvi-system-task-bottom"});
-        bottom.append(element("time", "更新于 " + localTime(row.updated_at), {datetime: row.updated_at}),
-            button("查看任务日志", () => openHistory(row.id), "查看任务日志 " + row.title));
+        if (numbers.childElementCount) content.append(numbers);
+        if (row.outcome) content.append(element("p", row.outcome, {class: "pvi-system-task-note"}));
+        content.append(element("time", "更新于 " + localTime(row.updated_at), {datetime: row.updated_at}));
+        const actions = element("div", "", {class: "pvi-system-task-actions"});
+        actions.append(button("查看任务日志", () => openHistory(row.id), "查看任务日志 " + row.title));
         if(["workflows.library_ingest","people.scan","assets.rendition_prepare"].includes(row.action)){
-            bottom.append(button("取消任务",()=>{
+            actions.append(button("取消任务",()=>{
                 const dialog=element("dialog","",{class:"pvi-tag-dialog","aria-label":"取消后台任务"});
                 const feedback=element("p","",{role:"status"});
                 const close=button("返回",()=>dialog.close());
@@ -80,7 +86,7 @@ function currentActivity(openHistory, published) {
                 document.body.append(dialog);dialog.showModal();close.focus();
             }));
         }
-        entry.append(bottom);
+        entry.append(content, actions);
         return entry;
     }
 
@@ -98,9 +104,29 @@ function currentActivity(openHistory, published) {
         const stamp = data.tag_index.published_at;
         published.textContent = stamp ? "标签搜索正在使用 " + localTime(stamp) + " 发布的索引。"
             : "暂无已发布的标签搜索索引。";
+        if (Number.isInteger(data.tag_index.searchable_assets)) {
+            published.textContent += " 已发布标签覆盖 " + number.format(data.tag_index.searchable_assets) + " 张。";
+        }
+        const pending = data.tag_index.pending;
+        if (pending) {
+            const phase = {RUNNING:"发布中",QUEUED:"等待发布",FAILED:"发布待重试",CANCELLED:"发布待重试"};
+            const assets = Number.isInteger(pending.assets) ? "，涉及 " + number.format(pending.assets) + " 张图片" : "";
+            published.textContent += " 已保存 " + number.format(pending.changes) + " 条标签变化" + assets + " · " +
+                (phase[pending.state] || "等待合并发布") + "。";
+        }
         const nextSignature = JSON.stringify(data.items);
-        if (nextSignature !== signature && !items.contains(document.activeElement)) {
-            items.replaceChildren(...data.items.map(task));
+        if (nextSignature !== signature) {
+            const active = document.activeElement;
+            const focused = items.contains(active) && active.closest(".pvi-system-task-actions button");
+            const cards = data.items.map(task);
+            items.replaceChildren(...cards);
+            if (focused) {
+                const id = focused.closest("[data-task]").dataset.task;
+                const target = cards.find(card => card.dataset.task === id);
+                const index = Array.from(focused.parentElement.children).indexOf(focused);
+                const replacement = target && target.querySelector(".pvi-system-task-actions").children[index];
+                (replacement || heading).focus({preventScroll: true});
+            }
             signature = nextSignature;
         }
         overflow.textContent = data.items.length < total ? "显示 " + data.items.length + " 项后台任务。" : "";
@@ -143,11 +169,11 @@ function systemLogs() {
         }
         void load();
     }
-    for(const [value,label] of Object.entries(Object.assign({all:"全部"},levels))){
+    for(const [value,label] of Object.entries(Object.assign({all:"全部"},levels,{RESOLVED:"已解决"}))){
         const choice=button(label,()=>filterLevel(value));
         choice.dataset.level=value;
         levelChoices.append(choice);
-        if(value!=="all"){
+        if(Object.hasOwn(levels,value)){
             const badge=button(label,()=>filterLevel(value));
             badge.dataset.level=value;
             const quantity=element("strong","—");
@@ -201,11 +227,16 @@ function systemLogs() {
         const key=row.key||row.at+"-"+row.action+"-"+row.id;
         const heading = element("div", "", {class: "pvi-system-log-title"});
         heading.append(element("strong", row.title));
+        if (row.import_resolution) {
+            heading.append(element("small", row.import_resolution === "RESOLVED" ? "已解决" : "部分已解决",
+                {class: "log-resolution"}));
+        }
         item.append(element("time",localTime(row.at),{datetime:row.at}),
             element("span",levels[row.level]||row.level,{class:"pvi-system-level"}),
             element("span",modules[row.module]||row.module,{class:"log-module"}),body);
         body.append(heading);
         if (row.collection) body.append(element("small",row.collection));
+        if (row.phase) body.append(element("p",row.phase));
         const numbers = metrics(row);
         if (numbers.childElementCount) body.append(numbers);
         if (row.outcome) body.append(element("p",row.outcome));
@@ -223,6 +254,7 @@ function systemLogs() {
         item.append(button("复制",async()=>{
             try{
                 await navigator.clipboard.writeText([localTime(row.at),row.title,row.action,row.id,
+                    row.phase, ...Array.from(numbers.children, node=>node.textContent),
                     ...row.errors.map(error=>error.code+" "+error.message)].filter(Boolean).join(" · "));
                 status.textContent="已复制日志。";
             }catch(error){status.textContent=error.message;}
@@ -233,7 +265,8 @@ function systemLogs() {
     function paint(){
         const groups=[];
         for(const row of rows){
-            const key=JSON.stringify([row.level,row.module,row.title,row.action,row.collection,row.outcome,row.errors]);
+            const key=JSON.stringify([row.level,row.module,row.title,row.action,row.collection,row.outcome,row.errors,
+                row.import_resolution,row.counts,row.phase,row.progress,row.state==="RUNNING"?row.id:null]);
             const tail=groups[groups.length-1];
             if(dedupe.checked&&tail&&tail.key===key)tail.entries.push(row);
             else groups.push({key,entries:[row]});

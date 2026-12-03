@@ -1,6 +1,7 @@
 """Repack immutable prediction payloads under the caller's offline maintenance lock."""
 
 import hashlib
+import json
 import os
 import time
 from contextlib import closing
@@ -136,47 +137,81 @@ def _remove_obsolete_thumbnail(path):
     return True
 
 
-def compact_thumbnails(store, data_dir, *, job_id=None, keep_going=None, retry_parent=None):
+def _thumbnail_refs(tx, job_id, retry_parent, item_keys):
+    scope = ""
+    if job_id is not None:
+        scope = " AND a.asset_id IN (SELECT asset_id FROM job_items WHERE job_id=:job AND state='SUCCEEDED')"
+    if retry_parent is not None:
+        scope += """ AND a.asset_id IN (
+            SELECT fresh.asset_id FROM job_items fresh
+            WHERE fresh.job_id=:job AND fresh.state='SUCCEEDED'
+              AND NOT EXISTS(SELECT 1 FROM job_items old WHERE old.job_id=:retry
+                  AND old.item_key=fresh.item_key AND old.state='SUCCEEDED'))"""
+    params = {"job": job_id, "retry": retry_parent}
+    if item_keys is not None:
+        scope += """ AND a.asset_id IN (SELECT asset_id FROM job_items WHERE job_id=:job
+                    AND item_key IN (SELECT value FROM json_each(:keys)))"""
+        params["keys"] = json.dumps(item_keys)
+    refs = tx.connection.execute(
+        text("SELECT DISTINCT a.thumbnail_ref FROM assets a WHERE a.thumbnail_ref LIKE '%.png'" + scope),
+        params,
+    ).scalars().all()
+    prior = tx.connection.execute(
+        text("""SELECT DISTINCT a.thumbnail_ref FROM assets a WHERE a.thumbnail_ref LIKE '%.webp'
+            AND NOT EXISTS (SELECT 1 FROM assets old
+                         WHERE old.thumbnail_ref=substr(a.thumbnail_ref,1,length(a.thumbnail_ref)-5)||'.png')"""
+             + scope),
+        params,
+    ).scalars().all()
+    return refs, prior
+
+
+def compact_thumbnails(store, data_dir, *, job_id=None, keep_going=None, retry_parent=None, item_keys=None):
     """Convert referenced PNGs one at a time under offline or worker ownership."""
     import io
     import re
 
     from PIL import Image
 
-    count = before = after = 0
+    count = before = after = external_skipped = 0
     pending_cleanup = []
     root = data_dir / "thumbnails"
+    indexed_slice = job_id is not None and item_keys is not None and retry_parent is None
     with store.read() as tx:
-        scope = ""
-        if job_id is not None:
-            scope = " AND a.asset_id IN (SELECT asset_id FROM job_items WHERE job_id=:job AND state='SUCCEEDED')"
-        if retry_parent is not None:
-            scope += """ AND a.asset_id IN (
-                SELECT fresh.asset_id FROM job_items fresh
-                WHERE fresh.job_id=:job AND fresh.state='SUCCEEDED'
-                  AND NOT EXISTS(SELECT 1 FROM job_items old WHERE old.job_id=:retry
-                      AND old.item_key=fresh.item_key AND old.state='SUCCEEDED'))"""
-        params = {"job": job_id, "retry": retry_parent}
-        refs = tx.connection.execute(
-            text("SELECT DISTINCT a.thumbnail_ref FROM assets a WHERE a.thumbnail_ref LIKE '%.png'" + scope),
-            params,
-        ).scalars().all()
-        prior = tx.connection.execute(
-            text("""SELECT DISTINCT a.thumbnail_ref FROM assets a WHERE a.thumbnail_ref LIKE '%.webp'
-                AND NOT EXISTS (SELECT 1 FROM assets old
-                             WHERE old.thumbnail_ref=substr(a.thumbnail_ref,1,length(a.thumbnail_ref)-5)||'.png')"""
-                 + scope),
-            params,
-        ).scalars().all()
+        if indexed_slice:
+            # Start at the small list of item keys. The job has many more
+            # success rows, and the asset table can contain other collections.
+            refs = tx.connection.execute(text("""
+                SELECT DISTINCT a.thumbnail_ref
+                FROM json_each(:keys) k
+                CROSS JOIN job_items i ON i.job_id=:job AND i.item_key=k.value
+                JOIN assets a ON a.asset_id=i.asset_id
+                WHERE i.state='SUCCEEDED' AND a.thumbnail_ref IS NOT NULL
+            """), {"job": job_id, "keys": json.dumps(item_keys)}).scalars().all()
+            prior = [ref for ref in refs if ref.endswith(".webp")]
+            refs = [ref for ref in refs if ref.endswith(".png")]
+        else:
+            refs, prior = _thumbnail_refs(tx, job_id, retry_parent, item_keys)
     for ref in prior:
         if re.fullmatch(r"thumb-v1-[0-9]{2,4}/[a-f0-9]{64}\.webp", ref):
             replacement = root / ref
             previous = replacement.with_suffix(".png")
             if not has_link(replacement) and replacement.is_file() and previous.is_file():
+                if indexed_slice:
+                    with store.read() as tx:
+                        still_referenced = tx.connection.execute(
+                            text("SELECT 1 FROM assets WHERE thumbnail_ref=:ref LIMIT 1"),
+                            {"ref": previous.relative_to(root).as_posix()},
+                        ).scalar()
+                    if still_referenced:
+                        continue
                 pending_cleanup.append(previous)
     for ref in refs:
         if keep_going is not None and not keep_going():
             break
+        if ref.startswith("digikam-v1-"):
+            external_skipped += 1
+            continue
         if not re.fullmatch(r"thumb-v1-[0-9]{2,4}/[a-f0-9]{64}\.png", ref):
             continue
         source = root / ref
@@ -230,4 +265,5 @@ def compact_thumbnails(store, data_dir, *, job_id=None, keep_going=None, retry_p
                     remaining.append(path)
         pending_cleanup = remaining
     return {"converted": count, "source_bytes": before, "retained_bytes": after,
+            **({"external_skipped": external_skipped} if indexed_slice else {}),
             "cleanup_pending": len(pending_cleanup)}

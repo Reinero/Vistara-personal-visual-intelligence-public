@@ -9,10 +9,10 @@ import secrets
 from concurrent.futures import Future
 from pathlib import Path
 from threading import Lock, local
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import Literal
 from unicodedata import normalize
-from urllib.parse import unquote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 from uuid import UUID
 
 from fastapi import FastAPI, Query
@@ -20,8 +20,8 @@ from fastapi import Request as BrowserRequest
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from pvi_core.assets.raster import MIME, RasterFormat
 from pvi_core.assets.query_types import BrowseFolder, BrowseSortKey, CatalogClause, GalleryGroup
+from pvi_core.assets.raster import MIME, RasterFormat
 from pvi_core.kernel.navigation import MAX_CATALOG_OFFSET
 from pvi_core.kernel.types import PVIError
 
@@ -65,17 +65,20 @@ class TagTerm(BaseModel, extra="forbid"):
 
 
 class HomeTerm(TagTerm):
-    field: Literal["tag", "canonical", "raw_tag", "folder", "name", "date", "score", "favorite", "tagged", "orientation"] = (
+    field: Literal["tag", "canonical", "raw_tag", "folder", "name", "date", "score", "favorite", "tagged",
+                   "orientation", "digikam", "digikam_rating"] = (
         "tag"
     )
     start: str | None = None
     before: str | None = None
+    label: str | None = Field(default=None, max_length=1024)
 
 
 class FeedbackChange(BaseModel, extra="forbid"):
     expected_revision: int = Field(ge=0, strict=True)
     rating: int | None = Field(default=None, ge=1, le=5, strict=True)
     favorite: bool | None = Field(default=None, strict=True)
+    inherit_rating: bool = Field(default=False, strict=True)
 
 
 class HomeState(BaseModel, extra="forbid"):
@@ -115,6 +118,7 @@ class HomeState(BaseModel, extra="forbid"):
     library: str | None = None
     directory: str | None = Field(default=None, max_length=1024)
     folder_scopes: list[BrowseFolder] = Field(default_factory=list, max_length=50)
+    folder_scope_empty: bool = Field(default=False, strict=True)
     recursive: bool = True
     source: Source = "any"
     terms: str = ""
@@ -194,7 +198,7 @@ class PVI:
         self.connections.used = monotonic()
         return connection
 
-    def read(self, path, body=None, *, image=False, operation=None, timeout=30):
+    def read(self, path, body=None, *, image=False, operation=None, timeout=30, timed=False):
         headers = {"Authorization": f"Bearer {self.token}"}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -208,6 +212,7 @@ class PVI:
                 connection.request(method, path, body=data, headers=headers)
                 with connection.getresponse() as reply:
                     status, mime, raw = reply.status, reply.headers.get_content_type(), reply.read()
+                    timing = reply.getheader("Server-Timing", "") if timed else ""
             except (OSError, http.client.HTTPException) as error:
                 connection.close()
                 self.connections.connection = None
@@ -217,6 +222,8 @@ class PVI:
             self.connections.used = monotonic()
             break
         if 200 <= status < 300:
+            if timed and image:
+                return raw, mime, timing
             return (raw, mime) if image else json.loads(raw)
         message, code, details = "Vistara-pvi 无法读取该结果。", None, None
         try:
@@ -227,8 +234,13 @@ class PVI:
                 details = value.get("details")
         except (ValueError, AttributeError):
             pass
-        if status == 409 and code in {"CURSOR_STALE", "QUERY_CONTEXT_CHANGED", "NAVIGATION_STALE"}:
-            message = f"{message} 请返回 Posts，从第一页重新搜索。"
+        if status == 409:
+            if code == "QUERY_CONTEXT_CHANGED":
+                message = "图库或已发布标签正在更新，稍后可重试当前操作。"
+            elif code == "CURSOR_STALE":
+                message = "当前列表已更新，请刷新列表。"
+            elif code == "NAVIGATION_STALE":
+                message = "当前图片或浏览范围已更新，请重新打开图片。"
         raise PreviewError(status, message, code, details)
 
 
@@ -254,6 +266,7 @@ def post_record(asset, file_size=None):
             fileSize=file_size,
             creationTime=asset["imported_at"],
             displayName=asset["display_name"],
+            digikamRatings=asset.get("digikam_ratings", []),
         )
     return post
 
@@ -316,6 +329,8 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         state = pending.result()
         if state.get("reason_code") == "TAG_PROJECTION_VALIDATING":
             raise PreviewError(503, "正在核验已发布标签，请稍后重试。", "TAG_PROJECTION_VALIDATING")
+        if state.get("projection_id") and state.get("reason_code") == "TAG_PROJECTION_PENDING":
+            raise PreviewError(503, "已保存的模型标签正在等待搜索索引更新。", "TAG_PROJECTION_PENDING")
         if not state["valid"] or not state["read_members"]:
             raise PreviewError(409, "当前没有可用的活动发布。")
         active = [{"key": MODEL_KEYS.get(row["tagger_id"], row["tagger_id"]), **row}
@@ -395,8 +410,10 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
     def error_response(status, message, code=None, details=None):
         body = {"name": "PviPreviewError", "description": message}
         if (
-            status == 409 and code in {"QUERY_CONTEXT_CHANGED", "HOME_VIEW_STALE"}
+            status == 409 and code in {"QUERY_CONTEXT_CHANGED", "CURSOR_STALE", "HOME_VIEW_STALE",
+                                       "NAVIGATION_SCOPE_CHANGED", "NAVIGATION_STALE"}
             or status == 503 and code == "TAG_PROJECTION_VALIDATING"
+            or status == 404 and code == "NAVIGATION_FILE_UNAVAILABLE"
         ):
             body["code"] = code
         if details:
@@ -420,7 +437,12 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             return error_response(401, "会话无效，请重新打开项目。")
         if protected:
             async with capacity:
-                response = await call_next(request)
+                if request.method == "GET" and request.url.path in {
+                    "/api/pvi/library-items", "/api/pvi/home-view", "/api/pvi/people", "/api/pvi/people-ordered",
+                } and await request.is_disconnected():
+                    response = Response(status_code=499)
+                else:
+                    response = await call_next(request)
         else:
             response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
@@ -510,7 +532,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
     def home_rule(state, available=None):
         if available is None:
             available = libraries()
-        requested = [state.library] if state.library else sorted({item.library for item in state.folder_scopes})
+        requested = [state.library] if state.library else sorted({item.library for item in state.folder_scopes if not item.exclude})
         if any(identity not in available for identity in requested):
             raise PreviewError(404, "所选合集未启用。")
         scoped = {
@@ -519,7 +541,9 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             "group_by": state.group_by,
             "library_ids": requested or (list(available) if len(available) <= 50 else []),
             "directory": state.directory,
-            "folder_scopes": [item.model_dump() for item in state.folder_scopes],
+            "folder_scopes": [item.model_dump() for item in state.folder_scopes
+                              if not item.exclude or item.library in available],
+            "folder_scope_empty": state.folder_scope_empty,
             "formats": [state.file_format] if state.file_format else [],
             "min_width": state.min_width,
             "min_bytes": state.min_bytes,
@@ -607,7 +631,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 raise ValueError("invalid selection")
             scope = HomeState.model_validate({
                 **{key: selection[key] for key in (
-                    "sort_keys", "group_by", "terms", "presence", "source", "folder_scopes", "recursive",
+                    "sort_keys", "group_by", "terms", "presence", "source", "folder_scopes", "folder_scope_empty", "recursive",
                 ) if key in selection},
                 "mode": selection.get("match", "AND"),
             })
@@ -647,10 +671,12 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         return {
             "items": [post_record(row) | {"faceCount": row["face_count"]} for row in page["items"]],
             "offset": page["page_offset"], "total_count": page["total_count"], "limit": PAGE_SIZE,
+            "page_version": page["page_version"],
         }
 
     @app.get("/api/pvi/library-items")
-    def home_items(state: str = "", home_view: str | None = Query(None, max_length=160)):
+    def home_items(state: str = "", home_view: str | None = Query(None, max_length=160),
+                   resume: UUID | None = None):
         current = home_state(state)
         if current.tab != "mine":
             available = libraries()
@@ -662,6 +688,8 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 expected = home_view or current.browse_version
                 if expected:
                     target += "&" + urlencode({"view": expected})
+                if resume:
+                    target += "&" + urlencode({"resume": str(resume)})
                 page = pvi.read(target, {**rule, "limit": PAGE_SIZE, "page_offset": current.offset})
             return {
                 "offset": page["page_offset"],
@@ -675,6 +703,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 ],
                 "items": [post_record(row) for row in page["items"]],
                 "home_view": page.get("home_view"),
+                **({"resume_found": page["resume_found"]} if "resume_found" in page else {}),
             }
         if ordered(current):
             page = mine_gallery(current, offset=current.offset)
@@ -787,6 +816,23 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         people: str = Query("", max_length=16000),
         sort: PostSort = "imported_desc",
     ):
+        try:
+            return adjacent(aid, query, source, snapshot, terms, mode, home, people, sort)
+        except PreviewError as exc:
+            if exc.status not in (404, 409):
+                raise
+            # A missing anchor can mean the asset moved or simply stopped matching.
+            try:
+                asset(aid)
+            except PreviewError as availability:
+                if availability.status == 404:
+                    raise PreviewError(404, "当前原图已移走或不可用。", "NAVIGATION_FILE_UNAVAILABLE") from None
+                raise
+            if exc.code in {"ASSET_FILE_MISSING", "ASSET_CONTENT_CHANGED"}:
+                raise PreviewError(404, "当前原图已移走或不可用。", "NAVIGATION_FILE_UNAVAILABLE") from None
+            raise PreviewError(409, "当前浏览范围已更新。", "NAVIGATION_SCOPE_CHANGED") from None
+
+    def adjacent(aid, query, source, snapshot, terms, mode, home, people, sort):
         state = home_state(home) if home else None
         if people:
             try:
@@ -794,7 +840,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 params = {"mode": selection.get("mode") or "standard", "group": selection.get("group") or ""}
             except (ValueError, AttributeError):
                 raise PreviewError(422, "人物浏览参数无效。") from None
-            filtered = (selection.get("folder_scopes") or selection.get("presence")
+            filtered = (selection.get("folder_scopes") or selection.get("folder_scope_empty") or selection.get("presence")
                         or selection.get("terms") not in (None, "", "[]"))
             sorted_originals = selection.get("view") == "originals" and (
                 selection.get("sort_keys") or selection.get("group_by", "none") != "none"
@@ -870,6 +916,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         projection: str | None = None,
         alias: int | None = None,
         home_view: str | None = Query(None, max_length=160),
+        first_paint: bool = False,
     ):
         if asset_id:
             asset(asset_id)
@@ -883,9 +930,13 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             params["home_view"] = home_view
         if asset_id:
             params["asset_id"] = str(asset_id)
+            params["limit"] = 100
+            if first_paint:
+                params["first_paint"] = "true"
         if cursor:
             params["cursor"] = cursor
-        result = pvi.read("/api/browse/tag-index?" + urlencode(params))
+        result = pvi.read("/api/browse/tag-index?" + urlencode(params),
+                          timeout=240 if asset_id and not first_paint else 30)
         if alias is not None and result["alias_revision"] != alias:
             raise PreviewError(409, "别名已变化，请重新搜索。")
         return {**result, "models": {item["source_id"]: item["key"] for item in active}}
@@ -919,8 +970,19 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             return Response(raw, media_type=mime)
         return pvi.read(path, body, timeout=45 if action == "open" else 8)
 
+    @app.get("/api/pvi/fullscreen-revision")
+    def fullscreen_revision():
+        return pvi.read("/api/browse/fullscreen-revision", timeout=3)
+
+    @app.get("/media/digikam/{library_id}")
+    def digikam_thumbnail(library_id: UUID, path: str = Query(max_length=4096)):
+        params = urlencode({"path": path})
+        raw, mime = pvi.read(f"/api/collections/digikam/catalog/{library_id}/thumbnail?{params}", image=True)
+        return Response(raw, media_type=mime, headers={"Cache-Control": "no-store"})
+
     @app.get("/media/{aid}/{variant}")
     def media(aid: UUID, variant: Literal["thumbnail", "original", "detail", "psd-composite"]):
+        headers = {}
         if variant == "thumbnail":
             try:
                 raw, mime = (read_thumbnail(str(aid)) if read_thumbnail else
@@ -928,18 +990,31 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             except PVIError as exc:
                 raise PreviewError(exc.status, exc.message, exc.code) from exc
         else:
-            result = pvi.read(
-                "/api/browse/navigation/detail" if variant in {"detail", "psd-composite"} else "/api/browse/navigation",
-                {
-                    "version": 1,
-                    "action": "OPEN",
-                    "origin": {"kind": "CATALOG", "filters": catalog_filters()},
-                    "current_asset_id": str(aid),
-                },
-            )
-            params = urlencode({"ticket": result["current"]["media_ticket"], "variant": variant})
-            raw, mime = pvi.read(f"/api/browse/media?{params}", image=True)
-        return Response(raw, media_type=mime)
+            request = {
+                "version": 1,
+                "action": "OPEN",
+                "origin": {"kind": "CATALOG", "filters": catalog_filters()},
+                "current_asset_id": str(aid),
+            }
+            path = "/api/browse/navigation/detail?asset_only=true" + ("&original=true" if variant == "original" else "")
+            for attempt in range(2):
+                try:
+                    start = perf_counter()
+                    result = pvi.read(path, request)
+                    token_ready = perf_counter()
+                    params = urlencode({"ticket": result["current"]["media_ticket"], "variant": variant})
+                    raw, mime, timing = pvi.read(f"/api/browse/media?{params}", image=True, timed=True)
+                    headers["Server-Timing"] = (
+                        f"ticket;dur={(token_ready-start)*1000:.2f}, "
+                        f"media;dur={(perf_counter()-token_ready)*1000:.2f}" + (", " + timing if timing else "")
+                    )
+                    headers["X-PVI-Image-Name"] = quote(result["current"]["display_name"], safe="")
+                    headers["X-PVI-Image-Format"] = result["current"]["format"]
+                    break
+                except PreviewError as exc:
+                    if attempt or exc.code != "NAVIGATION_STALE":
+                        raise
+        return Response(raw, media_type=mime, headers=headers)
 
     @app.get("/{path:path}")
     def client(path: str, request: BrowserRequest):

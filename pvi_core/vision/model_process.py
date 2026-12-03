@@ -181,7 +181,7 @@ class ModelProcesses:
                     "settings": self.settings.model_dump(mode="json"),
                     "job": {
                         key: job[key] for key in ("job_id", "kind", "lease_token", "payload", "checkpoint")
-                    },
+                    } | {"parallel_people": job.get("parallel_people", False)},
                 }
             )
             try:

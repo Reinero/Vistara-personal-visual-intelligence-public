@@ -1016,6 +1016,7 @@ def test_scan_request_failed_preflight_releases_library(dual, monkeypatch):
     c, api, *_ = dual
     predict(dual)
     activate(dual)
+    original_preflight = c.ingest_tagging.preflight
     def fail(_, *, stopping=None):
         assert stopping is not None
         raise PVIError("MODEL_PROCESS_UNAVAILABLE", "模型预检失败", 503, reason_code="MODEL_CHECK_TIMEOUT")
@@ -1029,7 +1030,24 @@ def test_scan_request_failed_preflight_releases_library(dual, monkeypatch):
     assert prep["error"]["reason_code"] == "MODEL_CHECK_TIMEOUT"
     result = api.get("/api/ingest/workstation/batches").json()
     assert result["requests"][0]["state"] == "FAILED" and not result["items"]
+    retry = s1.post(api, "/api/ingest/scan-requests", body, uid())
+    assert retry.status_code == 202
+    second = retry.json()["requests"][0]
+    assert [row["job_id"] for row in api.get("/api/ingest/workstation/batches").json()["requests"]] == [
+        second["job_id"],
+    ]
+    drain(c)
+    assert [row["job_id"] for row in api.get("/api/ingest/workstation/batches").json()["requests"]] == [
+        second["job_id"],
+    ]
+    assert api.get("/api/jobs/"+receipt["job_id"]).json()["state"] == "FAILED"
+    monkeypatch.setattr(c.ingest_tagging, "preflight", original_preflight)
     assert s1.post(api, "/api/ingest/scan-requests", body, uid()).status_code == 202
+    drain(c)
+    current = api.get("/api/ingest/workstation/batches").json()
+    assert current["requests"] == []
+    assert current["items"][0]["publication_state"] == "CURRENT"
+    assert api.get("/api/jobs/"+second["job_id"]).json()["state"] == "FAILED"
 
 
 def test_scan_request_rolls_back_all_scopes_on_conflict(dual):

@@ -103,7 +103,12 @@ def main():
                 raise PVIError("INVALID_CONFIRMATION", "升级确认无效。", 422)
         else:
             approved = False
-        result = prepared.open(confirm_upgrade=approved)
+        if approved and args.action == "select":
+            from services.desktop.upgrade_progress import open_with_upgrade_progress
+
+            result = open_with_upgrade_progress(prepared)
+        else:
+            result = prepared.open(confirm_upgrade=approved)
         emit("READY", url=result["url"], epoch=result["status"]["epoch"],
              expires_in=result["expires_in"], worker_online=result["status"]["worker_online"],
              config=str(result["entry"].source_config))

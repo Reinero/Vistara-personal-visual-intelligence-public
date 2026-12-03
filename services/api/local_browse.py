@@ -1,14 +1,17 @@
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 from fastapi import Query, Request, Response
 from pydantic import Field, model_validator
+from sqlalchemy import text
 
 from pvi_core.assets.query_types import BrowseQuery
 from pvi_core.assets.scope_types import relative_path
 from pvi_core.kernel.navigation import MAX_CATALOG_OFFSET
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.time_bounds import utc_nanoseconds
+from pvi_core.kernel.types import PVIError
 from pvi_core.platform.config import StrictModel
 from pvi_core.taxonomy.multi_source_query import prepare
 from pvi_core.workflows.browse_tag_index import browse_tag_index
@@ -32,18 +35,25 @@ class FeedbackWrite(StrictModel):
     expected_revision: int = Field(ge=0, strict=True)
     rating: int | None = Field(default=None, ge=1, le=5, strict=True)
     favorite: bool | None = Field(default=None, strict=True)
+    inherit_rating: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def validate_change(self):
-        if not self.model_fields_set & {"rating", "favorite"}:
+        if not self.model_fields_set & {"rating", "favorite"} and not self.inherit_rating:
             raise ValueError("rating or favorite is required")
+        if self.inherit_rating and "rating" in self.model_fields_set:
+            raise ValueError("restore and set rating cannot be combined")
         if "favorite" in self.model_fields_set and self.favorite is None:
             raise ValueError("favorite must be a boolean")
         return self
 
 
-def feedback_state(event):
-    return {key: event.get(key) for key in ("asset_id", "revision", "rating", "favorite")}
+def feedback_state(tx, event):
+    from pvi_core.assets.adapters.digikam_ratings import rating_state
+
+    base = {key: event.get(key) for key in ("asset_id", "revision", "rating", "favorite")}
+    imported = rating_state(tx, event)
+    return base | imported if imported["digikam_ratings"] else base
 
 
 def gallery_thumbnail_bytes(assets, asset_id):
@@ -56,8 +66,8 @@ def register_local_browse(app, c, mutate):
     from services.api.gallery_scope import register_gallery_scope
 
     register_gallery_scope(app, c)
-    from services.api.gallery_files import register_gallery_files
     from services.api.folder_rename import recover_interrupted_folder_rename
+    from services.api.gallery_files import register_gallery_files
 
     register_gallery_files(app, c, mutate)
     recover_interrupted_folder_rename(c)
@@ -80,15 +90,46 @@ def register_local_browse(app, c, mutate):
         view: str | None = Query(None, max_length=160),
         bootstrap: bool = False,
         explanations: bool = True,
+        resume: UUID | None = None,
     ):
         require(not body.cursor and not body.filters.people_group, "HOME_VIEW_QUERY_INVALID", status=422)
         libraries = body.filters.library_ids
         library = str(libraries[0]) if len(libraries) == 1 else None
         with home.open(view, bootstrap=bootstrap and not body.page_offset, library=library) as (tx, snapshot):
-            result = combined.execute(tx, body.model_dump(mode="json"), explanations=explanations)
+            query = body.model_dump(mode="json")
+            result = combined.execute(tx, query, explanations=explanations)
+            if resume:
+                asset_id = str(resume)
+                found = any(item["asset_id"] == asset_id for item in result["items"])
+                if not found:
+                    try:
+                        anchor = combined.execute(
+                            tx, query, explanations=False,
+                            navigation={"current_asset_id": asset_id, "action": "OPEN", "filmstrip": True},
+                        )
+                    except PVIError as exc:
+                        if exc.code != "NAVIGATION_CURRENT_UNAVAILABLE":
+                            raise
+                    else:
+                        position = anchor["position"]
+                        offset = min(MAX_CATALOG_OFFSET, position // body.limit * body.limit)
+                        result = combined.execute(tx, query | {"page_offset": offset}, explanations=explanations)
+                        found = any(item["asset_id"] == asset_id for item in result["items"])
+                result["resume_found"] = found
         if result["canonical_text"]:
             c.evaluation_workflows.record_development_searches([body.filter_query, result["canonical_text"]])
         return dict(result, home_view=snapshot)
+
+    @app.get("/api/browse/fullscreen-revision")
+    def fullscreen_revision():
+        from pvi_core.kernel.tag_types import checksum
+
+        with c.store.read() as tx:
+            _, guards = home.regular._watermarks(tx)
+            guards["album_events"] = tx.connection.execute(
+                text("SELECT max(rowid) FROM manual_album_events")
+            ).scalar_one()
+            return {"revision": checksum(guards)}
 
     @app.get("/api/browse/home-view")
     def home_view(view: str = Query(..., max_length=160)):
@@ -169,6 +210,7 @@ def register_local_browse(app, c, mutate):
         limit: int = Query(40, ge=1, le=100),
         category: Literal["artist", "character", "copyright", "general", "meta", "rating"] | None = None,
         home_view: str | None = Query(None, max_length=160),
+        first_paint: bool = False,
     ):
         if home_view:
             require(not asset_id, "HOME_VIEW_QUERY_INVALID", status=422)
@@ -176,7 +218,7 @@ def register_local_browse(app, c, mutate):
                 return dict(browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, category),
                             home_view=snapshot)
         with c.store.read() as tx:
-            return browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, category)
+            return browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, category, first_paint=first_paint)
 
     @app.post("/api/browse/assets")
     def browse(body: BrowseQuery):
@@ -235,7 +277,7 @@ def register_local_browse(app, c, mutate):
     @app.get("/api/assets/{asset_id}/feedback")
     def feedback(asset_id: str):
         with c.store.read() as tx:
-            return feedback_state(c.assets.organization(tx, asset_id))
+            return feedback_state(tx, c.assets.organization(tx, asset_id))
 
     @app.post("/api/assets/{asset_id}/feedback")
     def write_feedback(asset_id: str, body: FeedbackWrite, request: Request):
@@ -244,7 +286,7 @@ def register_local_browse(app, c, mutate):
             request,
             lambda tx: (
                 200,
-                feedback_state(c.assets.organize(tx, asset_id, expected=body.expected_revision, **fields)),
+                feedback_state(tx, c.assets.organize(tx, asset_id, expected=body.expected_revision, **fields)),
             ),
         )
 
