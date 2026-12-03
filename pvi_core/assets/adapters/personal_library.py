@@ -162,14 +162,18 @@ def personal_library(store, organization, tx, view, sort, rating, start, before,
     # stream remains complete for each selected asset, including old v1 events.
     rows = tx.connection.execute(
         text("""
-        WITH files AS (
-          SELECT f.asset_id, replace(f.normalized_path,char(92),'/') AS path,
-            row_number() OVER(PARTITION BY f.asset_id ORDER BY f.normalized_path,f.file_id) AS choice
-          FROM asset_files f JOIN libraries l USING(library_id) JOIN asset_visibility v USING(asset_id)
-          WHERE l.enabled=1 AND v.hidden=0 AND f.status='AVAILABLE'
+        WITH files AS MATERIALIZED (
+          SELECT ids.asset_id, (
+              SELECT replace(f.normalized_path,char(92),'/')
+              FROM asset_files f JOIN libraries l USING(library_id)
+              WHERE f.asset_id=ids.asset_id AND f.status='AVAILABLE' AND l.enabled=1
+              ORDER BY f.normalized_path,f.file_id LIMIT 1
+          ) AS path
+          FROM (SELECT DISTINCT asset_id FROM asset_organization_events) ids
+          JOIN asset_visibility v USING(asset_id) WHERE v.hidden=0
         )
         SELECT e.*, f.path FROM asset_organization_events e JOIN files f USING(asset_id)
-        WHERE f.choice=1 ORDER BY e.asset_id,e.revision
+        WHERE f.path IS NOT NULL ORDER BY e.asset_id,e.revision
     """)
     ).mappings()
     selected = []

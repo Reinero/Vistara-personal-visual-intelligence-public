@@ -100,6 +100,8 @@ STAGES = {
     "PROJECTION": "整理标签和搜索索引",
     "DIGIKAM_LOOKUP": "读取图库登记", "DIGIKAM_MATCH": "匹配 digiKam 扫描清单",
     "DIGIKAM_METADATA": "核对标签、评分和说明",
+    "PEOPLE_RESUME_SELECT": "接续任务，核对所选图片", "PEOPLE_RESUME": "正在核验原图断点",
+    "PEOPLE_RESUME_DETECT": "正在核验检测断点",
     "PEOPLE_SELECT": "核对所选图片", "PEOPLE_PREPARE": "校验并准备原图",
     "PEOPLE_DETECT": "检测人脸并提取特征", "PEOPLE_CLUSTER": "计算人物聚类",
     "PEOPLE_COMMIT": "写入人物结果",
@@ -125,6 +127,9 @@ DEFAULT_STAGE = {
 SOURCE_BUILD = "workflows.tags.source_set_build"
 TAG_INDEX_KINDS = {SOURCE_BUILD, "workflows.tags.project"}
 COUNTS = (
+    ("previous_prepared", "续跑前已准备"), ("previous_scanned", "续跑前已检测"),
+    ("resumed_prepared", "本轮复用原图"), ("resumed_detected", "本轮复用检测"),
+    ("read_this_run", "本轮实读原图"), ("inferred_this_run", "本轮实际推理"),
     ("prepared", "已准备"), ("prepared_bytes", "已准备字节"), ("file_bytes", "当前文件已读字节"), ("scanned", "已检测"), ("selected", "已选择"),
     ("discovered", "已发现"), ("succeeded", "成功"), ("failed", "失败"), ("reused", "复用"),
     ("skipped", "跳过"), ("new", "新增"), ("faces", "人脸"), ("chunks", "已整理批次"),
@@ -184,10 +189,15 @@ def _work_summary(action, state, data, *, source_batches=None, people_total=None
         done, total = _count(data.get("scanned")), _count(people_total)
         if isinstance(data.get("stage"), str) and data["stage"].startswith("PEOPLE_"):
             total = max(0, data.get("selected", 0) - data.get("reused", 0))
-            if data["stage"] == "PEOPLE_SELECT":
+            if data["stage"] == "PEOPLE_RESUME_SELECT":
+                done = data.get("previous_prepared")
+                total = data.get("selected", 0) - data.get("reused", 0)
+            elif data["stage"] == "PEOPLE_SELECT":
                 done = data.get("checked", 0)
-            elif data["stage"] == "PEOPLE_PREPARE":
-                done = data.get("prepared", 0)
+            elif data["stage"] in {"PEOPLE_PREPARE", "PEOPLE_RESUME"}:
+                done = max(data.get("prepared", 0), data.get("previous_prepared", 0))
+            elif data["stage"] in {"PEOPLE_RESUME_DETECT", "PEOPLE_DETECT"}:
+                done = max(data.get("scanned", 0), data.get("previous_scanned", 0))
             elif state == "RUNNING" and data["stage"] != "PEOPLE_DETECT":
                 done = None
     elif action in {"workflows.library_ingest", "workflows.scoped_ingest"} and done is None:

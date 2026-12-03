@@ -1,9 +1,12 @@
 """Offline desktop maintenance; no server endpoint and no original-file mutations."""
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
+import shutil
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
@@ -315,3 +318,108 @@ def clean_cache(settings, expected_preview):
                 409,
             ) from exc
         return {"deleted": deleted, "reclaimed_bytes": reclaimed, "retained_count": current["retained_count"]}
+
+
+def data_location_target(settings, destination):
+    require(Path(destination).is_absolute(), "MAINTENANCE_TARGET_INVALID", "请输入新数据目录的绝对路径。", 422)
+    target = _new_target(settings, destination)
+    try:
+        type(settings).model_validate(settings.model_dump() | {"data_dir": target})
+    except ValueError as exc:
+        raise PVIError("MAINTENANCE_TARGET_INVALID", "目标不能位于程序源码目录中。", 422) from exc
+    return target
+
+
+def relocate_data(settings, profile, destination):
+    # Caller holds the app lock. Acquire the remaining runtime locks before copying.
+    from filelock import FileLock
+    from pvi_core.assets.adapters.scope_files import change_time_ns
+    from services.desktop.runtime_controller import write_profile
+
+    source = settings.data_dir
+    runtime = source / "runtime"
+    with (directory_guard(source), FileLock(str(runtime / "worker.lock"), timeout=0),
+          FileLock(str(runtime / "model-gpu.lock"), timeout=0)):
+        target = data_location_target(settings, destination)
+        with directory_guard(target.parent):
+            temporary = Path(tempfile.mkdtemp(prefix=".pvi-relocation-", dir=target.parent))
+            try:
+                def copy(entry, clone, *, top=False):
+                    require(not has_link(entry), "MAINTENANCE_UNSAFE_PATH", "数据目录内存在链接，迁移已停止。")
+                    if entry.is_dir():
+                        clone.mkdir(exist_ok=True)
+                        with directory_guard(entry):
+                            for child in entry.iterdir():
+                                if top and child.name in {"runtime", "app.lock"}:
+                                    continue
+                                copy(child, clone / child.name)
+                    else:
+                        before = entry.stat()
+                        require(entry.is_file() and before.st_nlink == 1, "MAINTENANCE_UNSAFE_PATH")
+                        digest = _digest(entry, before)
+                        shutil.copy2(entry, clone)
+                        require(_digest(clone, clone.stat()) == digest,
+                                "MAINTENANCE_COPY_MISMATCH", "复制校验失败，原图库配置已保留。")
+                copy(source, temporary, top=True)
+                # Copied staging files have new identities. Rebind only verified
+                # receipts whose original staged identity still matches exactly.
+                for marker in (temporary / "staging").glob("people-job-*/*.source"):
+                    old = source / marker.relative_to(temporary)
+                    old_file, new_file = old.with_suffix(""), marker.with_suffix("")
+                    if not old_file.is_file() or not new_file.is_file():
+                        continue
+                    try:
+                        stamp = json.loads(marker.read_bytes())
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(stamp, list):
+                        continue
+                    info = old_file.stat()
+                    if len(stamp) == 5 and stamp[1:] == [
+                            info.st_ino, info.st_size, info.st_mtime_ns, change_time_ns(old_file, info)]:
+                        info = new_file.stat()
+                        marker.write_text(json.dumps([stamp[0], info.st_ino, info.st_size, info.st_mtime_ns,
+                                                      change_time_ns(new_file, info)]))
+                with closing(sqlite3.connect((temporary / "db/pvi.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+                    require(db.execute("PRAGMA quick_check").fetchall() == [("ok",)],
+                            "MAINTENANCE_DATABASE_UNREADABLE", "迁移副本的 SQLite 校验失败。")
+                require(not target.exists(), "MAINTENANCE_TARGET_EXISTS", "目标已存在，迁移已停止。", 409)
+                os.rename(temporary, target)
+                try:
+                    write_profile(settings.model_copy(update={"data_dir": target}), profile)
+                except Exception as exc:
+                    raise PVIError("CONFIG_SAVE_FAILED", f"已复制到 {target}，但未切换运行配置。", 409) from exc
+            finally:
+                if (temporary.exists() and temporary.parent == target.parent
+                        and temporary.name.startswith(".pvi-relocation-") and not has_link(temporary)):
+                    shutil.rmtree(temporary)
+        return target
+
+
+def restart_after_relocation(profile, original, relocated, error=None):
+    from pvi_core.platform.config import load_settings
+    from services.desktop.runtime_controller import RuntimeController, offline, write_profile
+
+    restart = RuntimeController()
+    if relocated:
+        try:
+            return restart.start(profile)
+        except (PVIError, OSError):
+            target = load_settings(profile)
+            if restart.core_session(target):
+                restart.stop(target)
+            # If startup is still in progress, wait for or stop just the child
+            # we launched before reopening the previous copy.
+            if restart.child is not None and restart.child.poll() is None:
+                restart.child.terminate()
+                restart.child.wait(timeout=15)
+            with offline(target), offline(original):
+                write_profile(original, profile)
+            error = "新目录启动失败，已切回原图库。迁移副本已保留。"
+    if error:
+        try:
+            (original.data_dir / "runtime/data-relocation.json").write_text(
+                json.dumps({"state": "FAILED", "message": error}, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass  # Failure to write a notice must not block reopening.
+    return RuntimeController().start(profile)

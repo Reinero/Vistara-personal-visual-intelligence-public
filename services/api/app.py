@@ -74,7 +74,7 @@ def public_job(job):
     return {k: v for k, v in job.items() if k not in {"lease_token", "lease_owner", "lease_until", "payload"}}
 
 
-def create_app(container, token: str, *, request_shutdown=None, external_mcp=None):
+def create_app(container, token: str, *, request_shutdown=None, external_mcp=None, request_relocation=None):
     from services.desktop.source_identity import loaded_source_identity
     from services.webui.sessions import BrowserSessions
 
@@ -258,6 +258,36 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
             authorize=authorize,
         )
         return JSONResponse(result, status_code=status)
+
+    from pvi_core.kernel.tag_types import require
+
+    @app.get("/api/collections/data-location")
+    def data_location():
+        root = c.settings.data_dir
+        import json
+        result_file = root / "runtime/data-relocation.json"
+        try:
+            result = json.loads(result_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            result = None
+        return {"last_relocation": result, "root": str(root), "database": str(root / "db/pvi.sqlite3"),
+                "cache": str(root / "thumbnails"), "previews": str(root / "renditions-cache"),
+                "staging": str(root / "staging"), "can_relocate": request_relocation is not None}
+
+    @app.post("/api/collections/data-location/relocate")
+    def relocate_data_location(request: Request):
+        def action(tx):
+            require(request_relocation is not None, "MAINTENANCE_UNAVAILABLE", "请从 Vistara-pvi 项目入口启动。", 409)
+            destination = request.state.payload.get("destination")
+            require(isinstance(destination, str) and 0 < len(destination) <= 4096,
+                    "MAINTENANCE_TARGET_INVALID", "请输入目标目录。", 422)
+            require(not tx.connection.execute(text("SELECT 1 FROM jobs WHERE state='RUNNING' LIMIT 1")).scalar()
+                    and (c.jobs.background_paused(tx) or not tx.connection.execute(
+                        text("SELECT 1 FROM jobs WHERE state='QUEUED' LIMIT 1")).scalar()),
+                    "MAINTENANCE_BUSY", "请先暂停后台处理，等待运行中的任务停下。", 409)
+            target = request_relocation(destination)
+            return 202, {"destination": str(target)}
+        return mutate(request, action)
 
     from services.api.collection_lifecycle import register_collection_lifecycle
     from services.api.people import register_people
@@ -587,7 +617,8 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
     def collection_progress():
         with c.store.read() as tx:
             active = c.jobs.active_kind(tx, "workflows.library_ingest") + c.jobs.active_kind(tx, "workflows.scoped_ingest")
-            return {"items": [{"id": j["job_id"], "name": c.assets.library(tx,j["library_id"])["display_name"],
+            return {"background_paused": c.jobs.background_paused(tx),
+                    "items": [{"id": j["job_id"], "name": c.assets.library(tx,j["library_id"])["display_name"],
                                "state": j["state"], "checkpoint": j["checkpoint"]} for j in active]}
 
     @app.post("/api/libraries/scan")

@@ -321,15 +321,59 @@ function browseDigikam(library){
     next.hidden=true;
     load("").catch(error=>status.textContent=error.message);
 }
+function dataLocation(){
+    const panel=element("section","",{class:"collection-data-location","aria-label":"图库数据位置"});
+    const paths=element("dl");
+    const status=element("p","正在读取…",{role:"status"});
+    const open=button("迁移数据目录",show);
+    open.disabled=true;
+    panel.append(element("h2","图库数据位置"),paths,status,open);
+    function show(){
+        const dialog=element("dialog","",{class:"pvi-tag-dialog","aria-label":"迁移图库数据目录"});
+        const input=element("input","",{type:"text","aria-label":"新数据目录",placeholder:"新数据目录的绝对路径"});
+        const feedback=element("p","",{role:"status"});
+        const pick=safe("选择父目录",async()=>{
+            const result=await call("pick_folder");
+            if(result.folder) input.value=result.folder.replace(/[\\/]$/,"")+(result.folder.includes("\\")?"\\":"/")+"Vistara-pvi-data";
+        },feedback);
+        const cancel=button("取消",()=>dialog.close());
+        const confirm=button("确认迁移并重启",async()=>{
+            if(!input.value.trim()){feedback.textContent="请输入新数据目录。";input.focus();return;}
+            confirm.disabled=cancel.disabled=pick.disabled=input.disabled=true;
+            try{
+                await call("data_relocate",null,{destination:input.value.trim()});
+                feedback.textContent="正在关闭图库并迁移，请等待新版页面自动打开。";
+            }catch(error){
+                feedback.textContent=error.message;
+                confirm.disabled=cancel.disabled=pick.disabled=input.disabled=false;
+            }
+        });
+        dialog.append(element("h2","迁移图库数据目录"),
+            element("p","数据库、缓存和暂存会一起复制到尚不存在的新目录。校验后切换配置并重启，原数据作为回退副本。若有任务，请先暂停后台并等待运行项停下。"),
+            input,pick,feedback,cancel,confirm);
+        dialog.addEventListener("cancel",event=>{if(confirm.disabled)event.preventDefault();});
+        dialog.addEventListener("close",()=>{dialog.remove();open.focus();},{once:true});
+        document.body.append(dialog);dialog.showModal();input.focus();
+    }
+    call("data_location").then(data=>{
+        for(const [key,label] of [["root","数据目录"],["database","数据库"],["cache","缩略图缓存"],["previews","预览缓存"],["staging","暂存目录"]]){
+            paths.append(element("dt",label),element("dd",data[key]));
+        }
+        open.disabled=!data.can_relocate;
+        status.textContent=data.last_relocation && data.last_relocation.state==="FAILED"
+            ? data.last_relocation.message : data.can_relocate ? "" : "请通过 Vistara-pvi 项目入口启动后迁移。";
+    }).catch(error=>{status.textContent=error.message;});
+    return panel;
+}
 function setting(){
     require("./vistara_shell.js").activate("setting");
     nav.activate("tags");nav.setTitle("本地合集");
     const page=element("main","",{class:"pvi-collections vistara-management"}),list=element("div"),status=element("p","",{role:"status"});
     status.className="collection-status";
-    const history=element("section","",{class:"collection-history","aria-label":"最近合集操作"});
+    const history=element("details","",{class:"collection-history",role:"region","aria-label":"最近合集操作",open:""});
     const historyBody=element("div","",{class:"collection-timeline"});
     const historyCount=element("span","0",{class:"collection-badge"});
-    const historyTitle=element("div","",{class:"collection-section-title"});
+    const historyTitle=element("summary","",{class:"collection-fold-title"});
     historyTitle.append(element("h2","最近合集操作"),historyCount);
     const filters=element("div","",{class:"collection-history-filters",role:"group","aria-label":"操作类型"});
     let historyFilter="all";
@@ -342,9 +386,7 @@ function setting(){
         filter.setAttribute("aria-pressed",String(value==="all"));
         filters.append(filter);
     }
-    const historyHeader=element("header");
-    historyHeader.append(historyTitle,filters);
-    history.append(historyHeader,historyBody);
+    history.append(historyTitle,filters,historyBody);
     const bulk=element("section","",{"aria-labelledby":"pvi-all-cleanup"});
     const bulkStatus=element("p","",{role:"status"});
     const count=element("strong","—"), imageCount=element("strong","—");
@@ -773,9 +815,11 @@ function setting(){
     const intro=element("div");
     intro.append(element("h1","本地合集"),element("p","后台运行时自动同步目录变化。开启自动处理后，新入库图片将进入对应扫描队列。"));
     header.append(intro,coverageControls);
-    const listHeading=element("div","",{class:"collection-section-title"});
+    const configured=element("details","",{class:"collection-configured",open:""});
+    const listHeading=element("summary","",{class:"collection-fold-title"});
     listHeading.append(element("h2","已配置合集"),totalBadge);
-    page.append(header,overviewCards,addPanel,digikamSettings(),listHeading,list,bulk,history);
+    configured.append(listHeading,list,bulk);
+    page.append(header,overviewCards,addPanel,digikamSettings(),dataLocation(),configured,history);
     document.getElementById("content-holder").replaceChildren(page);
     (async()=>{
         const pending=JSON.parse(localStorage.getItem(pendingName)||"null");
@@ -1089,21 +1133,35 @@ function predictionHistory(){
 function watchIngest(){
     if(document.getElementById("collection-progress"))return;
     const dock=element("aside","",{id:"collection-progress","aria-label":"扫描入库进度",hidden:""});
-    document.body.append(dock);let timer,seq=0;
+    document.body.append(dock);let timer,seq=0,lastView;
     async function poll(){
         const id=++seq;clearTimeout(timer);
         try{
+            if(document.hidden)return;
             const result=await get("pvi/collection-progress",{});
             if(id!==seq)return;
+            const view=JSON.stringify(result);
+            if(view===lastView)return;
+            lastView=view;
             dock.replaceChildren();dock.hidden=!result.items.length;
             for(const job of result.items){
-                const cp=job.checkpoint,bar=element("progress","",{"aria-label":job.name+" 入库进度"});
-                if(cp.total>0){bar.max=cp.total;bar.value=cp.processed||0;}
-                dock.append(element("span",job.name+" · "+(cp.total?"已处理 "+bar.value+"/"+cp.total:"正在统计文件…")),bar);
+                const cp=job.checkpoint;
+                const running=job.state==="RUNNING";
+                const phase=result.background_paused
+                    ? (running?"正在暂停，等待当前步骤完成":"已暂停，等待继续")
+                    : !running?"等待执行":cp.total?"已处理 "+(cp.processed||0)+"/"+cp.total
+                    : cp.processed?"已处理 "+cp.processed+" 项":"正在统计文件…";
+                dock.append(element("span",job.name+" · "+phase));
+                if(running&&!result.background_paused){
+                    const bar=element("progress","",{"aria-label":job.name+" 入库进度"});
+                    if(cp.total>0){bar.max=cp.total;bar.value=cp.processed||0;}
+                    dock.append(bar);
+                }
             }
-        }catch(e){if(id===seq&&!dock.hidden)dock.textContent="入库状态暂不可用，正在重试…";}
-        if(id===seq)timer=setTimeout(poll,dock.hidden?5000:500);
+        }catch(e){if(id===seq&&!dock.hidden){lastView=null;dock.textContent="入库状态暂不可用，正在重试…";}}
+        finally{if(id===seq)timer=setTimeout(poll,5000);}
     }
-    window.addEventListener("pvi-collection-scan",poll);poll();
+    window.addEventListener("pvi-collection-scan",poll);
+    document.addEventListener("visibilitychange",()=>{if(!document.hidden)poll();});poll();
 }
 module.exports={attach,setting,candidateMenu,watchIngest};

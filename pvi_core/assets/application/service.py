@@ -194,8 +194,10 @@ class Assets:
     def validate_root(self, root):
         return self.files.validate_root(root)
 
-    def walk(self, root, *, with_stat=False):
-        return self.files.walk(root, with_stat=with_stat) if with_stat else self.files.walk(root)
+    def walk(self, root, *, with_stat=False, stopping=None):
+        if stopping is not None:
+            return self.files.walk(root, with_stat=with_stat, stopping=stopping)
+        return self.files.walk(root, with_stat=True) if with_stat else self.files.walk(root)
 
     def detail(self, tx, asset_id):
         return self.repository.detail(tx, asset_id)

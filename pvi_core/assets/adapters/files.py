@@ -70,12 +70,18 @@ class LocalImageFiles:
         check_case_sensitive(p)
         return p
 
-    def walk(self, root: Path, *, with_stat=False):
+    def walk(self, root: Path, *, with_stat=False, stopping=None):
+        if stopping is not None and stopping.is_set():
+            return
         self.validate_root(str(root))
         errors = []
         for base, dirs, files in os.walk(root, followlinks=False, onerror=errors.append):
+            if stopping is not None and stopping.is_set():
+                return
             safe = []
             for name in dirs:
+                if stopping is not None and stopping.is_set():
+                    return
                 p = Path(base) / name
                 if has_link(p):
                     continue
@@ -86,6 +92,8 @@ class LocalImageFiles:
                     errors.append(exc)
             dirs[:] = sorted(safe)
             for name in sorted(files):
+                if stopping is not None and stopping.is_set():
+                    return
                 p = Path(base) / name
                 try:
                     file_stat = p.lstat()

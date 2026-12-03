@@ -240,3 +240,63 @@ def test_runtime_panel_retry_updates_formal_collection_receipt(container, client
     assert client.post(endpoint, json=payload, headers=headers).json() == response.json()
     assert client.get(f"{path}/{operation}").json()["job_id"] == new_job
     assert client.get("/api/runtime/activity").json()["retryable"] == []
+
+
+def test_data_location_switches_profile_after_verifying_copy(container, client, tmp_path, source):
+    from contextlib import closing
+    import sqlite3
+    from pvi_core.platform.config import load_settings
+    from services.desktop.maintenance import relocate_data
+    from services.desktop.runtime_controller import write_profile
+    from pvi_core.kernel.types import PVIError
+    import pytest
+
+    settings = container.settings
+    with container.store.write() as tx:
+        container.assets.register(tx, str(source), "测试合集")
+        container.jobs.set_background_paused(tx, True)
+    initial = client.get("/api/collections/data-location").json()
+    assert initial["root"] == str(settings.data_dir)
+    assert not initial["can_relocate"]
+    expected = settings.data_dir / "staging" / "checkpoint.bin"
+    expected.write_bytes(b"testing transfer")
+    profile = write_profile(settings, settings.data_dir / "config" / "local.toml")
+    container.store.engine.dispose()
+    with pytest.raises(PVIError) as error:
+        relocate_data(settings, profile, source / "new")
+    assert error.value.code == "MAINTENANCE_TARGET_OVERLAP"
+    assert load_settings(profile).data_dir == settings.data_dir
+    target = relocate_data(settings, profile, tmp_path / "ssd-data")
+    assert load_settings(profile).data_dir == target
+    assert (target / "staging/checkpoint.bin").read_bytes() == expected.read_bytes()
+    assert (settings.data_dir / "db/pvi.sqlite3").is_file()
+    with closing(sqlite3.connect(target / "db/pvi.sqlite3")) as verified:
+        assert verified.execute("SELECT display_name FROM libraries").fetchone() == ("测试合集",)
+        assert verified.execute("SELECT value FROM app_state WHERE name='background-paused'").fetchone() == ("1",)
+
+
+def test_relocation_reopens_original_if_new_runtime_fails(container, tmp_path, monkeypatch):
+    from pvi_core.kernel.types import PVIError
+    from pvi_core.platform.config import load_settings
+    from services.desktop.maintenance import relocate_data, restart_after_relocation
+    from services.desktop.runtime_controller import RuntimeController, write_profile
+
+    original = container.settings
+    profile = write_profile(original, tmp_path / "launch.toml")
+    container.store.engine.dispose()
+    target = relocate_data(original, profile, tmp_path / "copied")
+    attempted = []
+
+    def start(self, path):
+        root = load_settings(path).data_dir
+        attempted.append(root)
+        if root == target:
+            raise PVIError("START_FAILED", "test", 409)
+        return {"url": "http://127.0.0.1/"}
+
+    monkeypatch.setattr(RuntimeController, "start", start)
+    monkeypatch.setattr(RuntimeController, "core_session", lambda self, settings: None)
+    assert restart_after_relocation(profile, original, True)["url"] == "http://127.0.0.1/"
+    assert attempted == [target, original.data_dir]
+    assert load_settings(profile).data_dir == original.data_dir
+    assert (target / "db/pvi.sqlite3").is_file()

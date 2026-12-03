@@ -58,6 +58,8 @@ class ChangeBatches:
 def queue_changes(c, library, changes, before, epoch, plan):
     library_id = library["library_id"]
     with c.store.write() as tx:
+        if c.jobs.background_paused(tx):
+            return
         current = c.assets.library(tx, library_id)
         if ((epoch is None or c.store.epoch(tx) == epoch)
                 and current["enabled"] and current["root"] == library["root"]
@@ -98,15 +100,17 @@ def pending_changes(c, library, stopping, *, paths=None, epoch=None, plan=None):
         use_plan = plan is not None and bool(plan.chunks)
         if not use_plan:
             if paths is None:
-                tracked = tracked_files(tx, library_id)
+                tracked = tracked_files(tx, library_id, stopping=stopping)
             else:
                 root = c.assets.validate_root(str(root))
                 entries = {Path(path_key(collection_path(root, name))) for name in paths}
                 scopes = [path for path in sorted(entries) if not any(parent in entries for parent in path.parents)]
                 tracked = {}
                 for path in scopes:
-                    tracked.update(tracked_files(tx, library_id, path))
+                    tracked.update(tracked_files(tx, library_id, path, stopping=stopping))
 
+    if stopping.is_set():
+        return False
     if use_plan:
         if not stopping.is_set():
             c.assets.validate_root(str(root))
@@ -114,9 +118,9 @@ def pending_changes(c, library, stopping, *, paths=None, epoch=None, plan=None):
         return False
 
     if paths is None:
-        found = c.assets.walk(root, with_stat=True)
+        found = c.assets.walk(root, with_stat=True, stopping=stopping)
     else:
-        found = chain.from_iterable(walk_changed_entry(c, path) for path in scopes)
+        found = chain.from_iterable(walk_changed_entry(c, path, stopping) for path in scopes)
     changed = {}
     limit = MAX_PLAN_ITEMS if plan is not None else BATCH_SIZE
     truncated = False
@@ -152,7 +156,7 @@ def pending_changes(c, library, stopping, *, paths=None, epoch=None, plan=None):
     return False
 
 
-def tracked_files(tx, library_id, entry=None):
+def tracked_files(tx, library_id, entry=None, *, stopping=None):
     select = """SELECT normalized_path,size,mtime_ns,status,error_code FROM asset_files
                 WHERE library_id=:lib AND status!='MISSING'"""
     values = {"lib": library_id}
@@ -161,10 +165,11 @@ def tracked_files(tx, library_id, entry=None):
         select = (select + " AND normalized_path=:entry UNION ALL " + select
                   + " AND normalized_path>=:start AND normalized_path<:end")
         values.update(entry=key, start=key + os.sep, end=key + chr(ord(os.sep) + 1))
-    result = {
-        path: ((size, mtime), status == "UNREADABLE" and error in RETRYABLE_READ_ERRORS)
-        for path, size, mtime, status, error in tx.connection.execute(text(select), values)
-    }
+    result = {}
+    for path, size, mtime, status, error in tx.connection.execute(text(select), values):
+        if stopping is not None and stopping.is_set():
+            return result
+        result[path] = ((size, mtime), status == "UNREADABLE" and error in RETRYABLE_READ_ERRORS)
     external = """SELECT d.path,d.size,d.mtime_ns FROM digikam_catalog_files d
         WHERE d.library_id=:lib AND NOT EXISTS (SELECT 1 FROM asset_files f
         WHERE f.library_id=d.library_id AND f.normalized_path=d.path)"""
@@ -172,11 +177,13 @@ def tracked_files(tx, library_id, entry=None):
         external = (external + " AND d.path=:entry UNION ALL " + external
                     + " AND d.path>=:start AND d.path<:end")
     for path, size, mtime in tx.connection.execute(text(external), values):
+        if stopping is not None and stopping.is_set():
+            break
         result[path] = ((size, mtime), False)
     return result
 
 
-def walk_changed_entry(c, path):
+def walk_changed_entry(c, path, stopping=None):
     if has_link(path):
         return
     try:
@@ -184,7 +191,7 @@ def walk_changed_entry(c, path):
     except FileNotFoundError:
         return
     if stat.S_ISDIR(info.st_mode):
-        yield from c.assets.walk(path, with_stat=True)
+        yield from c.assets.walk(path, with_stat=True, stopping=stopping)
     else:
         yield path, info
 

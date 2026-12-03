@@ -254,13 +254,13 @@ LibraryWorkflows.run = gated
             assert api.post("/api/pvi/shutdown", headers={"Origin": base, "X-PVI-Action": "shutdown"}).status_code == 202
         assert controller.child.wait(timeout=15) == 0
         stopped = read_job()
-        assert stopped["state"] == ("RUNNING" if action == "shutdown" else "CANCELLED")
+        assert stopped["state"] == ("QUEUED" if action == "shutdown" else "CANCELLED")
         assert set(statuses().values()) == {"AVAILABLE"}
         reopened = controller.start(profile)
         assert reopened["status"]["epoch"] != initial["status"]["epoch"]
         if action == "shutdown":
             wait_for(lambda: read_job()["state"] == "SUCCEEDED")
-            assert read_job()["attempts"] == 2
+            assert read_job()["attempts"] == 1
             assert read_job()["checkpoint"] == {"processed": 2, "succeeded": 2, "failed": 0, "skipped": 0}
             assert statuses() == {"blue.png": "AVAILABLE", "new.png": "AVAILABLE", "removed.png": "MISSING"}
         else:

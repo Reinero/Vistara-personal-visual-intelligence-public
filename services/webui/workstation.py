@@ -25,6 +25,8 @@ ROUTES = {
     "digikam_import_labels": ("GET", "/api/collections/digikam/import/labels"),
     "digikam_import_remove": ("WRITE", "/api/collections/digikam/import/{id}/remove"),
     "digikam_import_picture": ("WRITE", "/api/collections/digikam/import/{id}/picture"),
+    "data_location": ("GET", "/api/collections/data-location"),
+    "data_relocate": ("WRITE", "/api/collections/data-location/relocate"),
     "digikam_settings": ("GET", "/api/collections/digikam"),
     "tag_prediction_runs": ("GET", "/api/tags/prediction-runs"),
     "digikam_catalog_status": ("GET", "/api/collections/digikam/catalog"),

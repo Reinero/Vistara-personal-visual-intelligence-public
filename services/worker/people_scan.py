@@ -114,8 +114,14 @@ def run_model(c, cfg, folder, phase, jid, token, counts, stopping):
                     while (folder / f"progress-{counts['scanned'] + 1}").exists():
                         counts["scanned"] += 1
                         cumulative = (folder / f"progress-{counts['scanned']}").read_text()
-                        if cumulative.isdecimal():
-                            counts["faces"] = int(cumulative)
+                        fields = cumulative.split()
+                        if fields and all(field.isdecimal() for field in fields):
+                            counts["faces"] = int(fields[0])
+                            if len(fields) == 2:
+                                counts["resumed_detected"] = int(fields[1])
+                                counts["inferred_this_run"] = counts["scanned"] - int(fields[1])
+                                if counts["inferred_this_run"] and counts.get("stage") == "PEOPLE_RESUME_DETECT":
+                                    counts["stage"] = "PEOPLE_DETECT"
                     if counts["scanned"] != previous:
                         c.jobs.checkpoint(tx, jid, token, counts)
                 stopping.wait(0.35)
@@ -212,7 +218,16 @@ def clean_terminal_workspaces(c):
 
 def run(c, job, stopping):
     jid, token = job["job_id"], job["lease_token"]
+    previous = job["checkpoint"]
     counts = {"selected": len(job["payload"]["assets"])}
+    for key in ("prepared", "scanned", "faces"):
+        saved = max(previous.get(key, 0), previous.get("previous_" + key, 0))
+        if saved:
+            counts["previous_" + key] = saved
+    if "reused" in previous:
+        counts["reused"] = previous["reused"]
+    validating_resume = "previous_prepared" in counts
+    select_phase = "PEOPLE_RESUME_SELECT" if validating_resume else "PEOPLE_SELECT"
     def publish_stage(name):
         counts["stage"] = name
         with c.store.write() as tx:
@@ -224,10 +239,10 @@ def run(c, job, stopping):
         counts["checked"] = checked
         now = time.monotonic()
         if now - last_selection_report >= 1:
-            publish_stage("PEOPLE_SELECT")
+            publish_stage(select_phase)
             last_selection_report = now
 
-    publish_stage("PEOPLE_SELECT")
+    publish_stage(select_phase)
     with c.store.read() as tx:
         selected = job["payload"]["assets"]
         auto_library = job["payload"].get("auto_library_id")
@@ -245,7 +260,7 @@ def run(c, job, stopping):
             raise PVIError("SOURCE_CHANGED", "所选资产已变化，请重新选择。", 409)
         fresh = [k for k in selected if k not in seen]
     counts.update(selected=len(selected), reused=len(selected) - len(fresh), scanned=0, faces=0, prepared=0, prepared_bytes=0)
-    publish_stage("PEOPLE_PREPARE")
+    publish_stage("PEOPLE_RESUME" if validating_resume else "PEOPLE_PREPARE")
 
     def finish(tx):
         c.jobs.checkpoint(tx, jid, token, counts)
@@ -276,18 +291,21 @@ def run(c, job, stopping):
         hashes = {}
         next_cancel_check = 0.0
 
-        def staging_guard():
+        def record_preparation():
             nonlocal next_cancel_check
-            if getattr(stopping, "stopping", stopping).is_set():
-                raise PVIError("TASK_CANCELLED", "人物扫描暂存已停止", 409)
             now = time.monotonic()
             if now >= next_cancel_check:
                 next_cancel_check = now + 0.75
                 with c.store.write() as tx:
-                    counts["file_bytes"] = staged.tell()
                     c.jobs.checkpoint(tx, jid, token, counts)
                     if c.jobs.guard(tx, jid, token)["cancel_requested"]:
                         raise PVIError("TASK_CANCELLED", "人物扫描已取消", 409)
+
+        def staging_guard():
+            if getattr(stopping, "stopping", stopping).is_set():
+                raise PVIError("TASK_CANCELLED", "人物扫描暂存已停止", 409)
+            counts["file_bytes"] = staged.tell()
+            record_preparation()
 
         for asset in fresh:
             if stopping.is_set():
@@ -317,6 +335,14 @@ def run(c, job, stopping):
                     counts["prepared"] += 1
                     counts["prepared_bytes"] += src["size"]
                     counts["resumed_prepared"] = counts.get("resumed_prepared", 0) + 1
+                    try:
+                        record_preparation()
+                    except PVIError as exc:
+                        if exc.code != "TASK_CANCELLED":
+                            raise
+                        with c.store.write() as tx:
+                            c.jobs.finish(tx, jid, token, "CANCELLED")
+                        return
                     continue
             check_staging(folder, src["size"])
             try:
@@ -336,6 +362,9 @@ def run(c, job, stopping):
                 receipt.replace(marker)
                 counts["prepared"] += 1
                 counts["prepared_bytes"] += src["size"]
+                counts["read_this_run"] = counts.get("read_this_run", 0) + 1
+                if counts["stage"] == "PEOPLE_RESUME" and counts["prepared"] >= counts.get("previous_prepared", 0):
+                    counts["stage"] = "PEOPLE_PREPARE"
             except PVIError as exc:
                 if exc.code != "TASK_CANCELLED":
                     raise
@@ -350,7 +379,7 @@ def run(c, job, stopping):
         counts.pop("file_bytes", None)
         for marker in folder.glob("progress-*"):
             marker.unlink()
-        publish_stage("PEOPLE_DETECT")
+        publish_stage("PEOPLE_RESUME_DETECT" if counts.get("previous_scanned") else "PEOPLE_DETECT")
         returncode = run_model(c, cfg, folder, "detect", jid, token, counts, stopping)
         stats_file = folder / "detect-stats.json"
         if returncode == 0 and stats_file.is_file():
@@ -432,4 +461,6 @@ def run(c, job, stopping):
                     ),
                 )
             counts.update(scanned=len(fresh), faces=len(faces))
+            for key in ("previous_prepared", "previous_scanned", "previous_faces"):
+                counts.pop(key, None)
             finish(tx)

@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from io import BytesIO
 from itertools import islice
+from threading import Lock
 from pathlib import Path
 
 import numpy as np
@@ -70,14 +71,24 @@ def character_boxes(faces, people):
 
 def detect_faces(folder):
     config = json.loads((folder / "request.json").read_text("utf8"))
-    weights = Path(config["weights"])
-    for key, expected in WEIGHTS.items():
-        path = Path(config["face"]) if key == "face" else weights / key
-        with path.open("rb") as f:
-            if hashlib.file_digest(f, "sha256").hexdigest() != expected:
-                raise ValueError("模型摘要不符: " + key)
-    face_detect = box_detector(session(config["face"]), 0.307)
-    detect, embed, _ = deepghs(weights)
+    model_lock = Lock()
+    models = None
+
+    def get_models():
+        nonlocal models
+        with model_lock:
+            if models is None:
+                weights = Path(config["weights"])
+                for key, expected in WEIGHTS.items():
+                    path = Path(config["face"]) if key == "face" else weights / key
+                    with path.open("rb") as f:
+                        if hashlib.file_digest(f, "sha256").hexdigest() != expected:
+                            raise ValueError("模型摘要不符: " + key)
+                face_detect = box_detector(session(config["face"]), 0.307)
+                detect, embed, _ = deepghs(weights)
+                models = face_detect, detect, embed
+            return models
+
     faces = []
     hashes = config.get("source_hashes", {})
 
@@ -99,6 +110,7 @@ def detect_faces(folder):
                     return items, vectors, True
             except (OSError, ValueError, KeyError, TypeError):
                 pass
+        face_detect, detect, embed = get_models()
         vectors = BytesIO()
         scope = model_decode_cache(folder.parent.parent) if config.get("share_model_decodes") else nullcontext()
         with scope:
@@ -121,7 +133,7 @@ def detect_faces(folder):
             faces.extend(items)
             completed += 1
             marker = folder / "detected-progress.tmp"
-            marker.write_text(str(len(faces)))
+            marker.write_text(f"{len(faces)} {reused}")
             marker.replace(folder / f"progress-{completed}")
             asset = next(assets, None)
             if asset is not None and not (folder / "stop").exists():

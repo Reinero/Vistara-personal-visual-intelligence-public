@@ -112,6 +112,7 @@ def watch_collections(c, stopping, epoch, once):
     natives = {}
 
     def watch():
+        from services.worker.main import BackgroundStop
         deferred, full_due, dirty_due = {}, {}, {}
         identities, checked, reconciling = {}, {}, set()
         published = None
@@ -192,6 +193,9 @@ def watch_collections(c, stopping, epoch, once):
                     for library, key, native, dirty in sorted(candidates, key=lambda item: item[3] is None):
                         if done.is_set() or stopping.is_set():
                             return
+                        sweep = BackgroundStop(c, stopping)
+                        if sweep.is_set():
+                            break
                         start = time.monotonic()
                         if start >= full_due.get(key, 0) and c.store.epoch() != epoch:
                             return
@@ -203,7 +207,7 @@ def watch_collections(c, stopping, epoch, once):
                                 native.worklist = (*dirty, ChangeBatches())
                             version, paths, plan = native.worklist
                             try:
-                                if pending_changes(c, library, stopping, paths=paths, epoch=epoch, plan=plan):
+                                if pending_changes(c, library, sweep, paths=paths, epoch=epoch, plan=plan):
                                     native.worklist = None
                                     native.pending.acknowledge(version)
                                     if paths is None or key not in reconciling:
@@ -220,7 +224,7 @@ def watch_collections(c, stopping, epoch, once):
                             continue
                         try:
                             reconciling.add(key)
-                            result = pending_changes(c, library, stopping, epoch=epoch)
+                            result = pending_changes(c, library, sweep, epoch=epoch)
                             deferred.pop(key, None)
                             if result is True:
                                 checked[key] = utc_now()
@@ -228,6 +232,8 @@ def watch_collections(c, stopping, epoch, once):
                         except (OSError, PVIError) as exc:
                             result = None
                             report_sync_error(key, deferred, exc)
+                        if sweep.held:
+                            break
                         now = time.monotonic()
                         interval = (
                             RECONCILE_SECONDS

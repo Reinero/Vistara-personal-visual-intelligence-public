@@ -1910,3 +1910,29 @@ body.darktheme
 .pvi-album-scope .folder-exclusion-hint
     display: block
     margin: .35rem 0
+
+.pvi-collections
+    .collection-data-location
+        padding: 1rem
+        border-radius: .65rem
+        background: var(--bg-surface, Canvas)
+        h2
+            margin: 0
+        dl
+            display: grid
+            grid-template-columns: max-content minmax(0,1fr)
+            gap: .35rem .85rem
+        dd
+            margin: 0
+            overflow-wrap: anywhere
+        p:empty
+            display: none
+    .collection-fold-title
+        cursor: pointer
+        margin-bottom: .65rem
+        h2
+            display: inline
+            margin-inline: .4rem
+    .collection-configured > div
+        display: grid
+        gap: .65rem

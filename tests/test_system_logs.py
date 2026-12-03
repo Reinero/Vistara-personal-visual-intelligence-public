@@ -213,6 +213,31 @@ def test_people_progress_tracks_current_stage_and_fresh_images():
     assert summary("PEOPLE_COMMIT", "SUCCEEDED")["progress"]["total"] == 30
 
 
+def test_resume_summary_shows_saved_watermark_and_live_reuse():
+    from services.api.system_logs import _work_summary
+
+    checkpoint = {"stage":"PEOPLE_RESUME", "selected":50, "reused":10, "previous_prepared":32,
+                  "previous_scanned":14, "prepared":3, "resumed_prepared":3}
+    summary = _work_summary("people.scan", "RUNNING", checkpoint)
+    assert summary["phase"] == "正在核验原图断点"
+    assert summary["progress"] == {"done":32, "total":40, "unit":"张"}
+    assert {"label":"本轮复用原图", "value":3} in summary["counts"]
+    summary = _work_summary("people.scan", "RUNNING", checkpoint | {
+        "stage":"PEOPLE_RESUME_DETECT", "resumed_detected":4, "scanned":4})
+    assert summary["progress"]["done"] == 14
+    assert {"label":"本轮复用检测", "value":4} in summary["counts"]
+
+
+def test_ingest_progress_reports_pause_and_keeps_jobs_queued(container, client, source):
+    with container.store.write() as tx:
+        lib = container.assets.register(tx, str(source), "暂停入库")
+        queued = container.workflows.queue(tx, lib["library_id"], catalog_only=True)
+        container.jobs.set_background_paused(tx, True)
+    status = client.get("/api/collections/progress").json()
+    assert status["background_paused"]
+    assert [(item["id"], item["state"]) for item in status["items"]] == [(queued["job_id"], "QUEUED")]
+
+
 def test_global_pause_blocks_claims_and_keeps_existing_batch_pauses(container, client):
     from sqlalchemy import text
     from pvi_core.jobs.adapters.repository import SQLJobs

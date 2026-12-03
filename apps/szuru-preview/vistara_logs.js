@@ -51,6 +51,7 @@ function currentActivity(openHistory, published) {
         try {
             const result = await call(held ? "background_resume" : "background_pause");
             held = result.paused;
+            window.dispatchEvent(new Event("pvi-collection-scan"));
             await load();
         } catch (error) { summary.textContent = error.message; }
         finally { toggle.disabled = false; }

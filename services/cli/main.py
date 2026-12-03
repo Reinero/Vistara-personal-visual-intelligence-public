@@ -231,6 +231,7 @@ def start(config: Path | None = typer.Option(None)):
     """Foreground supervisor: owns the app lock, API and hidden worker child."""
     from services.agent.external_mcp import ExternalMCP
     from services.api.app import create_app
+    from services.desktop.maintenance import data_location_target, relocate_data, restart_after_relocation
 
     settings = load_settings(config)
     settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -248,6 +249,9 @@ def start(config: Path | None = typer.Option(None)):
     owns_runtime = False
     external_mcp = None
     stop_event = threading.Event()
+    relocation = None
+    relocated = False
+    relocation_error = None
     try:
         if (install / ".pvi-release").is_file() and lease_path.is_file():
             install_lease = lease_path.open("rb")
@@ -308,7 +312,16 @@ def start(config: Path | None = typer.Option(None)):
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         external_mcp = ExternalMCP(c, protect)
-        application = create_app(c, token, request_shutdown=stop_file.touch, external_mcp=external_mcp)
+        def request_relocation(destination):
+            nonlocal relocation
+            if relocation is not None or stop_file.exists():
+                raise PVIError("STOP_PENDING", "图库正在关闭或迁移。", 409)
+            relocation = data_location_target(settings, destination)
+            stop_file.touch()
+            return relocation
+
+        application = create_app(c, token, request_shutdown=stop_file.touch, external_mcp=external_mcp,
+                                 request_relocation=request_relocation if config else None)
         server = uvicorn.Server(
             uvicorn.Config(
                 application,
@@ -354,9 +367,21 @@ def start(config: Path | None = typer.Option(None)):
             if owns_runtime:
                 (settings.data_dir / "runtime" / "session.json").unlink(missing_ok=True)
             c.store.engine.dispose()
+        if relocation is not None and config is not None:
+            try:
+                destination = relocate_data(settings, config, relocation)
+                relocated = True
+                typer.echo(f"Data directory relocated to {destination}")
+            except Exception as exc:
+                relocation_error = exc.message if isinstance(exc, PVIError) else "无法迁移数据目录，请检查空间和权限。"
+                typer.echo(relocation_error, err=True)
         if install_lease is not None:
             install_lease.close()
         lock.release()
+    if relocation is not None:
+        import webbrowser
+        result = restart_after_relocation(config, settings, relocated, relocation_error)
+        webbrowser.open(result["url"], new=2)
 
 
 @app.command()
