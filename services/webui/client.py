@@ -616,9 +616,14 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
     def ordered(state):
         return bool(state.sort_keys or state.group_by != "none")
 
+    def scoped_mine(state):
+        return ordered(state) or state.folder_scope_empty or bool(state.folder_scopes or state.library)
+
     def mine_gallery(state, **position):
         return pvi.read("/api/browse/gallery-scope", {
-            "area": "mine", "filters": gallery_filters(state),
+            "area": "mine", "filters": {**gallery_filters(state), "folder_scopes": [s.model_dump() for s in state.folder_scopes],
+                "folder_scope_empty": state.folder_scope_empty, "recursive": state.recursive,
+                "library_ids": [state.library] if state.library else [], "directory": state.directory},
             "view": state.view, "sort": state.sort, "rating": state.rating,
             "start": state.history_start, "before": state.history_before,
             "album": str(state.personal_album) if state.personal_album else None,
@@ -705,7 +710,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 "home_view": page.get("home_view"),
                 **({"resume_found": page["resume_found"]} if "resume_found" in page else {}),
             }
-        if ordered(current):
+        if scoped_mine(current):
             page = mine_gallery(current, offset=current.offset)
             return {
                 **page, "offset": page["page_offset"], "limit": PAGE_SIZE,
@@ -850,7 +855,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             return detail_around(pvi.read(f"/api/people/around/{aid}?" + urlencode(params)))
         if state and state.tab == "mine":
             asset(aid)
-            if ordered(state):
+            if scoped_mine(state):
                 return detail_around(mine_gallery(state, anchor=str(aid)))
             if state.view == "favorites" and state.personal_album:
                 album_id = state.personal_album

@@ -661,7 +661,18 @@ class SQLJobs:
             )
         return self.get(tx, job_id)
 
+    def background_paused(self, tx):
+        return bool(tx.connection.execute(text("SELECT 1 FROM app_state WHERE name='background-paused'")).scalar())
+
+    def set_background_paused(self, tx, paused):
+        if paused:
+            tx.connection.execute(text("INSERT OR IGNORE INTO app_state(name,value) VALUES('background-paused','1')"))
+        else:
+            tx.connection.execute(text("DELETE FROM app_state WHERE name='background-paused'"))
+
     def next_ready(self, tx, *, people_job=None):
+        if self.background_paused(tx):
+            return None
         ready = """FROM jobs WHERE state='QUEUED' AND NOT EXISTS
                    (SELECT 1 FROM app_state WHERE name='tag-scan-held:'||jobs.job_id)
                    AND (kind!='workflows.collection_remove' OR NOT EXISTS (
@@ -690,14 +701,17 @@ class SQLJobs:
                 identity = preferred or identity
         return identity
 
+    def recover_claims(self, tx):
+        tx.connection.execute(
+            text("""UPDATE jobs SET state=CASE WHEN cancel_requested=1 THEN 'CANCELLED'
+            WHEN attempts>=:max THEN 'FAILED' ELSE 'QUEUED' END,lease_token=NULL,updated_at=:t
+            WHERE state='RUNNING' AND (lease_until<:clock OR boot_epoch IS NOT :epoch)"""),
+            {"max": self.max_attempts, "clock": time.time(), "t": now(), "epoch": self.store.epoch(tx)},
+        )
+
     def claim(self, owner, *, prefer_gpu_pair=False, people_job=None):
         with self.store.write() as tx:
-            tx.connection.execute(
-                text("""UPDATE jobs SET state=CASE WHEN cancel_requested=1 THEN 'CANCELLED'
-                WHEN attempts>=:max THEN 'FAILED' ELSE 'QUEUED' END,lease_token=NULL,updated_at=:t
-                WHERE state='RUNNING' AND (lease_until<:clock OR boot_epoch IS NOT :epoch)"""),
-                {"max": self.max_attempts, "clock": time.time(), "t": now(), "epoch": self.store.epoch(tx)},
-            )
+            self.recover_claims(tx)
             identity = self.next_ready(tx, people_job=people_job)
             if identity is None:
                 return None

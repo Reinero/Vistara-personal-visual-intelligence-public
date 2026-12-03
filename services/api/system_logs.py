@@ -295,21 +295,29 @@ def register_system_logs(app, container, mutate):
     def retry_tags(identity: UUID, request: Request):
         return mutate(request, lambda tx: (202, retry_tag_followup(container, tx, str(identity))))
 
+    @app.post("/api/system/background/{action}")
+    def background(action: Literal["pause", "resume"], request: Request):
+        def change(tx):
+            container.jobs.set_background_paused(tx, action == "pause")
+            return 200, {"paused": action == "pause"}
+        return mutate(request, change)
+
     @app.get("/api/system/activity")
     def activity():
         with container.store.read() as tx:
             db = tx.connection
             next_ready = container.jobs.next_ready(tx)
+            held = container.jobs.background_paused(tx)
             totals = {row.state: row.amount for row in db.execute(text("""
-                SELECT CASE WHEN j.state='QUEUED' AND h.name IS NOT NULL THEN 'PAUSED' ELSE j.state END AS state,
+                SELECT CASE WHEN j.state='QUEUED' AND (:held OR h.name IS NOT NULL) THEN 'PAUSED' ELSE j.state END AS state,
                        COUNT(*) AS amount
                 FROM jobs j LEFT JOIN app_state h ON h.name='tag-scan-held:'||j.job_id
                 WHERE j.state IN ('QUEUED','RUNNING') GROUP BY 1
-            """))}
+            """), {"held": held})}
             rows = db.execute(text(f"""
                 WITH selected AS (
                     SELECT j.job_id,j.kind,{QUEUE_PRIORITY} AS priority,
-                           CASE WHEN j.state='QUEUED' AND h.name IS NOT NULL THEN 'PAUSED' ELSE j.state END AS live_state,
+                           CASE WHEN j.state='QUEUED' AND (:held OR h.name IS NOT NULL) THEN 'PAUSED' ELSE j.state END AS live_state,
                            j.created_at,j.updated_at,j.checkpoint_json,
                            COALESCE(j.library_id,json_extract(j.payload_json,'$.library_id'),
                                     json_extract(j.payload_json,'$.auto_library_id')) AS library_id,
@@ -334,7 +342,7 @@ def register_system_logs(app, container, mutate):
                 LEFT JOIN tagger_manifests m USING(fingerprint)
                 ORDER BY s.live_state='RUNNING' DESC, s.live_state='PAUSED',
                          s.job_id IS :next_ready DESC, s.priority, s.created_at,s.job_id
-            """), {"limit": ACTIVE_LIMIT, "next_ready": next_ready}).mappings().all()
+            """), {"limit": ACTIVE_LIMIT, "next_ready": next_ready, "held": held}).mappings().all()
             head = db.execute(text("""
                 SELECT p.created_at,p.prediction_revision,
                        json_extract(p.data_json,'$.coverage.any_source_ready') AS searchable_assets
@@ -370,7 +378,7 @@ def register_system_logs(app, container, mutate):
                             source_batches=row["source_batches"], people_total=row["people_total"],
                             cleanup_index=row["cleanup_index"]),
         } for row in rows]
-        return {"items": items, "totals": totals, "worker_online": container.store.worker_online(),
+        return {"background_paused": held, "items": items, "totals": totals, "worker_online": container.store.worker_online(),
                 "tag_index": {
                     "published_at": head.created_at if head else None,
                     "searchable_assets": _count(head.searchable_assets) if head else None,

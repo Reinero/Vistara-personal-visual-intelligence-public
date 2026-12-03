@@ -58,7 +58,7 @@ function returnFromDetail(parameters, assetId) {
             if (!people) return false;
             router.show(homeUrl({tab:"people", sort_keys:people.sort_keys, group_by:people.group_by,
                 terms:people.terms,presence:people.presence,source:people.source,mode:people.match,
-                folder_scopes:people.folder_scopes,recursive:people.recursive}), {peopleBrowse: people, selectedAsset: assetId});
+                folder_scopes:people.folder_scopes,folder_scope_empty:people.folder_scope_empty,recursive:people.recursive}), {peopleBrowse: people, selectedAsset: assetId});
             return true;
         } catch (_) {
             return false;
@@ -150,19 +150,20 @@ function folderScopes(state) {
         state.library ? [{library: state.library, directory: state.directory || ""}] : [];
 }
 
-function mountFolderScope(host, state, go, status, location = null) {
+function folderScopeChange(folder_scopes, folder_scope_empty = false) {
+    return {library: null, directory: null, folder_scopes, folder_scope_empty};
+}
+
+function mountFolderScope(host, state, go, status) {
     const scopes = folderScopes(state);
-    const apply = folder_scopes => go({library: null, directory: null, folder_scopes});
-    host.append(icon("folder-o"));
-    if (location) host.append(location);
-    else {
-        const picker = require("./pvi_album_scope.js").albumScope(null, element("p","",{role:"status"}), true, {
-            paths: scopes, apply,
-        });
-        host.append(picker.host);
-        picker.load().catch(error => { status.textContent = error.message; });
-    }
-    if (scopes.length) host.append(button("×", () => apply([]), "移除目录范围"));
+    const apply = (paths, empty) => go(folderScopeChange(paths, empty));
+    const picker = require("./pvi_album_scope.js").albumScope(null, element("p","",{role:"status"}), true, {
+        paths: scopes, empty: state.folder_scope_empty, apply,
+    });
+    host.append(icon("folder-o"), picker.host);
+    picker.load().catch(error => { status.textContent = error.message; });
+    if (scopes.length || state.folder_scope_empty)
+        host.append(button("×", () => apply([], false), "移除目录范围"));
 }
 
 function folderPanel(host, state, go, reveal) {
@@ -171,7 +172,8 @@ function folderPanel(host, state, go, reveal) {
     const path = element("input", "", {placeholder: "例如 game/portraits", "aria-label": "相对路径"});
     const tree = element("div", "", {class: "pvi-folder-tree", "aria-label": "登记图库目录树"});
     const scopes = folderScopes(state);
-    const single = scopes.length === 1 ? scopes[0] : null;
+    const includes = scopes.filter(scope => !scope.exclude);
+    const single = includes.length === 1 ? includes[0] : null;
     path.value = single ? single.directory : "";
     const search = element("form", "", {class: "pvi-lib-form"});
     const query = element("input", "", {placeholder: "搜索目录名", "aria-label": "搜索目录名"});
@@ -188,20 +190,21 @@ function folderPanel(host, state, go, reveal) {
     let serial = 0;
 
     function openFolder(library, directory) {
-        const selected = scopes.some(scope => scope.library === library && scope.directory === directory);
+        const selected = includes.some(scope => scope.library === library && scope.directory === directory);
         const next = scopes.filter(scope => {
             if (scope.library !== library) return true;
+            if (scope.exclude) return scope.directory !== directory;
             if (selected) return scope.directory !== directory;
             const child = directory && (!scope.directory || directory.startsWith(scope.directory + "/"));
             return !child;
         });
         if (!selected) next.push({library, directory});
         if (next.length > 50) { show(new Error("最多选择 50 个目录。")); return; }
-        go({library: null, directory: null, folder_scopes: next});
+        go(folderScopeChange(next));
     }
     function labelFolder(lib, directory, label) {
         const control = button(label, () => openFolder(lib.id, directory));
-        control.setAttribute("aria-pressed", String(scopes.some(scope =>
+        control.setAttribute("aria-pressed", String(includes.some(scope =>
             scope.library === lib.id && scope.directory === directory)));
         if (!directory) for (const type of ["contextmenu", "keydown"]) {
             control.addEventListener(type, event => openRename(event, control, lib));
@@ -352,7 +355,7 @@ function folderPanel(host, state, go, reveal) {
         }
         form.addEventListener("submit", event => {
             event.preventDefault();
-            go({library: null, directory: null, folder_scopes: [{library: library.input.value, directory: path.value.trim()}]});
+            go(folderScopeChange([{library: library.input.value, directory: path.value.trim()}]));
         });
         drawTree();
     }).catch(show);
@@ -606,7 +609,7 @@ function render(ctx) {
             && state.order && state.order !== "imported_desc") {
         state.sort_keys = [state.order === "tags" ? "tags_asc" : state.order];
     }
-    const anchor = ctx.state.galleryAnchor;
+    let anchor = ctx.state.galleryAnchor;
     if (anchor) state.offset = anchor.offset;
     let browseView = null;
     const go = (change, routeState) => router.show(homeUrl(Object.assign({}, state, {
@@ -651,7 +654,6 @@ function render(ctx) {
     const resultBar = element("div", "", {class: "pvi-library-result-bar"});
     const status = element("p", "正在读取…", {role: "status", class: "pvi-library-status"});
     const current = element("div", "", {class: "pvi-library-scope"});
-    const location = element("span", "全部图库");
     const results = element("div", "", {class: "pvi-library-grid"});
     if (isHistory) results.classList.add("pvi-history-grid");
 
@@ -679,8 +681,8 @@ function render(ctx) {
     content.append(header, earlier, results, more);
     layout.append(panel, content);
     document.getElementById("content-holder").replaceChildren(layout);
+    mountFolderScope(current, state, go, status);
     if (state.tab !== "mine") {
-        mountFolderScope(current, state, go, status, isTags ? null : location);
         if (state.start || state.unknown) {
             current.append(element("span", state.unknown ? "导入日期未知" : "导入日期 " + day(state.start) + " 至 " + dayBefore(state.before)));
             current.append(button("移除日期范围", () => go({start: null, before: null, unknown: false})));
@@ -692,7 +694,7 @@ function render(ctx) {
         if (conditions) header.insertBefore(conditions, resultBar);
         form.prepend(expand, current);
     } else {
-        resultBar.prepend(expand);
+        resultBar.prepend(expand, current);
     }
     if (state.tab === "folders") folderPanel(panel, state, go, ctx.state.folderReveal);
     if (isTags) {
@@ -843,12 +845,26 @@ function render(ctx) {
     let resultsRevision = 0;
     let viewTimer;
     function refreshStaleView() {
-        resetBatches();
-
-        status.textContent = "图库已更新，正在读取第一页…";
-        browseView = null;
-        if (state.offset || state.browse_version) go({browse_version: null});
-        else refreshResults();
+        if (!batches.size) {
+            if (state.browse_version) go({browse_version:null});
+            else refreshResults();
+            return;
+        }
+        clearTimeout(viewTimer);
+        observer.unobserve(more);
+        above.unobserve(earlier);
+        if (status.querySelector("button")) return;
+        status.textContent = "图库有更新 ";
+        status.append(button("更新当前列表", () => {
+            const tile = visibleTile();
+            if (tile) {
+                anchor = {offset: Number(tile.closest(".pvi-tile-batch").dataset.offset), top:tile.getBoundingClientRect().top};
+                ctx.state.selectedAsset = tile.dataset.assetId;
+                state.offset = anchor.offset;
+            }
+            state.browse_version = null;
+            refreshResults();
+        }));
     }
 
     function ratingControl(item) {
@@ -1074,6 +1090,7 @@ function render(ctx) {
         const revision = ++resultsRevision;
         const current = () => layout.isConnected && revision === resultsRevision;
         const params = {state: JSON.stringify(state)};
+        if (anchor && ctx.state.selectedAsset && !isMine) params.resume = ctx.state.selectedAsset;
         // Only this snapshotless Home read may be replayed. Posts navigation and
         // writes still use their original snapshot/revision checks.
         const retryDelays = [250, 500, 1000, 2000, 4000, 5000, 5000, 5000, 5000, 5000, 5000];
@@ -1102,20 +1119,13 @@ function render(ctx) {
         restoring = Boolean(anchor);
         state.offset = reply.offset;
         browseView = reply.home_view;
-        if (reply.folder_names && reply.folder_names.length) {
-            location.textContent = reply.folder_names.length === 1 ? reply.folder_names[0] :
-                "已选 " + reply.folder_names.length + " 个目录";
-            location.title = reply.folder_names.join("、");
-        } else if (reply.library_name) {
-            location.textContent = reply.library_name + (state.directory ? " / " + state.directory : "");
-            location.title = location.textContent + (state.recursive ? " · 包含子目录" : " · 仅当前目录");
-        }
         if (updateMine) updateMine(reply);
         status.textContent = reply.total_count + (isHistory ? " 条记录" : isMine ? " 张" : " 张匹配")
             + (browseView && browseView.updating ? " · 图库正在更新" : "");
         firstOffset = reply.offset;
         batchSize = reply.limit;
-        const selected = appendTiles(reply);
+        let selected = appendTiles(reply);
+        if (anchor && !selected) selected = results.querySelector(".pvi-library-tile");
         if (!reply.total_count && isMine) results.replaceChildren(mine.empty(state));
         else if (!reply.total_count) {
             const empty = element("div", "", {class: "vistara-empty"});
@@ -1167,8 +1177,8 @@ function render(ctx) {
             });
         }
         restorePosition();
-        if (browseView && browseView.warming && !state.offset && !anchor) {
-            viewTimer = setTimeout(refreshResults, 250);
+        if (browseView && browseView.warming && !reply.items.length && !state.offset && !anchor) {
+            viewTimer = setTimeout(refreshResults, 1000);
         } else if (browseView) {
             const version = browseView.version;
             const check = async () => {

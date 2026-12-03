@@ -1471,6 +1471,23 @@ body.darktheme
         gap: .45rem .85rem
     .pvi-system-activity-header
         justify-content: space-between
+    .pvi-background-heading
+        display: inline-flex
+        align-items: center
+        flex-wrap: wrap
+        gap: .65rem
+    .pvi-system-activity-header button.pvi-background-toggle
+        display: inline-flex
+        align-items: center
+        gap: .45rem
+        padding: .35rem .7rem
+        font-weight: 600
+        color: var(--accent)
+        border: 1px solid var(--accent)
+        background: var(--accent-soft)
+        &:focus-visible
+            outline: 2px solid var(--accent)
+            outline-offset: 2px
     .pvi-system-activity-header h2, .pvi-system-task-title h3
         margin: 0
     .pvi-system-active-list
@@ -1888,3 +1905,8 @@ body.darktheme
     display: block
     width: 100%
     margin-top: .35rem
+
+
+.pvi-album-scope .folder-exclusion-hint
+    display: block
+    margin: .35rem 0

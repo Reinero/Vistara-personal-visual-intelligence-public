@@ -7,7 +7,7 @@ from uuid import UUID
 
 from pydantic import Field
 
-from pvi_core.kernel.navigation import MAX_CATALOG_OFFSET, clamped_page_offset, film_neighbors
+from pvi_core.kernel.navigation import MAX_CATALOG_OFFSET, clamped_page_offset, film_neighbors, film_window
 from pvi_core.kernel.tag_types import checksum, require
 from pvi_core.kernel.time_bounds import utc_nanoseconds
 from pvi_core.kernel.types import PVIError
@@ -163,6 +163,28 @@ def register_gallery_scope(app, c):
                 rule["filters"]["gallery_assets"] = list(dict.fromkeys(map(str, body.match_assets)))
                 matched = query.execute(tx, rule | {"limit": len(rule["filters"]["gallery_assets"])}, explanations=False)
                 return {"assets": [row["asset_id"] for row in matched["items"]]}
+            if (body.area == "mine" and not body.filters.sort_keys and body.filters.group_by == "none"
+                    and (body.filters.folder_scopes or body.filters.folder_scope_empty or body.filters.library_ids)):
+                items, extra = personal_rows(c, tx, body)
+                ids = list(dict.fromkeys(item["asset_id"] for item in items))
+                rule["filters"]["gallery_assets"] = ids
+                visible = {}
+                if ids and not body.filters.folder_scope_empty:
+                    matches = query.execute(tx, rule | {"limit": len(ids)}, explanations=False)
+                    visible = {item["asset_id"]: display(item) for item in matches["items"]}
+                items = [item | visible[item["asset_id"]] for item in items if item["asset_id"] in visible]
+                if body.anchor:
+                    order = list(dict.fromkeys(item["asset_id"] for item in items))
+                    aid = str(body.anchor)
+                    if aid not in visible:
+                        return film_neighbors([aid], 0, 1, 0)
+                    position = order.index(aid)
+                    first, size = film_window(len(order), position)
+                    return film_neighbors(order[first:first + size], position, len(order), first)
+                offset = clamped_page_offset(body.offset, len(items), body.limit)
+                return extra | {"items": items[offset:offset + body.limit], "page_offset": offset,
+                                "total_count": len(items),
+                                "previous_history_at": items[offset - 1].get("at") if offset else None}
             if body.area == "mine" and body.view == "history":
                 return ordered_history(c, query, tx, body, rule)
             if body.area == "people":

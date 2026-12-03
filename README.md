@@ -7,7 +7,7 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机用 WD SwinV2 和 PixAI 预测标签，按动漫人脸聚类整理角色插画。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.13"><strong>⬇ 下载 0.2.13 Early Access · Windows 11 x64</strong></a>
+  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.14"><strong>⬇ 下载 0.2.14 Early Access · Windows 11 x64</strong></a>
 </p>
 
 ## 快速上手
@@ -30,7 +30,7 @@
 
 合集在后台运行时自动同步目录变化。系统日志显示后台任务、索引状态和清理结果，支持筛选及导出已加载的结果。GIF 可在详情和全屏播放。
 
-### 0.2.13 的合集与整理更新
+### 0.2.14 的合集与整理更新
 
 已有 digiKam 图库时，可以在 **合集** 预览目录映射，把配置导入选定的 PVI 合集。已核实且未变化的图片直接关联，新增、变化或身份存疑的文件再定向核验。标签预测和人脸扫描仍可按合集分别开启。
 
@@ -42,6 +42,8 @@
 Windows 上复用 digiKam 的 PGF 缩略图需要单独构建解码器。可用 [构建脚本](scripts/build_digikam_pgf_decoder.ps1) 从 digiKam 源码编译，在配置的 `[digikam]` 段指定缩略图数据库和 `pgf_decoder` 路径。
 
 F11 全屏会预读前后图片，翻页时保留当前画面直到目标首帧就绪。人物扫描在任务卡和日志中显示准备、检测、聚类和写入阶段。扫描准备可复用已核验哈希，历史入库回执会标出当前仍可重试的数量。
+
+文件夹、标签、人物和我的共用图库来源选择器。可全选已启用的合集，也可右键排除合集或子目录。系统日志的播放与暂停按钮控制后台队列，人物扫描可在重启后从新版逐图检查点继续。
 
 在 **我的 → 已评分图片** 点第几颗星，就把图片改为几分。星星在原卡片上更新，可以接着浏览。入库失败的图片后来成功登记时，**日志 → 已解决** 可以查到对应记录。
 

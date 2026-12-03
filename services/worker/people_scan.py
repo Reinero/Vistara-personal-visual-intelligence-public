@@ -5,19 +5,21 @@ import os
 import shutil
 import sqlite3
 import subprocess
-import tempfile
+from contextlib import contextmanager
+from uuid import UUID
 import time
 from pathlib import Path
 
 import psutil
 from sqlalchemy import bindparam, text
 
+from pvi_core.assets.adapters.scope_files import change_time_ns
 from pvi_core.bootstrap.container import image_files
 from pvi_core.kernel.types import PVIError
 from pvi_core.people.ann import active_pointer, delta_watermark
 from pvi_core.people.capacity import VECTOR_BYTES, check_exact_index, check_staging
 from pvi_core.people.catalog import VISIBLE
-from pvi_core.platform.file_safety import directory_guard
+from pvi_core.platform.file_safety import directory_guard, has_link
 from pvi_core.platform.process_owner import WindowsOwner
 
 
@@ -48,7 +50,7 @@ def exact_budget(tx, path, old_count, count):
 
 def stage_exact_distances(tx, destination):
     rowid, size = tx.connection.execute(text("SELECT rowid,length(distances) FROM people_index")).one()
-    with destination.open("xb") as output:
+    with destination.open("wb") as output:
         if size:
             db = tx.connection.connection.driver_connection
             with db.blobopen("people_index", "distances", rowid, readonly=True) as distances:
@@ -127,7 +129,7 @@ def run_model(c, cfg, folder, phase, jid, token, counts, stopping):
                     proc.wait()
                 else:
                     try:
-                        proc.wait(timeout=8)
+                        proc.wait(timeout=None if getattr(stopping, "held", False) else 8)
                     except subprocess.TimeoutExpired:
                         owner.close()
                         owner = None
@@ -159,6 +161,53 @@ def visible_selection(tx, selected, progress=None):
         if progress:
             progress(start + len(batch))
     return found
+
+
+@contextmanager
+def workspace(c, jid, stopping):
+    stage = c.settings.data_dir / "staging"
+    stage.mkdir(exist_ok=True)
+    folder = stage / ("people-job-" + str(UUID(jid)))
+    keep = False
+    with directory_guard(stage):
+        folder.mkdir(exist_ok=True)
+        try:
+            with directory_guard(folder):
+                if any(has_link(entry) for entry in folder.iterdir()):
+                    raise PVIError("ROOT_POLICY_VIOLATION", "人物检查点路径异常", 409)
+                (folder / "stop").unlink(missing_ok=True)
+                yield folder
+                if stopping.is_set():
+                    with c.store.read() as tx:
+                        state = c.jobs.get(tx, jid)
+                    keep = state["state"] in {"QUEUED","RUNNING"} and not state["cancel_requested"]
+        finally:
+            if not keep and folder.parent == stage and not has_link(folder):
+                shutil.rmtree(folder)
+
+
+def clean_terminal_workspaces(c):
+    stage = c.settings.data_dir / "staging"
+    if not stage.is_dir() or has_link(stage):
+        return
+    for folder in stage.glob("people-job-*"):
+        suffix = folder.name[len("people-job-"):]
+        try:
+            if str(UUID(suffix)) != suffix:
+                continue
+        except ValueError:
+            continue
+        with c.store.read() as tx:
+            done = tx.connection.execute(text("""
+                SELECT 1 FROM jobs WHERE job_id=:id AND kind='people.scan'
+                AND state IN ('SUCCEEDED','FAILED','CANCELLED','PARTIAL')
+            """), {"id": suffix}).scalar()
+        if done and folder.parent == stage and folder.is_dir() and not has_link(folder):
+            try:
+                with directory_guard(stage):
+                    shutil.rmtree(folder)
+            except OSError:
+                continue
 
 
 def run(c, job, stopping):
@@ -208,10 +257,7 @@ def run(c, job, stopping):
         return
     cfg = runtime()
     files = image_files(c.settings)
-    stage = c.settings.data_dir / "staging"
-    stage.mkdir(exist_ok=True)
-    with directory_guard(stage), tempfile.TemporaryDirectory(prefix="people-", dir=stage) as temp:
-        folder = Path(temp)
+    with workspace(c, jid, stopping) as folder:
         with c.store.read() as tx:
             index = tx.connection.execute(
                 text("SELECT revision,length(distances) AS size FROM people_index")
@@ -232,7 +278,7 @@ def run(c, job, stopping):
 
         def staging_guard():
             nonlocal next_cancel_check
-            if stopping.is_set():
+            if getattr(stopping, "stopping", stopping).is_set():
                 raise PVIError("TASK_CANCELLED", "人物扫描暂存已停止", 409)
             now = time.monotonic()
             if now >= next_cancel_check:
@@ -245,6 +291,8 @@ def run(c, job, stopping):
 
         for asset in fresh:
             if stopping.is_set():
+                with c.store.write() as tx:
+                    c.jobs.checkpoint(tx, jid, token, counts)
                 return
             with c.store.read() as tx:
                 detail = c.assets.detail(tx, asset)
@@ -253,14 +301,39 @@ def run(c, job, stopping):
                     raise PVIError("SOURCE_CHANGED", "图片已不可用", 409)
                 src = available[0]
                 lib = c.scopes.library(tx, src["library_id"])
+            path = Path(src["normalized_path"])
+            target = folder / asset
+            marker = folder / (asset + ".source")
+            def signature():
+                info = path.stat()
+                return [str(path), detail["sha256"], info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, change_time_ns(path, info)]
+            stamp = signature()
+            if marker.is_file() and target.is_file():
+                saved = json.loads(marker.read_text())
+                info = target.stat()
+                if (stamp[-1] is not None and saved == [stamp, info.st_ino, info.st_size, info.st_mtime_ns,
+                                                        change_time_ns(target, info)] and info.st_size == src["size"]):
+                    hashes[asset] = detail["sha256"]
+                    counts["prepared"] += 1
+                    counts["prepared_bytes"] += src["size"]
+                    counts["resumed_prepared"] = counts.get("resumed_prepared", 0) + 1
+                    continue
             check_staging(folder, src["size"])
             try:
-                with (folder / asset).open("xb") as staged:
+                part = folder / "preparing.tmp"
+                with part.open("wb") as staged:
                     _, hashes[asset] = files.stream_source(
-                        Path(src["normalized_path"]), Path(lib["root"]),
+                        path, Path(lib["root"]),
                         min(files.source_limit("people"), src["size"]), expected=detail["sha256"], output=staged,
                         guard=staging_guard,
                     )
+                if stamp != signature():
+                    raise PVIError("SOURCE_CHANGED", "图片在准备期间变化", 409)
+                part.replace(target)
+                info = target.stat()
+                receipt = folder / "source.tmp"
+                receipt.write_text(json.dumps([stamp, info.st_ino, info.st_size, info.st_mtime_ns, change_time_ns(target, info)]))
+                receipt.replace(marker)
                 counts["prepared"] += 1
                 counts["prepared_bytes"] += src["size"]
             except PVIError as exc:
@@ -275,8 +348,17 @@ def run(c, job, stopping):
             request["share_model_decodes"] = True
         (folder / "request.json").write_text(json.dumps(request), encoding="utf8")
         counts.pop("file_bytes", None)
+        for marker in folder.glob("progress-*"):
+            marker.unlink()
         publish_stage("PEOPLE_DETECT")
         returncode = run_model(c, cfg, folder, "detect", jid, token, counts, stopping)
+        stats_file = folder / "detect-stats.json"
+        if returncode == 0 and stats_file.is_file():
+            stats = json.loads(stats_file.read_text())
+            counts.update(scanned=stats["completed"], faces=stats["faces"],
+                          resumed_detected=stats["resumed_detected"], inferred_this_run=stats["inferred_this_run"])
+            with c.store.write() as tx:
+                c.jobs.checkpoint(tx, jid, token, counts)
         if not model_succeeded(c, jid, token, stopping, returncode):
             return
         faces = json.loads((folder / "detected.json").read_text("utf8"))
@@ -284,6 +366,9 @@ def run(c, job, stopping):
             raise PVIError("PEOPLE_INDEX_INVALID", "新人物向量与观测数不一致。", 409)
         counts.update(scanned=len(fresh), faces=len(faces))
         if faces and not bounded:
+            if stopping.is_set():
+                return
+            cluster_stop = getattr(stopping, "stopping", stopping)
             publish_stage("PEOPLE_CLUSTER")
             with c.store.read() as tx:
                 revision = tx.connection.execute(text("SELECT revision FROM people_index")).scalar_one()
@@ -298,8 +383,8 @@ def run(c, job, stopping):
                         out.write(vec)
             with c.store.read() as tx:
                 exact_budget(tx, folder, old_count, old_count + len(faces))
-            returncode = run_model(c, cfg, folder, "cluster", jid, token, counts, stopping)
-            if not model_succeeded(c, jid, token, stopping, returncode):
+            returncode = run_model(c, cfg, folder, "cluster", jid, token, counts, cluster_stop)
+            if not model_succeeded(c, jid, token, cluster_stop, returncode):
                 return
             if (folder / "new.dist").stat().st_size != 4 * (old_count + len(faces)) ** 2:
                 raise PVIError("PEOPLE_INDEX_INVALID", "新人物距离与观测数不一致。", 409)

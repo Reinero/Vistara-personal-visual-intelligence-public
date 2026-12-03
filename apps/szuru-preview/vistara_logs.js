@@ -4,7 +4,7 @@ const {element, button, select} = require("./pvi_browse.js");
 const {call} = require("./pvi_workstation.js");
 const {monitorNodeRemoval} = require("./util/views.js");
 const nav = require("./models/top_navigation.js");
-const {activate} = require("./vistara_shell.js");
+const {activate, icon} = require("./vistara_shell.js");
 
 const modules = {library: "图库与入库", tags: "标签与模型", people: "人物",
     assets: "图像与组织", albums: "相册", evaluation: "评测", system: "系统与其他"};
@@ -45,7 +45,24 @@ function currentActivity(openHistory, published) {
     const overflow = element("p");
     const refresh = button("刷新任务", () => load());
     let loading = false, signature = null;
-    header.append(heading, refresh);
+    let held = false;
+    const toggle = button("暂停后台处理", async () => {
+        toggle.disabled = true;
+        try {
+            const result = await call(held ? "background_resume" : "background_pause");
+            held = result.paused;
+            await load();
+        } catch (error) { summary.textContent = error.message; }
+        finally { toggle.disabled = false; }
+    });
+    toggle.className = "pvi-background-toggle";
+    toggle.disabled = true;
+    const glyph = icon("pause");
+    const actionLabel = element("span", "暂停");
+    toggle.replaceChildren(glyph, actionLabel);
+    const headingControls = element("div", "", {class:"pvi-background-heading"});
+    headingControls.append(heading, toggle);
+    header.append(headingControls, refresh);
     section.append(header, summary, items, overflow);
 
     function task(row) {
@@ -56,7 +73,7 @@ function currentActivity(openHistory, published) {
         content.append(title);
         if (row.collection) content.append(element("p", row.collection, {class: "pvi-system-collection"}));
         if (row.model) content.append(element("p", row.model, {class: "pvi-system-collection"}));
-        if (row.phase) content.append(element("p", row.phase));
+        if (row.phase) content.append(element("p", held && row.state === "PAUSED" ? "后台已暂停，等待继续" : row.phase));
         if (row.queue_reason) content.append(element("p", row.queue_reason, {class:"pvi-system-task-note"}));
         const numbers = metrics(row);
         if (numbers.childElementCount) content.append(numbers);
@@ -100,6 +117,15 @@ function currentActivity(openHistory, published) {
             !data.worker_online && "后台执行器未就绪",
         ].filter(Boolean).join(" · ") :
             data.worker_online ? "当前没有后台任务。" : "当前没有排队任务，后台执行器未就绪。";
+        held = Boolean(data.background_paused);
+        const action = held ? "继续后台处理" : "暂停后台处理";
+        toggle.disabled = false;
+        glyph.className = held ? "fa fa-play" : "fa fa-pause";
+        actionLabel.textContent = held ? "继续" : "暂停";
+        toggle.title = action;
+        toggle.setAttribute("aria-label", action);
+        if (held) summary.textContent = (running ? "正在暂停，等待当前步骤完成" : "后台处理已暂停") +
+            (paused + waiting ? " · " + (paused + waiting) + " 项等待继续" : "");
         section.dataset.queue=total?"active":data.worker_online?"idle":"offline";
         const stamp = data.tag_index.published_at;
         published.textContent = stamp ? "标签搜索正在使用 " + localTime(stamp) + " 发布的索引。"
@@ -114,7 +140,7 @@ function currentActivity(openHistory, published) {
             published.textContent += " 已保存 " + number.format(pending.changes) + " 条标签变化" + assets + " · " +
                 (phase[pending.state] || "等待合并发布") + "。";
         }
-        const nextSignature = JSON.stringify(data.items);
+        const nextSignature = JSON.stringify([held, data.items]);
         if (nextSignature !== signature) {
             const active = document.activeElement;
             const focused = items.contains(active) && active.closest(".pvi-system-task-actions button");

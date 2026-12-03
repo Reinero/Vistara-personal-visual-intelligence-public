@@ -15,7 +15,15 @@ function albumScope(storageKey,status,defaultAll,browse=null){
     }
     const all=element("input","",{type:"checkbox"}),allLabel=element("label");
     const tree=element("div","",{class:"album-folders"}),checked=new Map();
+    const excluded=new Map();
     let libs=[],allSelected=defaultAll;
+    function resetBrowse(){
+        checked.clear();excluded.clear();
+        for(const {library,directory,exclude} of browse.paths){
+            (exclude?excluded:checked).set(library+"/"+directory,[library,directory]);
+        }
+        allSelected=!browse.empty&&!checked.size;
+    }
     function position(){
         const b=trigger.getBoundingClientRect(),gap=5,margin=8;
         const above=b.top-margin,below=innerHeight-b.bottom-margin;
@@ -38,8 +46,7 @@ function albumScope(storageKey,status,defaultAll,browse=null){
         trigger.setAttribute("aria-expanded",String(visible));
         if(visible){
             if(browse){
-                allSelected=!browse.paths.length;checked.clear();
-                for(const {library,directory} of browse.paths)checked.set(library+"/"+directory,[library,directory]);
+                resetBrowse();
                 sync();
             }
             position();resize.observe(popup);window.addEventListener("resize",position);window.addEventListener("scroll",follow,true);
@@ -50,24 +57,74 @@ function albumScope(storageKey,status,defaultAll,browse=null){
     // A native invoker keeps a second click on the field from reopening a light-dismissed popup.
     trigger.popoverTargetElement=popup;
     function sync(){
-        all.checked=allSelected;
-        const count=browse?browse.paths.length:checked.size;
-        trigger.textContent=browse?(count?"已选 "+count+" 项":"全部图库"):
-            allSelected?"所有相册":count?"已选 "+count+" 项":"未选择相册";
-        trigger.title=allSelected?"所有相册":Array.from(checked.values(),([id,dir])=>{
-            const lib=libs.find(l=>l.library_id===id);return lib?lib.display_name+(dir?" / "+dir:""):"";
-        }).join("、")||"选择相册";
+        const allRoots=Boolean(browse&&libs.length&&libs.every(lib=>checked.has(lib.library_id+"/")));
+        all.checked=(allSelected||allRoots)&&!excluded.size;
+        all.indeterminate=Boolean(browse&&!all.checked&&(allSelected||checked.size));
+        const included=browse?browse.paths.filter(path=>!path.exclude):[];
+        const hidden=browse?browse.paths.filter(path=>path.exclude):[];
+        const count=browse?included.length:checked.size;
+        trigger.textContent=browse
+            ? (browse.empty?"未选择图库":count?"已选 "+count+" 项":"全部图库")
+                +(hidden.length?" · 排除 "+hidden.length+" 项":"")
+            : allSelected?"所有相册":count?"已选 "+count+" 项":"未选择相册";
+        const pathName=([id,dir])=>{
+            const lib=libs.find(l=>l.library_id===id);
+            return lib?lib.display_name+(dir?" / "+dir:""):"";
+        };
+        const names=browse?included.map(({library,directory})=>pathName([library,directory]))
+            .concat(hidden.map(({library,directory})=>"排除 "+pathName([library,directory])))
+            : Array.from(checked.values(),pathName);
+        trigger.title=names.join("、")||(browse?trigger.textContent:allSelected?"所有相册":"选择相册");
         clear.disabled=!allSelected&&!checked.size;
-        for(const ck of tree.querySelectorAll("input"))ck.checked=!allSelected&&checked.has(ck.dataset.path);
+        for(const ck of tree.querySelectorAll("input")){
+            const omit=excluded.has(ck.dataset.path);
+            ck.checked=browse
+                ? !omit&&(checked.has(ck.dataset.path)||Boolean(allSelected&&ck.dataset.root))
+                : !allSelected&&checked.has(ck.dataset.path);
+            ck.indeterminate=omit;
+            if(browse)ck.setAttribute("aria-checked",omit?"mixed":String(ck.checked));
+        }
         if(!browse)sessionStorage.setItem(storageKey,JSON.stringify({all:allSelected,paths:Array.from(checked.values())}));
     }
     function entry(lib,dir,label){
         const node=element("div"),row=element("div","",{class:"album-option"});
         const children=element("div","",{class:"album-children",hidden:""});
         const ck=element("input","",{type:"checkbox"}),name=element("label"),key=lib.library_id+"/"+dir;
-        ck.dataset.path=key;ck.checked=!allSelected&&checked.has(key);
+        ck.dataset.path=key;
+        if(!dir)ck.dataset.root="true";
         name.append(ck,element("i","",{class:"fa "+(dir?"fa-folder-o":"fa-picture-o"),"aria-hidden":"true"}),label);
-        ck.onchange=()=>{allSelected=false;if(ck.checked)checked.set(key,[lib.library_id,dir]);else checked.delete(key);sync();};
+        ck.onchange=()=>{
+            if(browse&&allSelected&&ck.checked&&excluded.delete(key)){
+                sync();
+                return;
+            }
+            if(browse&&allSelected&&!ck.checked){
+                for(const lib of libs){
+                    const root=lib.library_id+"/";
+                    if(!excluded.has(root))checked.set(root,[lib.library_id,""]);
+                }
+            }
+            allSelected=false;
+            excluded.delete(key);
+            if(ck.checked)checked.set(key,[lib.library_id,dir]);
+            else checked.delete(key);
+            sync();
+        };
+        if(browse){
+            const exclude=event=>{
+                event.preventDefault();
+                if(excluded.has(key))excluded.delete(key);
+                else{
+                    checked.delete(key);
+                    excluded.set(key,[lib.library_id,dir]);
+                }
+                sync();
+            };
+            ck.addEventListener("contextmenu",exclude);
+            ck.addEventListener("keydown",event=>{
+                if(event.key==="ContextMenu"||(event.shiftKey&&event.key==="F10"))exclude(event);
+            });
+        }
         let loaded=false,loading=false;
         const expand=button("▸",async()=>{
             if(loading)return;
@@ -82,7 +139,7 @@ function albumScope(storageKey,status,defaultAll,browse=null){
                     page.items.forEach(item=>fragment.append(entry(lib,item.relative_path,item.name)));
                     cursor=page.next_cursor;
                 }while(cursor);
-                children.append(fragment);loaded=true;
+                children.append(fragment);loaded=true;sync();
                 if(!children.childElementCount){expand.disabled=true;expand.textContent="·";}
                 if(popup.matches(":popover-open"))position();
             }catch(e){status.textContent=e.message;children.hidden=true;expand.textContent="▸";}
@@ -91,23 +148,25 @@ function albumScope(storageKey,status,defaultAll,browse=null){
         expand.setAttribute("aria-expanded","false");
         row.append(expand,name);node.append(row,children);return node;
     }
-    all.onchange=()=>{allSelected=all.checked;if(allSelected)checked.clear();sync();};
+    all.onchange=()=>{allSelected=all.checked;if(browse||allSelected)checked.clear();excluded.clear();sync();};
     allLabel.append(all,browse?"全部图库":"所有相册");popup.append(allLabel,tree);
     if(browse){
         const apply=button("应用筛选",()=>{
-            if(checked.size>50){status.textContent="最多选择 50 个目录。";return;}
+            if(checked.size+excluded.size>50){status.textContent="最多设置 50 项目录筛选。";return;}
+            const scopes=Array.from(checked.values(),([library,directory])=>({library,directory}))
+                .concat(Array.from(excluded.values(),([library,directory])=>({library,directory,exclude:true})));
             popup.hidePopover();
-            browse.apply(Array.from(checked.values(),([library,directory])=>({library,directory})));
+            browse.apply(scopes,!allSelected&&!checked.size);
         });
-        popup.append(apply,status);
+        popup.append(element("small","右键复选框可排除该来源，再次右键可取消排除。",{class:"folder-exclusion-hint"}),apply,status);
     }
     host.append(trigger,clear,popup);
     async function load(){
         libs=(await call("libraries")).items.filter(l=>l.enabled);
+        if(browse)resetBrowse();
         let pref;
         try{
-            pref=browse?{all:!browse.paths.length,paths:browse.paths.map(({library,directory})=>[library,directory])}:
-                JSON.parse(sessionStorage.getItem(storageKey));
+            if(!browse)pref=JSON.parse(sessionStorage.getItem(storageKey));
             if(!pref&&storageKey==="pvi-tag-albums"){
                 const previous=JSON.parse(sessionStorage.getItem("pvi-tag-scan-options"));
                 if(previous&&previous.scopes)pref={all:false,paths:previous.scopes};

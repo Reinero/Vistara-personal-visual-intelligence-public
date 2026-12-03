@@ -15,6 +15,13 @@ from services.worker.main import run_worker
 def main():
     settings = Settings.model_validate_json(Path(sys.argv[1]).read_text(encoding="utf-8"))
     epoch = sys.argv[2]
+    if os.name == "nt":
+        process = psutil.Process()
+        try:
+            process.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+            process.ionice(psutil.IOPRIO_LOW)
+        except psutil.AccessDenied:
+            pass
     c = build(settings)
     stop = threading.Event()
     identity = uid()

@@ -1007,7 +1007,7 @@ function attach(layout,panel,state,go){
     layout.append(scopeDialog);
     footer.append(scanHeading,tasks);
     panel.append(footer);
-    let timer,lastPublished=null,interval=1500;
+    let timer,lastPublished=null,lastProgress,interval=1500;
     async function progress(){
         clearTimeout(timer);
         if(!layout.isConnected)return;
@@ -1015,8 +1015,14 @@ function attach(layout,panel,state,go){
             const data=await call("recent");
             if(!layout.isConnected)return;
             interval=data.items.some(r=>r.state==="RUNNING"||r.scan_paused||r.publication_state==="PENDING")?1200:8000;
+            const signature=JSON.stringify(data);
+            if(signature===lastProgress){
+                if(layout.isConnected)timer=setTimeout(progress,interval);
+                return;
+            }
+            lastProgress=signature;
             const published=data.items.filter(r=>r.publication_state==="CURRENT").map(r=>r.batch_id);
-            if(lastPublished&&published.some(id=>!lastPublished.has(id))){go({offset:state.offset});return;}
+            if(lastPublished&&published.some(id=>!lastPublished.has(id))) status.textContent="标签索引已更新";
             lastPublished=new Set(published);
             tasks.replaceChildren();
             for(const row of data.items.filter((r,i)=>i===0||["QUEUED","RUNNING","WAITING_INGEST"].includes(r.tagging_state)||r.scan_paused)){

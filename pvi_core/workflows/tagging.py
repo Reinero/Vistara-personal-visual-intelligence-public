@@ -80,7 +80,7 @@ class TaggingWorkflows:
             # has already exited, so it cannot commit another result.
             try:
                 with self.store.write() as tx:
-                    if job.get("parallel_people"):
+                    if job.get("parallel_people") or job.get("resume_on_stop"):
                         self.jobs.yield_claim(tx, job["job_id"], job["lease_token"])
                     else:
                         self.jobs.finish(
@@ -901,7 +901,7 @@ class TaggingWorkflows:
             if e.code == "LEASE_LOST":
                 raise
             with self.store.write() as tx:
-                if e.code == "TASK_CANCELLED" and stopping.is_set() and job.get("parallel_people"):
+                if e.code == "TASK_CANCELLED" and stopping.is_set() and (job.get("parallel_people") or job.get("resume_on_stop")):
                     self.jobs.yield_claim(tx, jid, token)
                     return
                 self.jobs.finish(

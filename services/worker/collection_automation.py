@@ -122,6 +122,9 @@ def watch_collections(c, stopping, epoch, once):
             while (first_tick or not done.wait(SYNC_TICK)) and not stopping.is_set():
                 first_tick = False
                 try:
+                    with c.store.read() as tx:
+                        if c.jobs.background_paused(tx):
+                            continue
                     now = time.monotonic()
                     if now >= refresh_at:
                         if c.store.epoch() != epoch:

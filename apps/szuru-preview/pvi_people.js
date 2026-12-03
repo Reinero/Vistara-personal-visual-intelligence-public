@@ -61,7 +61,7 @@ function render(layout,panel,expand,ctx,galleryState){
             if(state)show(state.groups.find(g=>g.key===selected));
         },resume);
     }
-    const filtered=()=>Boolean(galleryState.presence||folderScopes(galleryState).length||
+    const filtered=()=>Boolean(galleryState.presence||galleryState.folder_scope_empty||folderScopes(galleryState).length||
         (galleryState.terms&&galleryState.terms!=="[]"));
     const ordered=()=>Boolean(filtered()||(galleryState.sort_keys||[]).length||
         galleryState.group_by&&galleryState.group_by!=="none");
@@ -118,6 +118,7 @@ function render(layout,panel,expand,ctx,galleryState){
     form.append(expand,scope,draft,element("button","搜索",{type:"submit"}));
     search.append(form,conditions);
     installHomeSearch(search,form,draft,galleryState,applyFilters,()=>null,conditions,null);
+    form.prepend(expand,scope);
     let mode=/^(standard|hdb|step-\d+)$/.test(restored.mode)?restored.mode:"standard";
     let view=["faces","distribution"].includes(restored.view)?restored.view:"originals";
     let state,lastTree=mode==="hdb"?"standard":mode,selected=restored.group||null,sequence=0,timer;
@@ -833,7 +834,7 @@ function render(layout,panel,expand,ctx,galleryState){
         return {view,mode:state?appliedMode:mode,group:selected,
             sort_keys:galleryState.sort_keys||[],group_by:galleryState.group_by||"none",
             terms:galleryState.terms,presence:galleryState.presence,source:galleryState.source,match:galleryState.mode,
-            folder_scopes:folderScopes(galleryState),recursive:galleryState.recursive};
+            folder_scopes:folderScopes(galleryState),folder_scope_empty:Boolean(galleryState.folder_scope_empty),recursive:galleryState.recursive};
     }
     function imageLink(asset,attributes){
         const href=uri.formatClientLink("post",asset,{people:JSON.stringify(browseState())});

@@ -211,3 +211,24 @@ def test_people_progress_tracks_current_stage_and_fresh_images():
     assert summary("PEOPLE_CLUSTER")["progress"] is None
     data["scanned"] = 30
     assert summary("PEOPLE_COMMIT", "SUCCEEDED")["progress"]["total"] == 30
+
+
+def test_global_pause_blocks_claims_and_keeps_existing_batch_pauses(container, client):
+    from sqlalchemy import text
+    from pvi_core.jobs.adapters.repository import SQLJobs
+
+    with container.store.write() as tx:
+        people = container.jobs.submit_people(tx, {"assets": []})
+        tagging = container.jobs.submit_tagging(tx, "workflows.tags.predict", {"run_id": "fixture"})
+        tx.connection.execute(text("INSERT INTO app_state(name,value) VALUES(:key,'batch')"),
+                              {"key": "tag-scan-held:" + tagging["job_id"]})
+    paused = client.post("/api/system/background/pause", json={}, headers={"Idempotency-Key":"pause-test"})
+    assert paused.status_code == 200 and paused.json()["paused"]
+    assert SQLJobs(container.store).claim("after-reopen") is None
+    state = client.get("/api/system/activity").json()
+    assert state["background_paused"] and state["totals"] == {"PAUSED": 2}
+    assert all(item["state"] == "PAUSED" and not item["next_ready"] for item in state["items"])
+    resumed = client.post("/api/system/background/resume", json={}, headers={"Idempotency-Key":"resume-test"})
+    assert resumed.status_code == 200 and not resumed.json()["paused"]
+    assert container.jobs.claim("resume")["job_id"] == people["job_id"]
+    assert container.jobs.claim("individually-held") is None

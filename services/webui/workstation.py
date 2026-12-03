@@ -32,6 +32,8 @@ ROUTES = {
     "digikam_catalog_items": ("GET", "/api/collections/digikam/catalog/{id}"),
     "digikam_detect": ("GET", "/api/collections/digikam/detect"),
     "digikam_save": ("WRITE", "/api/collections/digikam"),
+    "background_pause": ("WRITE", "/api/system/background/pause"),
+    "background_resume": ("WRITE", "/api/system/background/resume"),
     "system_logs": ("GET", "/api/system/logs"),
     "system_activity": ("GET", "/api/system/activity"),
     "log_ingest_failures": ("GET", "/api/system/logs/jobs/{id}/failures"),

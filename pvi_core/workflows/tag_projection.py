@@ -218,6 +218,9 @@ class TagProjectionWorkflows:
             if e.code == "LEASE_LOST":
                 raise
             with self.store.write() as tx:
+                if e.code == "TASK_CANCELLED" and getattr(stopping, "held", False):
+                    self.jobs.yield_claim(tx, jid, token)
+                    return
                 if e.code == "SUPERSEDED" and self.tags.enabled:
                     followup = self.after_facts(tx)
                     state = self.jobs.guard(tx, jid, token)

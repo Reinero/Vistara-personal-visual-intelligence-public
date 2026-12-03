@@ -1,5 +1,6 @@
 """Local subprocess: coordinates, portraits, CCIP vectors and incremental distances."""
 
+import base64
 import hashlib
 import json
 import sys
@@ -82,22 +83,40 @@ def detect_faces(folder):
 
     # Keep at most two decoded sources in flight; commit vectors in frozen asset order.
     def process(asset):
+        receipt = folder / (asset + ".detection")
+        if receipt.is_file():
+            try:
+                saved = json.loads(receipt.read_bytes())
+                items = saved["faces"]
+                vectors = base64.b64decode(saved["vectors"], validate=True)
+                valid = (saved["digest"] == hashes.get(asset)
+                         and len(vectors) == len(items) * 768 * 4
+                         and hashlib.sha256(vectors).hexdigest() == saved["vector_hash"]
+                         and all(face["asset"] == asset and face["id"] == f"{asset}-{i}"
+                                 and (folder / (face["id"] + ".jpg")).is_file()
+                                 for i, face in enumerate(items, 1)))
+                if valid:
+                    return items, vectors, True
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         vectors = BytesIO()
         scope = model_decode_cache(folder.parent.parent) if config.get("share_model_decodes") else nullcontext()
         with scope:
             items = list(detect_asset(folder, asset, face_detect, detect, embed, vectors, hashes))
-        return items, vectors.getvalue()
+        data = vectors.getvalue()
+        tmp = receipt.with_suffix(".detecting")
+        tmp.write_text(json.dumps({"digest": hashes.get(asset), "faces":items, "vector_hash":hashlib.sha256(data).hexdigest(),
+                                   "vectors":base64.b64encode(data).decode("ascii")}))
+        tmp.replace(receipt)
+        return items, data, False
 
     assets = iter(config["assets"])
     with ThreadPoolExecutor(max_workers=2) as pool, (folder / "new.vec").open("wb") as output:
         pending = deque(pool.submit(process, asset) for asset in islice(assets, 2))
-        completed = 0
+        completed = reused = 0
         while pending:
-            if (folder / "stop").exists():
-                for task in pending:
-                    task.cancel()
-                return
-            items, vectors = pending.popleft().result()
+            items, vectors, cached = pending.popleft().result()
+            reused += int(cached)
             output.write(vectors)
             faces.extend(items)
             completed += 1
@@ -107,6 +126,7 @@ def detect_faces(folder):
             asset = next(assets, None)
             if asset is not None and not (folder / "stop").exists():
                 pending.append(pool.submit(process, asset))
+    (folder / "detect-stats.json").write_text(json.dumps({"completed": completed, "faces": len(faces), "resumed_detected": reused, "inferred_this_run": completed - reused}))
     (folder / "detected.json").write_text(json.dumps(faces), encoding="utf8")
 
 

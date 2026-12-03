@@ -59,6 +59,27 @@ def stop_people_on_pressure(stopping, people_stopping, done):
             return
 
 
+class BackgroundStop:
+    """Expose a durable pause request at existing recoverable worker boundaries."""
+    def __init__(self, container, stopping):
+        self.container = container
+        self.stopping = stopping
+        self.next_poll = 0
+        self.held = False
+
+    def is_set(self):
+        if self.stopping.is_set() or self.held:
+            return True
+        if time.monotonic() >= self.next_poll:
+            with self.container.store.read() as tx:
+                self.held = self.container.jobs.background_paused(tx)
+            self.next_poll = time.monotonic() + 0.35
+        return self.held
+
+    def wait(self, seconds):
+        return self.is_set() or self.stopping.wait(seconds) or self.is_set()
+
+
 def execute_job(container, job, stopping):
     finished = threading.Event()
 
@@ -98,17 +119,18 @@ def execute_job(container, job, stopping):
             {1, 2} if job["kind"] in {"workflows.tags.predict", "assets.scope_prepare"} else {1}
         ):
             raise PVIError("HANDLER_UNAVAILABLE", "Unsupported task kind or payload", 409)
+        if job["kind"] in {"people.scan", "assets.scope_prepare", "workflows.library_ingest",
+                            "assets.thumbnail_compaction", "assets.digikam_thumbnail_reuse",
+                            "workflows.tags.source_set_build", "workflows.scoped_ingest", "workflows.tags.predict",
+                            "workflows.tags.legacy_import", "workflows.tags.project", "workflows.digikam_import",
+                            "workflows.collection_remove", COLLECTION_FOLLOWUP, "collections.manual_members",
+                            "assets.selection_prepare", "assets.member_selection_prepare", "assets.organization_batch"}:
+            job["resume_on_stop"] = True
+            stopping = BackgroundStop(container, stopping)
         if job["kind"] == "people.scan":
             from services.worker.people_scan import run
 
             run(container, job, stopping)
-            if job.get("parallel_people") and stopping.is_set():
-                try:
-                    with container.store.write() as tx:
-                        container.jobs.yield_claim(tx, job["job_id"], job["lease_token"])
-                except PVIError as exc:
-                    if exc.code != "LEASE_LOST":
-                        raise
         elif job["kind"] == COLLECTION_FOLLOWUP:
             run_followup(container, job, stopping)
         elif job["kind"] == THUMBNAIL_COMPACTION:
@@ -215,8 +237,15 @@ def execute_job(container, job, stopping):
         except PVIError:
             pass
     finally:
-        finished.set()
-        heartbeat.join(timeout=2)
+        try:
+            if isinstance(stopping, BackgroundStop) and stopping.is_set():
+                with container.store.write() as tx:
+                    latest = container.jobs.get(tx, job["job_id"])
+                    if latest["state"] == "RUNNING" and latest["lease_token"] == job["lease_token"]:
+                        container.jobs.yield_claim(tx, job["job_id"], job["lease_token"])
+        finally:
+            finished.set()
+            heartbeat.join(timeout=2)
 
 
 def run_worker(container, stopping=None, once=False, on_acquired=None):
@@ -234,10 +263,23 @@ def run_worker(container, stopping=None, once=False, on_acquired=None):
         from pvi_core.workflows.digikam_thumbnail_reuse import ensure
 
         with container.store.write() as tx:
+            container.jobs.recover_claims(tx)
             ensure(container, tx)
+        from services.worker.people_scan import clean_terminal_workspaces
+        last_cleanup = 0.0
         while not stopping.is_set():
+            if time.monotonic() - last_cleanup >= 10:
+                clean_terminal_workspaces(container)
+                last_cleanup = time.monotonic()
             if container.store.epoch() != epoch:
                 return
+            with container.store.read() as tx:
+                held = container.jobs.background_paused(tx)
+            if held:
+                if once:
+                    return
+                stopping.wait(0.5)
+                continue
             if time.monotonic() - last_tag_reconcile >= 5:
                 try:
                     reconcile_publication(container.source_sets)

@@ -514,3 +514,62 @@ def test_thumbnail_rejects_redirected_cache_root(container, tmp_path, monkeypatc
     monkeypatch.setattr(Path, "resolve", linked)
     with pytest.raises(PVIError, match="Thumbnail unavailable"):
         container.assets.files.thumbnail("fixture.png")
+
+
+def test_folder_scope_excludes_file_sources_before_deduplication(container, client, source, tmp_path):
+    from PIL import Image
+    from sqlalchemy import text
+
+    nested = source / "skip"
+    sibling = source / "skip-other"
+    nested.mkdir()
+    sibling.mkdir()
+    Image.new("RGB", (17, 19), "red").save(nested / "excluded.png")
+    Image.new("RGB", (16, 19), "green").save(sibling / "keep.png")
+    first = setup(container, client, source)
+    other = tmp_path / "other-library"
+    other.mkdir()
+    (other / "copy.png").write_bytes((source / "blue.png").read_bytes())
+    with container.store.write() as tx:
+        second = container.assets.register(tx, str(other), "Other")
+        container.workflows.queue(tx, second["library_id"], catalog_only=True)
+    run_worker(container, once=True)
+    roots = [{"library": first["library_id"]}, {"library": second["library_id"]}]
+    rejected = roots[0] | {"directory": "skip", "exclude": True}
+    def by_name(payload):
+        return {row["display_name"] for row in browse(client, **payload)["items"]}
+
+    assert by_name({"folder_scopes": [rejected]}) == {"copy.png", "keep.png"}
+    assert by_name({"folder_scopes": [roots[0] | {"exclude": True}]}) == {"copy.png"}
+    assert by_name({"folder_scopes": [roots[0], rejected]}) == {"blue.png", "keep.png"}
+    assert by_name({"folder_scopes": [roots[0], rejected], "recursive": False}) == {"blue.png"}
+    assert not by_name({"folder_scope_empty": True})
+    assert browse(client)["total_count"] == 3
+
+    items = browse(client)["items"]
+    with container.store.write() as tx:
+        for n, item in enumerate(items):
+            aid = item["asset_id"]
+            tx.connection.execute(text("INSERT INTO people_scans VALUES(:a,'fixture')"), {"a": aid})
+            tx.connection.execute(text("INSERT INTO people_faces VALUES(:n,:id,:a,'[0,0,4,4]',X'00',X'00')"),
+                                  {"n": n, "id": aid + "-face", "a": aid})
+    filters = {"folder_scopes": [roots[0] | {"exclude": True}]}
+    for response in (
+        client.post("/api/browse/home", json={"filters": filters, "page_offset": 0}),
+        client.post("/api/browse/gallery-scope", json={"area": "people", "filters": filters}),
+    ):
+        assert response.status_code == 200, response.text
+        assert [item["display_name"] for item in response.json()["items"]] == ["copy.png"]
+
+    for item in items:
+        aid = item["asset_id"]
+        result = client.post(f"/api/assets/{aid}/feedback", json={"expected_revision":0,"rating":4,"favorite":True},
+                             headers={"Idempotency-Key":"feedback-"+aid})
+        assert result.is_success, result.text
+    for view in ("favorites", "rated", "history"):
+        rule = {"area":"mine","view":view,"filters":filters}
+        result = client.post("/api/browse/gallery-scope", json=rule)
+        assert result.is_success, result.text
+        assert [r["display_name"] for r in result.json()["items"]] == ["copy.png"]
+        empty = client.post("/api/browse/gallery-scope", json=rule | {"filters":{"folder_scope_empty": True}})
+        assert empty.json()["total_count"] == 0
