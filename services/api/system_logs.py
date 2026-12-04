@@ -129,6 +129,7 @@ SOURCE_BUILD = "workflows.tags.source_set_build"
 TAG_INDEX_KINDS = {SOURCE_BUILD, "workflows.tags.project"}
 COUNTS = (
     ("previous_prepared", "续跑前已准备"), ("previous_scanned", "续跑前已检测"),
+    ("gpu_images", "本轮 GPU 推理"), ("cpu_images", "本轮 CPU 推理"),
     ("resumed_prepared", "本轮复用原图"), ("resumed_detected", "本轮复用检测"),
     ("read_this_run", "本轮实读原图"), ("inferred_this_run", "本轮实际推理"),
     ("read_bytes_this_run", "本轮实读字节"), ("peak_input_staging_bytes", "本轮原图暂存峰值字节"),

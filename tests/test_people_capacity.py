@@ -54,3 +54,32 @@ def test_bounded_input_cleans_large_snapshot_and_rejects_changed_source(tmp_path
             pytest.fail("changed input reached the detector")
     assert error.value.code == "ASSET_CONTENT_CHANGED"
     assert not list(work.iterdir())
+
+def test_detection_switches_under_pressure_and_retries_gpu_failure(monkeypatch):
+    from pvi_core.people import detection_device
+    ort = pytest.importorskip('onnxruntime')
+    from onnxruntime.capi.onnxruntime_pybind11_state import Fail
+
+    models = detection_device.DetectionModels({"device": "cpu"})
+    models.enabled = True
+    samples = iter(["6000,10", "500,15", "6000,10", "6000,10"])
+    monkeypatch.setattr(detection_device.subprocess, "check_output", lambda *a, **kw: next(samples))
+    monkeypatch.setattr(models, "load", lambda cuda: [cuda])
+    monkeypatch.setattr(ort, "preload_dlls", lambda **kw: None, raising=False)
+    assert models.run(lambda cuda: cuda) == (True, True)
+    models.next_probe = 0
+    assert models.run(lambda cuda: cuda) == (False, False)
+    assert models.gpu is None
+    models.next_probe = 0
+    assert models.run(lambda cuda: cuda) == (True, True)
+
+    calls = []
+    def infer(cuda):
+        calls.append(cuda)
+        if cuda:
+            raise Fail("CUDA out of memory")
+        return "completed"
+
+    assert models.run(infer) == ("completed", False)
+    assert calls == [True, False]
+    assert models.gpu is None

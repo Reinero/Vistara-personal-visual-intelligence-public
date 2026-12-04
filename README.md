@@ -7,7 +7,7 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机用 WD SwinV2 和 PixAI 预测标签，按动漫人脸聚类整理角色插画。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.16"><strong>⬇ 下载 0.2.16 Early Access · Windows 11 x64</strong></a>
+  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.17"><strong>⬇ 下载 0.2.17 Early Access · Windows 11 x64</strong></a>
 </p>
 
 ## 快速上手
@@ -30,7 +30,13 @@
 
 合集在后台运行时自动同步目录变化。系统日志显示后台任务、索引状态和清理结果，支持筛选及导出已加载的结果。GIF 可在详情和全屏播放。
 
-### 0.2.16 的人物索引与图库更新
+### 0.2.17 人物扫描 GPU 加速
+
+人脸检测与特征提取优先使用可用的 NVIDIA CUDA 显卡。显存紧张、显卡持续繁忙或 CUDA 执行失败时，当前扫描可用 CPU 继续；有效的旧检测检查点可以复用。系统日志显示本轮 GPU 与 CPU 实际处理的图片数。
+
+RTX 5080 上，64 张图库图片的连续处理吞吐中位数从 282 升至 477 张/分钟；含进程启动的批次耗时从 15.27 秒降至 11.88 秒。[测试数据与适用范围](docs/People-GPU-Benchmark.md)
+
+### 人物索引与图库
 
 升级前请保留可恢复的图库备份。首次升级到 0046 会保留已有的人物距离方阵，后续精确扫描追加距离行。返回 0045 需要恢复升级前的备份。
 

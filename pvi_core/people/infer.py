@@ -21,7 +21,8 @@ from pvi_core.assets.raster import INLINE_SOURCE_BYTES, MODEL_EDGE, DiskRaster, 
 from pvi_core.assets.source_io import stream_verified_source
 
 from .capacity import check_staging
-from .ccip import box_detector, deepghs, detector_input, session
+from .ccip import detector_input, session
+from .detection_device import DetectionModels
 from .distances import read_square
 
 WEIGHTS = {
@@ -127,9 +128,7 @@ def detect_faces(folder):
                     with path.open("rb") as f:
                         if hashlib.file_digest(f, "sha256").hexdigest() != expected:
                             raise ValueError("模型摘要不符: " + key)
-                face_detect = box_detector(session(config["face"]), 0.307)
-                detect, embed, _ = deepghs(weights)
-                models = face_detect, detect, embed
+                models = DetectionModels(config)
             return models
 
     faces = []
@@ -157,24 +156,30 @@ def detect_faces(folder):
                     if sources is not None:
                         (folder / asset).unlink(missing_ok=True)
                         (folder / (asset + ".source")).unlink(missing_ok=True)
-                    return items, vectors, True, 0, False, 0
+                    return items, vectors, True, 0, False, 0, False
             except (OSError, ValueError, KeyError, TypeError):
                 pass
-        face_detect, detect, embed = get_models()
-        vectors = BytesIO()
+        device = get_models()
+
+        def infer_input(model_input):
+            def run(face_detect, detect, embed):
+                vectors = BytesIO()
+                items = list(detect_asset(folder, asset, face_detect, detect, embed, vectors, hashes,
+                                          model_input=model_input))
+                return items, vectors.getvalue()
+            return device.run(run)
+
         scope = model_decode_cache(folder.parent.parent) if config.get("share_model_decodes") else nullcontext()
         read_bytes = disk_bytes = 0
         staged = False
         with scope:
             if sources is None:
-                items = list(detect_asset(folder, asset, face_detect, detect, embed, vectors, hashes))
+                (items, data), gpu = infer_input(staged_model_input(folder, asset, hashes))
             else:
                 with bounded_input(folder, asset, sources[asset], config["max_source_bytes"], disk_slot) as (
                     model_input, read_bytes, staged, disk_bytes
                 ):
-                    items = list(detect_asset(folder, asset, face_detect, detect, embed, vectors, hashes,
-                                              model_input=model_input))
-        data = vectors.getvalue()
+                    (items, data), gpu = infer_input(model_input)
         tmp = receipt.with_suffix(".detecting")
         tmp.write_text(json.dumps({"digest": hashes.get(asset), "faces":items, "vector_hash":hashlib.sha256(data).hexdigest(),
                                    "vectors":base64.b64encode(data).decode("ascii")}))
@@ -182,14 +187,15 @@ def detect_faces(folder):
         if staged:
             (folder / asset).unlink(missing_ok=True)
             (folder / (asset + ".source")).unlink(missing_ok=True)
-        return items, data, False, read_bytes, staged, disk_bytes
+        return items, data, False, read_bytes, staged, disk_bytes, gpu
 
     assets = iter(config["assets"])
     with ThreadPoolExecutor(max_workers=2) as pool, (folder / "new.vec").open("wb") as output:
         pending = deque(pool.submit(process, asset) for asset in islice(assets, 2))
-        completed = reused = reads = read_bytes = reused_inputs = peak = 0
+        completed = reused = reads = read_bytes = reused_inputs = peak = gpu_images = 0
         while pending:
-            items, vectors, cached, amount, staged, disk_bytes = pending.popleft().result()
+            items, vectors, cached, amount, staged, disk_bytes, gpu = pending.popleft().result()
+            gpu_images += int(gpu)
             reads += int(amount > 0)
             read_bytes += amount
             reused_inputs += int(staged)
@@ -199,13 +205,14 @@ def detect_faces(folder):
             faces.extend(items)
             completed += 1
             marker = folder / "detected-progress.tmp"
-            marker.write_text(f"{len(faces)} {reused} {reads} {read_bytes} {peak} {reused_inputs}")
+            marker.write_text(f"{len(faces)} {reused} {reads} {read_bytes} {peak} {reused_inputs} {gpu_images}")
             marker.replace(folder / f"progress-{completed}")
             asset = next(assets, None)
             if asset is not None and not (folder / "stop").exists():
                 pending.append(pool.submit(process, asset))
     (folder / "detect-stats.json").write_text(json.dumps({
         "completed": completed, "faces": len(faces), "resumed_detected": reused,
+        "gpu_images": gpu_images, "cpu_images": completed - reused - gpu_images,
         "inferred_this_run": completed - reused, "read_this_run": reads,
         "read_bytes_this_run": read_bytes, "peak_input_staging_bytes": peak,
         "resumed_prepared": reused_inputs,

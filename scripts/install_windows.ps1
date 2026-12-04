@@ -135,14 +135,32 @@ function Install-People($uv) {
     Receive-Verified "$ccip/model_metrics.onnx?download=true" (Join-Path $weights 'ccip_onnx/model_metrics.onnx') `
         '7e4646fdfbe369ad485b227ec47ac4092c98b8deef3af44e19fdbd8ba7bc25c1'
 
-    $peopleEnv = Join-Path $folder '.venv'
-    $peoplePython = Join-Path $peopleEnv 'Scripts/python.exe'
-    if (!(Test-Path -LiteralPath $peoplePython)) {
-        Invoke-Checked $uv @('venv', '--python', $pythonVersion, '--managed-python', $peopleEnv)
+    $deps = @('numpy==1.26.4', 'scipy==1.17.1', 'scikit-learn==1.7.2', 'Pillow==13.0.0',
+              'filelock>=3.17,<4', 'pydantic>=2.10,<3', 'sqlalchemy>=2.0,<2.1', 'psutil>=6,<8')
+    $peoplePython = $null
+    if (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue) {
+        $gpuEnv = Join-Path $folder 'scan-cuda'
+        $gpuPython = Join-Path $gpuEnv 'Scripts/python.exe'
+        try {
+            Write-SetupEvent stage "安装人物模型 CUDA 运行环境"
+            if (!(Test-Path -LiteralPath $gpuPython)) {
+                Invoke-Checked $uv @('venv', '--python', $pythonVersion, '--managed-python', $gpuEnv)
+            }
+            Invoke-Checked $uv (@('pip', 'install', '--python', $gpuPython, 'onnxruntime-gpu[cuda,cudnn]==1.23.2') + $deps)
+            Invoke-Checked $gpuPython @('-c', "import onnxruntime as ort; assert 'CUDAExecutionProvider' in ort.get_available_providers()")
+            $peoplePython = $gpuPython
+        } catch {
+            Write-Warning "CUDA runtime unavailable. Installing CPU inference."
+        }
     }
-    Write-SetupEvent stage "安装人物模型依赖"
-    Invoke-Checked $uv @('pip', 'install', '--python', $peoplePython, 'numpy==1.26.4', 'scipy==1.17.1',
-        'scikit-learn==1.7.2', 'Pillow==13.0.0', 'onnxruntime==1.32.0')
+    if (!$peoplePython) {
+        $peopleEnv = Join-Path $folder '.venv'
+        $peoplePython = Join-Path $peopleEnv 'Scripts/python.exe'
+        if (!(Test-Path -LiteralPath $peoplePython)) {
+            Invoke-Checked $uv @('venv', '--python', $pythonVersion, '--managed-python', $peopleEnv)
+        }
+        Invoke-Checked $uv (@('pip', 'install', '--python', $peoplePython, 'onnxruntime==1.32.0') + $deps)
+    }
     Write-SetupEvent stage "校验人物运行环境"
     Invoke-Checked $peoplePython @('-c', 'import onnxruntime, scipy, sklearn')
     Invoke-Checked $peoplePython @('-m', 'pvi_core.people.configure', '--weights', $weights, '--face', $face)

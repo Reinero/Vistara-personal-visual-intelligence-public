@@ -1,15 +1,24 @@
-"""Frozen CPU ONNX preprocessing shared with the offline pilot."""
+"""Frozen ONNX preprocessing shared with the offline pilot."""
 
 import numpy as np
 from PIL import Image
 
 
-def session(path):
+def session(path, *, cuda=False):
     import onnxruntime as ort
 
     options = ort.SessionOptions()
     options.intra_op_num_threads = 4
-    return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+    if not cuda:
+        return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+    result = ort.InferenceSession(str(path), options, providers=[
+        ("CUDAExecutionProvider", {"device_id": 0, "use_tf32": 0, "cudnn_conv_algo_search": "HEURISTIC"}),
+        "CPUExecutionProvider",
+    ])
+    if result.get_providers()[0] != "CUDAExecutionProvider":
+        raise RuntimeError("ONNX Runtime could not activate CUDA")
+    result.disable_fallback()
+    return result
 
 
 def detector_input(image):
@@ -50,9 +59,9 @@ def box_detector(detector, threshold, on_call=None):
     return detect
 
 
-def deepghs(weights, on_call=None):
-    detector = session(weights / "anime_person_detection/model.onnx")
-    feature = session(weights / "ccip_onnx/model_feat.onnx")
+def deepghs(weights, on_call=None, *, make_session=session):
+    detector = make_session(weights / "anime_person_detection/model.onnx")
+    feature = make_session(weights / "ccip_onnx/model_feat.onnx")
     metric = None
 
     detect = box_detector(detector, 0.324, on_call)

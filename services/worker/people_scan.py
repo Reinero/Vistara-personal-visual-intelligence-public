@@ -117,6 +117,9 @@ def run_model(c, cfg, folder, phase, jid, token, counts, stopping):
                                 counts["peak_input_staging_bytes"] = int(fields[4])
                             if len(fields) >= 6:
                                 counts["resumed_prepared"] = int(fields[5])
+                            if len(fields) >= 7:
+                                counts["gpu_images"] = int(fields[6])
+                                counts["cpu_images"] = counts["inferred_this_run"] - counts["gpu_images"]
                             if counts["inferred_this_run"] and counts.get("stage") == "PEOPLE_RESUME_DETECT":
                                 counts["stage"] = "PEOPLE_DETECT"
                 if counts["scanned"] != previous:
@@ -323,7 +326,7 @@ def run(c, job, stopping):
             stats = json.loads(stats_file.read_text())
             counts.update(scanned=stats["completed"], faces=stats["faces"],
                           resumed_detected=stats["resumed_detected"], inferred_this_run=stats["inferred_this_run"])
-            for field in ("read_this_run", "read_bytes_this_run", "peak_input_staging_bytes", "resumed_prepared"):
+            for field in ("read_this_run", "read_bytes_this_run", "peak_input_staging_bytes", "resumed_prepared", "gpu_images", "cpu_images"):
                 counts[field] = stats.get(field, 0)
             with c.store.write() as tx:
                 c.jobs.checkpoint(tx, jid, token, counts)
