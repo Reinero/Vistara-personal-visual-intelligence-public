@@ -7,16 +7,15 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机用 WD SwinV2 和 PixAI 预测标签，按动漫人脸聚类整理角色插画。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/download/v0.2.19/PVI-0.2.19-windows-x64-setup.exe"><strong>⬇ 下载 0.2.19 Early Access · Windows 11 x64</strong></a>
-</p>
-
-<p align="center">
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/actions/workflows/public-verify.yml"><img src="https://github.com/Reinero/personal-visual-intelligence-public/actions/workflows/public-verify.yml/badge.svg?branch=main" alt="Public CI"></a> · <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.19">v0.2.19 版本说明、源码与 SHA-256</a>
+  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/download/v0.2.19/PVI-0.2.19-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
+  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.19" title="v0.2.19 Early Access · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Early_Access-v0.2.19-8250DF" alt="v0.2.19 Early Access · 版本说明、源码与 SHA-256"></a>
+  <a href="https://github.com/Reinero/personal-visual-intelligence-public/actions/workflows/public-verify.yml" title="Public CI · main"><img src="https://github.com/Reinero/personal-visual-intelligence-public/actions/workflows/public-verify.yml/badge.svg?branch=main" alt="Public CI · main"></a>
+  <a href="LICENSE" title="许可证 GPL-3.0-only"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0--only-0969DA" alt="许可证 GPL-3.0-only"></a>
 </p>
 
 ## 快速上手
 
-1. 在发行页的 **Assets** 下载 Setup。首次安装需联网准备 Python、WebView2 和模型。
+1. 点击上方下载徽章获取 Setup。Early Access 徽章链接到版本说明、对应源码和 SHA-256。首次安装需联网准备 Python、WebView2 和模型。
 2. 从开始菜单打开 **Vistara-pvi** 桌面版，或选择 **Vistara-pvi Web** 在浏览器里使用同一个图库。
 3. 在左栏 **合集** 添加本机图片目录，开始浏览。合集页可以分别开启新图片的自动打标和人脸扫描，也可以手动发起补扫。
 
