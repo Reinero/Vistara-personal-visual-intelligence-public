@@ -1,0 +1,74 @@
+name: Windows draft release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.14.1'
+      - name: Rebuild and verify client
+        run: |
+          ./apps/client/build.ps1 -Install
+          python scripts/ci/check_client_build.py
+      - name: Compile Setup from committed sources
+        run: ./scripts/build_windows_release.ps1 -OutputDirectory dist
+      - name: Smoke test, archive and checksum
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = @(Get-ChildItem dist/*-windows-x64-setup.exe)
+          if ($setup.Count -ne 1) { throw 'Expected one Windows installer' }
+          $process = Start-Process $setup[0].FullName -ArgumentList '--invalid-smoke-option' -PassThru -Wait
+          if ($process.ExitCode -ne 2) { throw 'Unexpected Setup argument validation result' }
+          $assembly = [Reflection.Assembly]::LoadFile($setup[0].FullName)
+          $revision = $assembly.GetType('ReleaseIdentity').GetField('Revision', 'Static, NonPublic').GetRawConstantValue()
+          if ($revision -cne $env:GITHUB_SHA) { throw 'Setup revision mismatch' }
+          Add-Type -AssemblyName System.IO.Compression
+          $payload = [IO.Compression.ZipArchive]::new($assembly.GetManifestResourceStream('PVI.Payload.zip'))
+          try {
+            foreach ($name in 'PVI.exe','PVI.Maintenance.exe','MicrosoftEdgeWebView2Setup.exe','__main__.py','uv.lock') {
+              if ($payload.GetEntry($name).Length -le 0) { throw "Missing payload file $name" }
+            }
+          } finally { $payload.Dispose() }
+          git archive --format=zip --output=dist/PVI-source.zip $env:GITHUB_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git show HEAD:SOURCE-REVISION.txt | Set-Content dist/SOURCE-REVISION.txt -Encoding ascii
+          $env:GITHUB_SHA | Set-Content dist/BUILD-REVISION.txt -Encoding ascii
+          Get-ChildItem dist -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object Name | ForEach-Object {
+            (Get-FileHash $_.FullName).Hash.ToLowerInvariant() + ' *' + $_.Name
+          } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-candidate
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+  draft:
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-candidate
+          path: dist
+      - name: Verify transferred files and create draft
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum --strict --check SHA256SUMS.txt
+          test "$(tr -d '\r\n' < BUILD-REVISION.txt)" = "$GITHUB_SHA"
+          gh release create "cloud-rc-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ./* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --latest=false --title "Windows x64 candidate · ${GITHUB_SHA:0:12}" --notes "Cloud build pending manual Windows acceptance. BUILD-REVISION.txt identifies the public build commit; SOURCE-REVISION.txt identifies the upstream export."
