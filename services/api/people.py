@@ -397,9 +397,53 @@ def register_people(app, c, mutate):
                 "next_cursor": f"{scope}.{offset + limit}" if offset + limit < len(matches) else None,
             }
 
+    def scan_status(tx):
+        row = tx.connection.execute(text("""
+            SELECT job_id,state,checkpoint_json,error_json FROM jobs
+            WHERE kind='people.scan' ORDER BY created_at DESC,job_id DESC LIMIT 1
+        """)).first()
+        batch = tx.connection.execute(text("""
+            SELECT b.batch_id, b.state, j.state FROM people_imports p
+            JOIN ingest_batches b USING(batch_id)
+            LEFT JOIN ingest_attempts a ON a.attempt_id=b.current_attempt_id
+            LEFT JOIN jobs j ON j.job_id=a.job_id ORDER BY p.rowid DESC LIMIT 1
+        """)).first()
+        ingest = None
+        if batch:
+            identity, state, job_state = batch
+            if job_state in {"RUNNING", "QUEUED"}:
+                state = job_state
+            elif state not in {"SUCCEEDED", "FAILED", "PARTIAL", "CANCELLED"}:
+                state = c.scoped_ingest.summary(tx, identity)["ingest_state"]
+            ingest = {"id": identity, "state": state}
+        return {
+            "job": dict(id=row[0], state=row[1], counts=json.loads(row[2] or "{}"),
+                        error=json.loads(row[3]) if row[3] else None) if row else None,
+            "ingest": ingest,
+            "published_revision": gallery_revision(tx),
+        }
+
+    @app.get("/api/people/representatives")
+    def representatives(mode: str, version: str, keys: str = Query(max_length=8192)):
+        wanted = set(keys.split(","))
+        if len(wanted) > 64:
+            raise PVIError("PEOPLE_GROUP_LIMIT", "分组请求过大", 422)
+        with c.store.read() as tx:
+            index_rev, edits = gallery_revision(tx)
+            if version_stamp(tx, index_rev, edits) != version:
+                raise PVIError("PEOPLE_GROUP_CHANGED", "分组已更新", 409)
+            groups = exact_view(tx, mode)["groups"]
+            return {g["key"]: g["rep"] for g in groups if g["key"] in wanted}
+
+    @app.get("/api/people/status")
+    def people_status():
+        with c.store.read() as tx:
+            return scan_status(tx)
+
     @app.get("/api/people")
     def view(
         mode: str = "standard",
+        membership_only: bool = False,
         face: str = "",
         group: str = "",
         after: int = Query(-1, ge=-1),
@@ -419,20 +463,15 @@ def register_people(app, c, mutate):
                         choices=data.recommendations(face),
                         candidate_index_available=indexed,
                     )
-                out = exact_view(tx, mode)
-            latest = tx.connection.execute(
-                text(
-                    "SELECT job_id FROM jobs WHERE kind='people.scan' ORDER BY created_at DESC,job_id DESC LIMIT 1"
-                )
-            ).scalar()
-            if latest:
-                job = c.jobs.get(tx, latest)
-                out["job"] = dict(
-                    id=latest,
-                    state=job["state"],
-                    counts=job["checkpoint"],
-                    error=job["error"] if "error" in job else None,
-                )
+                if membership_only:
+                    catalog = Catalog(tx, membership_only=True)
+                    out = catalog.view(mode, portraits=lambda groups: None)
+                    out["membership_only"] = True
+                else:
+                    out = exact_view(tx, mode)
+            out.update(scan_status(tx))
+            if out["job"]:
+                latest = out["job"]["id"]
                 out["batch"] = []
                 if out["pending"]:
                     ids = set(
@@ -445,12 +484,6 @@ def register_people(app, c, mutate):
                                     if row["id"] in pending and row["asset"] in ids]
             else:
                 out.update(job=None, batch=[])
-            batch = tx.connection.execute(
-                text("SELECT batch_id FROM people_imports ORDER BY rowid DESC LIMIT 1")
-            ).scalar()
-            if batch:
-                summary = c.scoped_ingest.summary(tx, batch)
-                out["ingest"] = dict(id=batch, state=summary["ingest_state"])
             return out
 
     @app.get("/api/people/asset/{asset_id}")

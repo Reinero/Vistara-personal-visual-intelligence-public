@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import shutil
+import stat
 import tempfile
 from contextlib import closing
 from pathlib import Path
@@ -320,6 +321,42 @@ def clean_cache(settings, expected_preview):
         return {"deleted": deleted, "reclaimed_bytes": reclaimed, "retained_count": current["retained_count"]}
 
 
+_RELOCATION_ROOT_EXCLUSIONS = {"runtime", "app.lock"}
+
+
+def data_footprint(root):
+    """Logical bytes at inspection time; never open file contents or follow links."""
+    total = transfer = skipped = 0
+    stack = [(root, True)]
+    while stack:
+        folder, copied = stack.pop()
+        try:
+            with directory_guard(folder), os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        skipped += 1
+                        continue
+                    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                        skipped += 1
+                        continue
+                    included = copied and (folder != root or entry.name not in _RELOCATION_ROOT_EXCLUSIONS)
+                    if stat.S_ISDIR(info.st_mode):
+                        stack.append((Path(entry.path), included))
+                    elif stat.S_ISREG(info.st_mode):
+                        total += info.st_size
+                        if included:
+                            transfer += info.st_size
+                            if info.st_nlink > 1:
+                                skipped += 1
+                    else:
+                        skipped += 1
+        except (OSError, PVIError):
+            skipped += 1
+    return {"total_bytes": total, "migration_bytes": transfer, "unverified_entries": skipped}
+
+
 def data_location_target(settings, destination):
     require(Path(destination).is_absolute(), "MAINTENANCE_TARGET_INVALID", "请输入新数据目录的绝对路径。", 422)
     target = _new_target(settings, destination)
@@ -342,6 +379,9 @@ def relocate_data(settings, profile, destination):
           FileLock(str(runtime / "model-gpu.lock"), timeout=0)):
         target = data_location_target(settings, destination)
         with directory_guard(target.parent):
+            estimate = data_footprint(source)
+            require(shutil.disk_usage(target.parent).free >= estimate["migration_bytes"],
+                    "MAINTENANCE_SPACE_LOW", "目标磁盘的可用空间不足以复制图库数据。", 409)
             temporary = Path(tempfile.mkdtemp(prefix=".pvi-relocation-", dir=target.parent))
             try:
                 def copy(entry, clone, *, top=False):
@@ -350,7 +390,7 @@ def relocate_data(settings, profile, destination):
                         clone.mkdir(exist_ok=True)
                         with directory_guard(entry):
                             for child in entry.iterdir():
-                                if top and child.name in {"runtime", "app.lock"}:
+                                if top and child.name in _RELOCATION_ROOT_EXCLUSIONS:
                                     continue
                                 copy(child, clone / child.name)
                     else:

@@ -1,5 +1,8 @@
+import json
+import threading
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from sqlalchemy import text
 
 from pvi_core.kernel.rendition_jobs import BACKFILL_VERSION, VERSION
@@ -46,8 +49,6 @@ def test_interactive_claim_with_aging_and_fifo_setting(container, monkeypatch):
 
 
 def test_narrow_poll_validates_current_lease_and_cancellation(container):
-    import pytest
-
     from pvi_core.kernel.types import PVIError
 
     with container.store.write() as tx:
@@ -64,3 +65,46 @@ def test_narrow_poll_validates_current_lease_and_cancellation(container):
         container.jobs.cancel(tx, jid)
     with container.store.read() as tx:
         assert container.jobs.cancellation_requested(tx, jid, token)
+
+
+@pytest.mark.parametrize(("kind", "payload", "route"), [
+    ("assets.scope_prepare", {"preparation_id": "old", "payload_version": 1}, "plain"),
+    ("assets.scope_prepare", {"preparation_id": "old", "payload_version": 2, "tag_context": {}}, "tagged"),
+    ("workflows.scoped_ingest", {"batch_id": "old", "payload_version": 1}, "batch"),
+    ("assets.scope_prepare", {"payload_version": 3}, "HANDLER_UNAVAILABLE"),
+    ("assets.scope_prepare", {}, "HANDLER_UNAVAILABLE"),
+    ("assets.scope_prepare", {"payload_version": 2}, "HANDOFF_CORRUPT"),
+    ("assets.scope_prepare", {"payload_version": 1, "tag_context": None}, "HANDOFF_CORRUPT"),
+    ("workflows.scoped_ingest", {"payload_version": 2}, "HANDLER_UNAVAILABLE"),
+    ("unknown.scope", {"payload_version": 1}, "HANDLER_UNAVAILABLE"),
+])
+def test_persisted_scope_dispatch(container, monkeypatch, kind, payload, route):
+    from services.worker.main import BackgroundStop, execute_job
+
+    calls = []
+
+    def stub(name):
+        def run(job, stopping):
+            assert isinstance(stopping, BackgroundStop) and job["resume_on_stop"]
+            calls.append(name)
+            with container.store.write() as tx:
+                container.jobs.finish(tx, job["job_id"], job["lease_token"], "SUCCEEDED")
+        return run
+
+    monkeypatch.setattr(container.scopes, "run", stub("plain"))
+    monkeypatch.setattr(container.ingest_tagging, "run_scan_request", stub("tagged"))
+    monkeypatch.setattr(container.scoped_ingest, "run", stub("batch"))
+    with container.store.write() as tx:
+        tx.connection.execute(text("""INSERT INTO jobs(job_id, kind, payload_json, state, created_at, updated_at)
+            VALUES('old', :kind, :payload, 'QUEUED', '2025-01-01', '2025-01-01')"""),
+            {"kind": kind, "payload": json.dumps(payload)})
+    execute_job(container, container.jobs.claim("replay"), threading.Event())
+    with container.store.read() as tx:
+        result = container.jobs.get(tx, "old")
+    if kind in {"assets.scope_prepare", "workflows.scoped_ingest"}:
+        assert not result["available_actions"]["retry"]["allowed"]
+    assert result["payload"] == payload
+    if route in {"plain", "tagged", "batch"}:
+        assert calls == [route] and result["state"] == "SUCCEEDED"
+    else:
+        assert calls == [] and result["state"] == "FAILED" and result["error"]["code"] == route

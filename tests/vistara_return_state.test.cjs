@@ -5,7 +5,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 function fixture() {
-    const source = fs.readFileSync(path.join(__dirname, "../apps/szuru-preview/pvi_library.js"), "utf8");
+    const source = fs.readFileSync(path.join(__dirname, "../apps/client/js/pvi_library.js"), "utf8");
     const values = new Map();
     const calls = [];
     const context = vm.createContext({

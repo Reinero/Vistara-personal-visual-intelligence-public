@@ -15,6 +15,7 @@ from pydantic import Field
 from sqlalchemy import text
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from pvi_core.jobs.public import SCOPE_RETRY_ERRORS
 from pvi_core.kernel.types import PVIError, uid
 from pvi_core.platform.config import StrictModel
 from pvi_core.workflows.collection_automation import with_options
@@ -273,6 +274,12 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
         return {"last_relocation": result, "root": str(root), "database": str(root / "db/pvi.sqlite3"),
                 "cache": str(root / "thumbnails"), "previews": str(root / "renditions-cache"),
                 "staging": str(root / "staging"), "can_relocate": request_relocation is not None}
+
+    @app.get("/api/collections/data-location/footprint")
+    def collection_data_footprint():
+        from services.desktop.maintenance import data_footprint
+
+        return data_footprint(c.settings.data_dir)
 
     @app.post("/api/collections/data-location/relocate")
     def relocate_data_location(request: Request):
@@ -845,12 +852,9 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
                 raise PVIError("MANUAL_CONTROL_REQUIRED", "请在原相册/成员批次中控制", 409)
             if previous["kind"] == "assets.selection_prepare":
                 raise PVIError("NEW_SELECTION_REQUIRED", "请刷新原查询后创建新选择", 409)
-            if previous["kind"] == "workflows.scoped_ingest":
-                raise PVIError("BATCH_RETRY_REQUIRED", "请在原导入批次内重试", 409)
-            if previous["kind"] == "assets.scope_prepare":
-                raise PVIError(
-                    "NEW_PREPARATION_REQUIRED", "Create a new preparation; never retry as full scan", 409
-                )
+            scope_error = SCOPE_RETRY_ERRORS.get(previous["kind"])
+            if scope_error:
+                raise PVIError(*scope_error, 409)
             if previous["kind"] == "workflows.retrieval.sealed":
                 raise PVIError("SEALED_PLAN_REQUIRED", "请在原封存计划内恢复", 409)
             if not previous["available_actions"]["retry"]["allowed"]:

@@ -332,7 +332,7 @@ class CatalogBrowse:
         unscoped = 3 + bool(ids)
         paged_imports = (
             original_scope is None and not scoped_order and not sort_keys and grouping == "none" and
-            len(where) == unscoped + len(date_where) and sort_name == "imported"
+            len(where) == unscoped + len(date_where) + bool(body["formats"]) and sort_name == "imported"
         )
         paged_paths = (
             original_scope is None and not scoped_order and not sort_keys and grouping == "none" and
@@ -346,8 +346,9 @@ class CatalogBrowse:
         )
         library_filter = " AND l.library_id IN :ids" if ids else ""
         dates = "".join(" AND " + predicate for predicate in date_where)
+        formats = " AND a.format IN :formats" if body["formats"] else ""
         visible_imports = f"""FROM assets a JOIN asset_visibility v USING(asset_id)
-            WHERE v.hidden=0{dates} AND EXISTS (
+            WHERE v.hidden=0{dates}{formats} AND EXISTS (
                 SELECT 1 FROM asset_files f JOIN libraries l USING(library_id)
                 WHERE f.asset_id=a.asset_id AND f.status='AVAILABLE' AND l.enabled=1{library_filter}
             )"""
@@ -372,7 +373,7 @@ class CatalogBrowse:
             ids_in_order = tx.connection.execute(statement(ordered), args).scalars()
             return ({"asset_id": identity} for identity in ids_in_order)
         page_index = None
-        fast_home = paged_imports and not date_where and navigation is None and not stream and (
+        fast_home = paged_imports and not body["formats"] and not date_where and navigation is None and not stream and (
             not ids or not tx.connection.execute(statement("""
                 SELECT EXISTS (SELECT 1 FROM libraries WHERE enabled=1 AND library_id NOT IN :ids)
             """), args).scalar_one()

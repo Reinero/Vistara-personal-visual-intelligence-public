@@ -47,6 +47,15 @@ def test_people_groups_order_medoid_and_undo(client, container, monkeypatch):
         return client.post("/api/people/edit", json=data, headers={"Idempotency-Key": key})
 
     first = view("standard")
+    members = client.get("/api/people", params={"membership_only": True}).json()
+    assert members["faces"] == first["faces"]
+    assert [g["items"] for g in members["groups"]] == [g["items"] for g in first["groups"]]
+    keys = ",".join(g["key"] for g in members["groups"])
+    reps = client.get("/api/people/representatives", params={"version": members["version"], "mode": "standard", "keys": keys}).json()
+    assert reps == {g["key"]: g["rep"] for g in first["groups"]}
+    status = client.get("/api/people/status").json()
+    assert set(status) == {"job", "ingest", "published_revision"}
+    assert status["published_revision"] == first["published_revision"]
     assert [f["id"] for f in first["faces"]] == faces
     assert first["groups"][0]["rep"] == faces[1]
     group = first["groups"][0]

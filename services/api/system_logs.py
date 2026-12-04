@@ -44,6 +44,7 @@ ACTIONS = {
     "assets.thumbnail_compaction": "压缩缩略图",
     "assets.digikam_thumbnail_reuse": "复用已有 digiKam 缩略图",
     "workflows.digikam_import": "导入 digiKam 合集清单和标签",
+    "workflows.collection_missing_cleanup": "清理缺失文件",
     "workflows.collection_remove": "移除合集",
     COLLECTION_FOLLOWUP: "安排入库后的自动处理",
     "workflows.scoped_ingest": "按范围入库",
@@ -151,7 +152,7 @@ MODULES = {
 }
 FILTERS = """
   CASE
-    WHEN action in ('workflows.library_ingest','workflows.scoped_ingest','workflows.collection_followup','workflows.collection_remove','assets.thumbnail_compaction') OR action LIKE 'collection%' OR action LIKE 'ingest%' OR action LIKE 'libraries.%' THEN 'library'
+    WHEN action in ('workflows.library_ingest','workflows.scoped_ingest','workflows.collection_followup','workflows.collection_remove','workflows.collection_missing_cleanup','assets.thumbnail_compaction') OR action LIKE 'collection%' OR action LIKE 'ingest%' OR action LIKE 'libraries.%' THEN 'library'
     WHEN action LIKE 'workflows.tags.%' OR action LIKE 'tags.%' OR action LIKE 'tagger.%' OR action='workflows.rebuild_visual' THEN 'tags'
     WHEN action LIKE 'people.%' THEN 'people'
     WHEN action LIKE 'asset%' OR action LIKE 'organization%' THEN 'assets'

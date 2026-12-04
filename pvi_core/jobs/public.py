@@ -4,6 +4,21 @@ COLLECTION_FOLLOWUP = "workflows.collection_followup"
 THUMBNAIL_COMPACTION = "assets.thumbnail_compaction"
 DIGIKAM_THUMBNAIL_REUSE = "assets.digikam_thumbnail_reuse"
 
+SCOPE_PREPARE = "assets.scope_prepare"
+SCOPED_INGEST = "workflows.scoped_ingest"
+TAGGED_SCOPE_VERSION = 2
+
+# A generic retry would discard the original preparation or batch ownership.
+SCOPE_RETRY_ERRORS = {
+    SCOPE_PREPARE: ("NEW_PREPARATION_REQUIRED", "Create a new preparation; never retry as full scan"),
+    SCOPED_INGEST: ("BATCH_RETRY_REQUIRED", "请在原导入批次内重试"),
+}
+
+
+def scope_payload_version(payload):
+    return TAGGED_SCOPE_VERSION if "tag_context" in payload else 1
+
+
 class JobQueue(Protocol):
     def active_jobs(self, tx): ...
     def background_paused(self, tx) -> bool: ...
@@ -17,6 +32,7 @@ class JobQueue(Protocol):
     def defer_scan(self, tx, job, handoff): ...
     def submit_people(self, tx, payload): ...
     def submit_collection_followup(self, tx, payload, retry_of=None): ...
+    def submit_missing_cleanup(self, tx, payload): ...
     def submit_collection_remove(self, tx, payload): ...
     def submit_digikam_import(self, tx, payload): ...
     def submit_thumbnail_compaction(self, tx, payload): ...

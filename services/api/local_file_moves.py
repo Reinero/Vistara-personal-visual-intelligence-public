@@ -1,21 +1,31 @@
 """Durable coordination for same-volume Windows file changes."""
 import ctypes
+import hashlib
 import json
 import logging
 import os
+import stat
 import tempfile
 import threading
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from filelock import FileLock, Timeout
 from sqlalchemy import text
 
-from pvi_core.assets.adapters.file_mutations import checked_file, identity, rename_handle
+from pvi_core.assets.adapters.file_mutations import (
+    checked_delete,
+    checked_file,
+    checked_rename,
+    identity,
+    rename_handle,
+    require_single_stream,
+)
+from pvi_core.assets.adapters.scope_files import final_path
 from pvi_core.kernel.people_move_reservation import KEY, ROOTS_KEY, move_record, pending_move
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
-from pvi_core.platform.file_safety import directory_guard, has_link
+from pvi_core.platform.file_safety import directory_guard, has_link, path_key
 
 logger = logging.getLogger(__name__)
 
@@ -247,7 +257,12 @@ def recover_pending(c):
     """Recover a previous operation while the caller holds operation_lock."""
     with c.store.read() as tx:
         intent = pending_move(tx)
-    if intent:
+    if intent and intent.get("transfer"):
+        try:
+            recover_transfer(c, intent)
+        except (OSError, PVIError) as exc:
+            raise PVIError("MOVE_RECOVERY_REQUIRED", "传输恢复未完成，已保留日志。请检查源文件、目标文件和占用后重试。", 409) from exc
+    elif intent:
         rollback(c, intent)
 
 
@@ -280,3 +295,113 @@ def execute(c, args, intent, commit):
         if isinstance(exc, OSError):
             raise PVIError("MOVE_IO_FAILED", "无法读取文件或创建目录，请检查磁盘与权限。", 409) from exc
         raise
+
+
+def save_transfer(tx, intent, phase):
+    tx.connection.execute(text("UPDATE app_state SET value=:v WHERE name=:key"),
+                          {"v": move_record(intent | {"phase": phase}), "key": KEY})
+
+
+def set_copy_mtime(stream, nanoseconds):
+    """Set the NTFS modification time on our open staging handle."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    ticks = nanoseconds // 100 + 116444736000000000
+    timestamp = wintypes.FILETIME(ticks & 0xffffffff, ticks >> 32)
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.SetFileTime.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                ctypes.POINTER(wintypes.FILETIME)]
+    if not api.SetFileTime(msvcrt.get_osfhandle(stream.fileno()), None, None, ctypes.byref(timestamp)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def staged_transfer(c, args, intent, source, target, cut, row, commit):
+    limit = c.settings.image_stages.ingest_source_bytes
+    with source.open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        source_id = f"{info.st_dev}:{info.st_ino}"
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit
+                and path_key(final_path(stream)) == path_key(source)
+                and identity(source) == source_id and (not row or source_id == row["identity"]), "FILE_CHANGED")
+        import msvcrt
+
+        require_single_stream(msvcrt.get_osfhandle(stream.fileno()))
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".pvi-paste-", suffix=".tmp",
+                                         delete=False) as output:
+            temp = Path(output.name)
+            intent.update(transfer=True, cut=cut, source=str(source), target=str(target),
+                          source_id=source_id, source_size=info.st_size, source_mtime=info.st_mtime_ns,
+                          temp=str(temp), copy_id=identity(temp))
+            try:
+                with c.store.write() as tx:
+                    reserve(c, tx, intent)
+            except Exception:
+                output.close()
+                if matches(temp, intent["copy_id"]):
+                    checked_delete(temp, intent["copy_id"], hashlib.sha256(b"").hexdigest())
+                raise
+            digest = hashlib.sha256()
+            remaining = info.st_size
+            while part := stream.read(min(1024 * 1024, remaining + 1)):
+                remaining -= len(part)
+                require(remaining >= 0, "FILE_CHANGED")
+                digest.update(part)
+                output.write(part)
+            output.flush()
+            os.fsync(output.fileno())
+            set_copy_mtime(output, info.st_mtime_ns)
+        sha = digest.hexdigest()
+        require(remaining == 0 and os.fstat(stream.fileno()).st_mtime_ns == info.st_mtime_ns
+                and matches(source, source_id) and (not row or sha == row["sha256"]), "FILE_CHANGED")
+    intent["sha256"] = sha
+    with c.store.write() as tx:
+        save_transfer(tx, intent, "publishing")
+    checked_rename(temp, target, intent["copy_id"], sha)
+
+    def commit_copy(tx):
+        if not cut:
+            # Allow the shared attachment operation inside this same writer transaction.
+            clear_intent(tx)
+        response = commit(tx)
+        if cut:
+            save_transfer(tx, intent, "committed")
+        return response
+
+    with checked_file(target, intent["copy_id"], sha):
+        with checked_file(source, source_id, sha) if cut else nullcontext():
+            response = c.store.mutate(*args, commit_copy)[1]
+    if cut:
+        recover_transfer(c, intent | {"phase": "committed"})
+    return response
+
+
+def recover_transfer(c, intent):
+    """Before commit preserve the source; after commit preserve the verified destination."""
+    target, source, temp = (Path(intent[key]) for key in ("target", "source", "temp"))
+    sha = intent.get("sha256")
+    require(temp.parent == target.parent and temp.name.startswith(".pvi-paste-")
+            and temp.name.endswith(".tmp"), "MOVE_RECOVERY_REQUIRED")
+    with directory_guard(target.parent), directory_guard(source.parent):
+        require(identity(target.parent) == intent["destination_state"]["identity"], "MOVE_RECOVERY_REQUIRED")
+        if intent["phase"] == "committed":
+            with checked_file(target, intent["copy_id"], sha):
+                if os.path.lexists(source):
+                    checked_delete(source, intent["source_id"], sha, single_stream=True)
+        else:
+            # Never discard the last recoverable bytes when the original vanished or changed.
+            require(matches(source, intent["source_id"]), "MOVE_RECOVERY_REQUIRED")
+            info = source.stat()
+            require((info.st_size, info.st_mtime_ns) == (intent["source_size"], intent["source_mtime"]),
+                    "MOVE_RECOVERY_REQUIRED")
+            guard = checked_file(source, intent["source_id"], sha, delete_access=False) if sha else nullcontext()
+            with guard:
+                if matches(target, intent["copy_id"]):
+                    checked_delete(target, intent["copy_id"], sha)
+                if matches(temp, intent["copy_id"]):
+                    with temp.open("rb") as staged:
+                        partial_sha = hashlib.file_digest(staged, "sha256").hexdigest()
+                    checked_delete(temp, intent["copy_id"], partial_sha)
+    with c.store.write() as tx:
+        clear_intent(tx)

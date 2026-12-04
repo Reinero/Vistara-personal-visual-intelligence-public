@@ -21,7 +21,7 @@ PENDING = "collection-missing-cache:"
 _RENDITION_REF = re.compile(r"renditions-cache/[a-f0-9]{64}(?:\.json|-[a-f0-9]{64}\.bin)")
 
 
-def _missing_rows(root, rows):
+def _missing_rows(root, rows, stopping=None):
     # Cache directory checks within this pass. Permission and link failures
     # are unknown, while a missing child of a verified directory is absent.
     parents = {root: "directory"}
@@ -46,7 +46,9 @@ def _missing_rows(root, rows):
         return state
 
     missing, unknown = [], 0
-    for row in rows:
+    for index, row in enumerate(rows):
+        if stopping is not None and index % 64 == 0 and stopping.is_set():
+            raise InterruptedError("cleanup paused")
         path = Path(row.normalized_path)
         if path == root or not path.is_relative_to(root) or ".." in path.parts:
             unknown += 1
@@ -99,7 +101,7 @@ def _file_stamp(path):
     return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size]
 
 
-def plan_missing(c, tx, library_id):
+def plan_missing(c, tx, library_id, *, job_id=None, confirmed_ids=None, unknown_count=0, stopping=None):
     db = tx.connection
     libraries = db.execute(text("""
         SELECT library_id, root, display_name, revision FROM libraries
@@ -107,23 +109,32 @@ def plan_missing(c, tx, library_id):
     """), {"id": library_id}).all()
     if not libraries and library_id != "all":
         raise PVIError("LIBRARY_NOT_FOUND", "找不到此合集。", 404)
-    missing, unknown, roots = [], 0, []
+    missing, unknown, roots = [], unknown_count, []
     for library in libraries:
-        rows = db.execute(text("""
-            SELECT file_id, normalized_path, asset_id, revision FROM asset_files
-            WHERE library_id=:id AND error_code IS NOT :cleaned ORDER BY file_id
-        """), {"id": library.library_id, "cleaned": CLEANED}).all()
+        if confirmed_ids is None:
+            rows = db.execute(text("""
+                SELECT file_id, normalized_path, asset_id, revision FROM asset_files
+                WHERE library_id=:id AND error_code IS NOT :cleaned ORDER BY file_id
+            """), {"id": library.library_id, "cleaned": CLEANED}).all()
+        else:
+            rows = db.execute(text("""
+                SELECT f.file_id, f.normalized_path, f.asset_id, f.revision
+                FROM json_each(:ids) i JOIN asset_files f ON f.file_id=i.value
+                WHERE f.library_id=:id AND f.error_code IS NOT :cleaned ORDER BY f.file_id
+            """), {"id": library.library_id, "ids": confirmed_ids, "cleaned": CLEANED}).all()
         try:
             root = c.assets.validate_root(library.root)
             with directory_guard(root):
                 info = root.stat()
-                absent, uncertain = _missing_rows(root, rows)
+                absent, uncertain = _missing_rows(root, rows, stopping)
                 after = root.stat()
                 if (info.st_dev, info.st_ino) != (after.st_dev, after.st_ino):
                     raise FileNotFoundError(root)
             missing.extend(absent)
             unknown += uncertain
             roots.append([list(library), info.st_dev, info.st_ino])
+        except InterruptedError:
+            raise
         except (OSError, PVIError) as exc:
             raise PVIError("COLLECTION_ROOT_UNAVAILABLE",
                            f"无法核实合集「{library.display_name}」的目录，请确认磁盘已连接并可访问。", 409) from exc
@@ -157,8 +168,8 @@ def plan_missing(c, tx, library_id):
         except OSError:
             continue
     busy = db.execute(text("""
-        SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('QUEUED','RUNNING'))
-    """)).scalar_one()
+        SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('QUEUED','RUNNING') AND job_id IS NOT :own)
+    """), {"own": job_id}).scalar_one()
     view = {
         "library": "所有合集" if library_id == "all" else libraries[0].display_name,
         "collection_count": len(libraries), "missing_files": len(missing),
@@ -171,12 +182,14 @@ def plan_missing(c, tx, library_id):
     return view, stamp, ids, exclusive, planned
 
 
-def apply_missing(c, tx, library_id, expected):
+def apply_missing(c, tx, library_id, expected, *, job_id=None, confirmed_ids=None, unknown_count=0):
     if library_id == "all":
         require(not pending_move(tx), "PEOPLE_MOVE_BUSY", "请等待人物文件移动或恢复完成后再清理。")
     else:
         require_unreserved_libraries(tx, (library_id,))
-    view, stamp, files, assets, planned = plan_missing(c, tx, library_id)
+    view, stamp, files, assets, planned = plan_missing(
+        c, tx, library_id, job_id=job_id, confirmed_ids=confirmed_ids, unknown_count=unknown_count
+    )
     if stamp != expected:
         raise PVIError("COLLECTION_PREVIEW_STALE", "文件或清理范围已变化，请重新预览。", 409)
     if view["blocked"]:
@@ -217,9 +230,11 @@ def apply_missing(c, tx, library_id, expected):
     return dict(view, operation_id=uid(), projection_job=projection, cache_refs=sorted(planned))
 
 
-def finish_missing(c, library_id, receipt):
+def finish_missing(c, library_id, receipt, *, claim=None):
     """Reclaim committed candidates and persist one user-visible outcome per receipt."""
     with c.store.write() as tx:
+        if claim is not None:
+            c.jobs.guard(tx, *claim)
         db = tx.connection
         operation = receipt["operation_id"]
         selected = set(receipt.pop("cache_refs"))
@@ -284,3 +299,32 @@ def finish_missing(c, library_id, receipt):
             "missing_files": receipt["missing_files"], "retired_assets": receipt["retired_assets"], "result": result,
         })
         return receipt | result
+
+
+def run_missing(c, job, stopping):
+    jid, token = job["job_id"], job["lease_token"]
+    library, expected = job["payload"]["library"], job["payload"]["fingerprint"]
+    receipt = job["checkpoint"].get("receipt")
+    if receipt is None:
+        try:
+            with c.store.read() as tx:
+                view, stamp, ids, _, _ = plan_missing(c, tx, library, job_id=jid, stopping=stopping)
+        except InterruptedError:
+            return
+        if stamp != expected:
+            raise PVIError("COLLECTION_PREVIEW_STALE", "文件或清理范围已变化，请重新预览。", 409)
+        with c.store.write() as tx:
+            current = c.jobs.guard(tx, jid, token)
+            if current["cancel_requested"]:
+                c.jobs.finish(tx, jid, token, "CANCELLED")
+                return
+            if stopping.is_set():
+                return
+            receipt = apply_missing(c, tx, library, expected, job_id=jid,
+                                    confirmed_ids=ids, unknown_count=view["unknown_files"])
+            c.jobs.checkpoint(tx, jid, token, {"receipt": receipt})
+    result = finish_missing(c, library, dict(receipt), claim=(jid, token))
+    with c.store.write() as tx:
+        c.jobs.checkpoint(tx, jid, token, {k: result[k] for k in
+                          ("missing_files", "released_bytes", "pending_cache_files")})
+        c.jobs.finish(tx, jid, token, "SUCCEEDED")

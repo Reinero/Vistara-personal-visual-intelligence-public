@@ -6,7 +6,15 @@ import time
 import psutil
 from filelock import FileLock
 
-from pvi_core.jobs.public import COLLECTION_FOLLOWUP, DIGIKAM_THUMBNAIL_REUSE, THUMBNAIL_COMPACTION
+from pvi_core.jobs.public import (
+    COLLECTION_FOLLOWUP,
+    DIGIKAM_THUMBNAIL_REUSE,
+    SCOPE_PREPARE,
+    SCOPED_INGEST,
+    TAGGED_SCOPE_VERSION,
+    THUMBNAIL_COMPACTION,
+    scope_payload_version,
+)
 from pvi_core.kernel.types import PVIError, uid
 from pvi_core.workflows.tag_publication_pending import reconcile_publication
 from services.worker.collection_automation import run_followup, watch_collections
@@ -90,103 +98,94 @@ def execute_job(container, job, stopping):
     )
     heartbeat.start()
     try:
-        if job["kind"] not in {
-            "people.scan",
-            COLLECTION_FOLLOWUP,
-            THUMBNAIL_COMPACTION,
-            DIGIKAM_THUMBNAIL_REUSE,
-            "workflows.digikam_import",
-            "workflows.collection_remove",
-            "assets.rendition_prepare",
-            "assets.scope_prepare",
-            "assets.selection_prepare",
-            "assets.member_selection_prepare",
-            "collections.manual_members",
+        kind = job["kind"]
+        resumable = kind in {
+            "people.scan", SCOPE_PREPARE, "workflows.library_ingest", THUMBNAIL_COMPACTION,
+            DIGIKAM_THUMBNAIL_REUSE, "workflows.tags.source_set_build", SCOPED_INGEST,
+            "workflows.tags.predict", "workflows.tags.legacy_import", "workflows.tags.project",
+            "workflows.digikam_import", "workflows.collection_remove", "workflows.collection_missing_cleanup", COLLECTION_FOLLOWUP,
+            "collections.manual_members", "assets.selection_prepare", "assets.member_selection_prepare",
             "assets.organization_batch",
-            "workflows.scoped_ingest",
-            "workflows.retrieval.sealed",
-            "workflows.tags.project",
-            "workflows.tags.source_set_build",
-            "workflows.tags.predict",
-            "workflows.tags.legacy_import",
-            "workflows.library_ingest",
-            "workflows.rebuild_visual",
-            "evaluation.annotation.prepare",
-            "evaluation.annotation.candidates",
-            "workflows.annotation.rank",
-            "evaluation.annotation.report",
-        } or job["payload"].get("payload_version") not in (
-            {1, 2} if job["kind"] in {"workflows.tags.predict", "assets.scope_prepare"} else {1}
-        ):
+        }
+        supported = resumable or kind in {
+            "assets.rendition_prepare", "workflows.retrieval.sealed", "workflows.rebuild_visual",
+            "evaluation.annotation.prepare", "evaluation.annotation.candidates",
+            "workflows.annotation.rank", "evaluation.annotation.report",
+        }
+        versions = {1}
+        if kind == SCOPE_PREPARE:
+            versions = {1, TAGGED_SCOPE_VERSION}
+        elif kind == "workflows.tags.predict":
+            versions = {1, 2}
+        if not supported or job["payload"].get("payload_version") not in versions:
             raise PVIError("HANDLER_UNAVAILABLE", "Unsupported task kind or payload", 409)
-        if job["kind"] in {"people.scan", "assets.scope_prepare", "workflows.library_ingest",
-                            "assets.thumbnail_compaction", "assets.digikam_thumbnail_reuse",
-                            "workflows.tags.source_set_build", "workflows.scoped_ingest", "workflows.tags.predict",
-                            "workflows.tags.legacy_import", "workflows.tags.project", "workflows.digikam_import",
-                            "workflows.collection_remove", COLLECTION_FOLLOWUP, "collections.manual_members",
-                            "assets.selection_prepare", "assets.member_selection_prepare", "assets.organization_batch"}:
+        if resumable:
             job["resume_on_stop"] = True
             stopping = BackgroundStop(container, stopping)
-        if job["kind"] == "people.scan":
+        if kind == "people.scan":
             from services.worker.people_scan import run
 
             run(container, job, stopping)
-        elif job["kind"] == COLLECTION_FOLLOWUP:
+        elif kind == COLLECTION_FOLLOWUP:
             run_followup(container, job, stopping)
-        elif job["kind"] == THUMBNAIL_COMPACTION:
+        elif kind == THUMBNAIL_COMPACTION:
             from services.worker.thumbnail_compaction import run
 
             run(container, job, stopping)
-        elif job["kind"] == "workflows.collection_remove":
+        elif kind == "workflows.collection_missing_cleanup":
+            from pvi_core.workflows.collection_missing_cleanup import run_missing
+
+            run_missing(container, job, stopping)
+        elif kind == "workflows.collection_remove":
             from pvi_core.workflows.collection_lifecycle import run_removal
 
             run_removal(container, job, stopping)
-        elif job["kind"] == "workflows.digikam_import":
+        elif kind == "workflows.digikam_import":
             from pvi_core.workflows.digikam_import import run
 
             run(container, job, stopping)
-        elif job["kind"] == DIGIKAM_THUMBNAIL_REUSE:
+        elif kind == DIGIKAM_THUMBNAIL_REUSE:
             from pvi_core.workflows.digikam_thumbnail_reuse import run
 
             run(container, job, stopping)
-        elif job["kind"] == "assets.rendition_prepare":
+        elif kind == "assets.rendition_prepare":
             container.renditions.run(job, stopping)
-        elif job["kind"] == "collections.manual_members":
+        elif kind == "collections.manual_members":
             container.manual_member_batches.run(job, stopping)
-        elif job["kind"] == "assets.member_selection_prepare":
+        elif kind == "assets.member_selection_prepare":
             container.selections.run(job, stopping)
-        elif job["kind"] == "assets.organization_batch":
+        elif kind == "assets.organization_batch":
             container.organization_batches.run(job, stopping)
-        elif job["kind"] == "assets.selection_prepare":
+        elif kind == "assets.selection_prepare":
             container.selections.run(job, stopping)
-        elif job["kind"] == "workflows.scoped_ingest":
+        elif kind == SCOPED_INGEST:
             container.scoped_ingest.run(job, stopping)
-        elif job["kind"] == "assets.scope_prepare":
-            tagged = job["payload"]["payload_version"] == 2
-            if tagged != ("tag_context" in job["payload"]):
+        elif kind == SCOPE_PREPARE:
+            payload = job["payload"]
+            if payload["payload_version"] != scope_payload_version(payload):
                 raise PVIError("HANDOFF_CORRUPT", "扫描请求的任务版本与模型选择不一致。", 409)
-            if tagged:
+            if "tag_context" in payload:
                 container.ingest_tagging.run_scan_request(job, stopping)
             else:
                 container.scopes.run(job, stopping)
-        elif job["kind"] == "workflows.tags.source_set_build":
+        elif kind == "workflows.tags.source_set_build":
             container.source_sets.run(job, stopping)
-        elif job["kind"] == "workflows.tags.project":
+        elif kind == "workflows.tags.project":
             container.tag_projection.run(job, stopping)
-        elif job["kind"] in {"workflows.tags.predict", "workflows.tags.legacy_import"}:
-            if job["kind"] == "workflows.tags.predict" and container.tagging.model_processes:
+        elif kind in {"workflows.tags.predict", "workflows.tags.legacy_import"}:
+            if kind == "workflows.tags.predict" and container.tagging.model_processes:
                 container.tagging.run_isolated(job, stopping)
             else:
                 container.tagging.run(job, stopping)
-        elif job["kind"] == "workflows.retrieval.sealed":
+        elif kind == "workflows.retrieval.sealed":
             container.sealed_workflow.run(job, stopping)
-        elif job["kind"] in {
+        elif kind in {
             "evaluation.annotation.candidates",
             "workflows.annotation.rank",
             "evaluation.annotation.report",
         }:
             if not container.annotations.enabled or (
-                job["kind"] != "evaluation.annotation.candidates" and not container.evaluation.compute
+                kind != "evaluation.annotation.candidates" and not container.evaluation.compute
             ):
                 with container.store.write() as tx:
                     container.jobs.finish(
@@ -198,7 +197,7 @@ def execute_job(container, job, stopping):
                     )
             else:
                 container.evaluation_workflows.run(job, stopping)
-        elif job["kind"] == "evaluation.annotation.prepare":
+        elif kind == "evaluation.annotation.prepare":
             if not container.annotations.enabled:
                 with container.store.write() as tx:
                     container.jobs.finish(
@@ -210,12 +209,14 @@ def execute_job(container, job, stopping):
                     )
             else:
                 container.annotations.prepare(job, stopping)
-        elif job["kind"] == "workflows.rebuild_visual":
+        elif kind == "workflows.rebuild_visual":
             if not container.indexing:
                 raise PVIError("ENCODER_NOT_READY", "Vision is disabled", 503)
             container.indexing.run(job, stopping)
-        else:
+        elif kind == "workflows.library_ingest":
             container.workflows.run(job, stopping)
+        else:
+            raise PVIError("HANDLER_UNAVAILABLE", "Unsupported task kind or payload", 409)
     except Exception as exc:
         if isinstance(exc, PVIError) and exc.code == "LEASE_LOST":
             return

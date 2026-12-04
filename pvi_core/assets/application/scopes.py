@@ -11,12 +11,11 @@ from pathlib import Path
 from sqlalchemy import text
 
 from pvi_core.assets.scope_types import Selection
+from pvi_core.jobs.public import SCOPE_PREPARE, scope_payload_version
 from pvi_core.kernel.ingest_manifest import manifest_limit, validate_manifest
 from pvi_core.kernel.tag_types import canonical, checksum, require
 from pvi_core.kernel.types import PVIError, uid
 from pvi_core.platform.file_safety import path_key
-
-PREPARE = "assets.scope_prepare"
 
 
 class ScopePreparations:
@@ -181,7 +180,8 @@ class ScopePreparations:
         identity = uid()
         payload = {"preparation_id": identity}
         if tag_context is not None:
-            payload.update(payload_version=2, tag_context=tag_context)
+            payload["tag_context"] = tag_context
+        payload["payload_version"] = scope_payload_version(payload)
         job = self.jobs.submit_scope(tx, library_id, payload)
         self.records.create(
             tx, identity, library, root_id, selection.model_dump(mode="json"), limits, job["job_id"]
@@ -437,7 +437,7 @@ class ScopePreparations:
                 if latest_counts is not None:
                     self.jobs.checkpoint(tx, identity, token, latest_counts)
                 if stopping.is_set() and code == "PREPARATION_CANCELLED":
-                    self.jobs.yield_claim(tx, identity, token, expected_kind=PREPARE)
+                    self.jobs.yield_claim(tx, identity, token, expected_kind=SCOPE_PREPARE)
                     return
                 self.records.bump(tx, prep)
                 self.jobs.finish(
