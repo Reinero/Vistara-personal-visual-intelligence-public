@@ -9,6 +9,7 @@ from pathlib import Path
 from filelock import FileLock
 from sqlalchemy import text
 
+from pvi_core.jobs.public import SCOPED_INGEST, SCOPE_PREPARE, scope_payload_version
 from pvi_core.kernel.correction_events import validate_ledger
 from pvi_core.kernel.people_move_reservation import validate_move_backup
 from pvi_core.kernel.source_publication_input import PAGE_CODEC
@@ -347,14 +348,14 @@ def _validate_scope_manifests(database_path, root, files):
                 payload = json.loads(job["payload_json"]) if job else None
                 if (
                     not job
-                    or job["kind"] != "assets.scope_prepare"
+                    or job["kind"] != SCOPE_PREPARE
                     or job["library_id"] != row["library_id"]
                     or not isinstance(payload, dict)
-                    or payload.get("payload_version") != (2 if "tag_context" in payload else 1)
+                    or payload.get("payload_version") != scope_payload_version(payload)
                     or payload.get("preparation_id") != row["preparation_id"]
                 ):
                     raise ValueError("scope task identity mismatch")
-                if payload.get("payload_version") == 2:
+                if "tag_context" in payload:
                     from pvi_core.kernel.ingest_handoff import validate_source_context
                     validate_source_context(payload["tag_context"])
                     if not payload["tag_context"].get("review_sources"):
@@ -514,7 +515,7 @@ def _validate_scope_execution(database_path, root):
                     payload = json.loads(job["payload_json"]) if job else None
                     if (
                         not job
-                        or job["kind"] != "workflows.scoped_ingest"
+                        or job["kind"] != SCOPED_INGEST
                         or job["library_id"] != prep["library_id"]
                         or not isinstance(payload, dict)
                         or payload.get("batch_id") != batch["batch_id"]

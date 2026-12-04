@@ -6,10 +6,12 @@ import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import urlencode
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import Request
 from pydantic import BaseModel, Field
+
+from services.webui.file_clipboard import access_clipboard
 
 
 class Command(BaseModel, extra="forbid"):
@@ -25,6 +27,7 @@ ROUTES = {
     "digikam_import_labels": ("GET", "/api/collections/digikam/import/labels"),
     "digikam_import_remove": ("WRITE", "/api/collections/digikam/import/{id}/remove"),
     "digikam_import_picture": ("WRITE", "/api/collections/digikam/import/{id}/picture"),
+    "data_footprint": ("GET", "/api/collections/data-location/footprint"),
     "data_location": ("GET", "/api/collections/data-location"),
     "data_relocate": ("WRITE", "/api/collections/data-location/relocate"),
     "digikam_settings": ("GET", "/api/collections/digikam"),
@@ -108,10 +111,59 @@ ROUTES = {
 
 
 def register_workstation(app, pvi, host, error):
+    last_selection = {}
+
     @app.post("/api/pvi/workstation")
     def workstation(command: Command, request: Request):
         if request.headers.get("origin") != f"http://{host}":
             raise error(403, "仅本机图库页面可以操作任务。")
+        if command.action == "clipboard_write":
+            mode = command.body.get("mode")
+            if mode not in {"copy", "cut"}:
+                raise error(422, "剪贴操作无效。")
+            assets = command.body.get("assets")
+            if not isinstance(assets, list) or not 0 < len(assets) <= 2000 or any(not isinstance(a, str) for a in assets):
+                raise error(422, "请选择 1 至 2000 张原图。")
+            assets = list(dict.fromkeys(assets))
+            selection = {name: command.body[name] for name in ("library_id", "directory") if name in command.body}
+            rows = []
+            for start in range(0, len(assets), 100):
+                rows.extend(pvi.read("/api/gallery/clipboard-selection",
+                                     {**selection, "assets": assets[start:start + 100]})["files"])
+            marker = str(uuid4())
+            paths = [row["path"] for row in rows]
+            try:
+                access_clipboard("write", paths=paths, mode=mode, marker=marker)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise error(503, "系统文件剪贴板不可用。") from None
+            last_selection["value"] = (marker, paths, mode, [{k: v for k, v in row.items() if k != "path"} for row in rows])
+            return {"files": len(rows)}
+        if command.action == "clipboard_paste":
+            try:
+                operation = str(UUID(request.headers.get("idempotency-key", "")))
+            except ValueError:
+                raise error(422, "缺少操作标识。") from None
+            try:
+                files = access_clipboard("read")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise error(503, "系统文件剪贴板不可用。") from None
+            paths = files["paths"]
+            if not paths:
+                return {"empty": True}
+            current = last_selection.get("value")
+            same_selection = current and current[:3] == (files.get("marker"), paths, files["mode"])
+            if files.get("marker") and not same_selection:
+                raise error(409, "图库的剪贴记录已过期，请重新选择原图。")
+            field, values = ("sources", current[3]) if same_selection else ("external", paths)
+            total = {"copied": 0, "moved": 0, "skipped": [], "errors": []}
+            for start in range(0, len(values), 100):
+                result = pvi.read("/api/gallery/transfer", {
+                    "library_id": str(command.identity), "directory": command.body.get("directory", ""),
+                    "mode": files["mode"], field: values[start:start + 100],
+                }, operation=operation + "-" + str(start), timeout=300)
+                for name in ("copied", "moved", "skipped", "errors"):
+                    total[name] += result[name]
+            return total
         if command.action == "pick_folder":
             try:
                 result = subprocess.run(
@@ -219,7 +271,7 @@ def register_workstation(app, pvi, host, error):
             None if method == "GET" else command.body,
             operation=key,
             timeout=660 if long_merge else 180 if command.action in {
-                "estimate", "queue", "review", "publish", "retry", "installed_models", "people_move_confirm",
+                "estimate", "queue", "review", "publish", "retry", "installed_models", "people_move_confirm", "data_footprint",
                 "collection_cleanup_preview", "collection_cleanup_confirm",
                 "collection_cleanup_all_preview", "collection_cleanup_all_confirm",
             } else 30,

@@ -1,0 +1,2 @@
+malformed route or stored anchor can fall back safely
+saved anchors are bounded and legacy keys are cleaned up

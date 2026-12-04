@@ -85,6 +85,7 @@ class CleanupSelection(StrictModel):
 
 
 class CleanupConfirmation(CleanupSelection):
+    background: bool = False
     preview: str = Field(pattern=r"^[0-9]+\.[a-f0-9]{64}\.[a-f0-9]{64}$")
 
 
@@ -212,6 +213,8 @@ def register_collection_lifecycle(app, c, mutate, token):
     @app.post("/api/collections/{library_id}/storage/cleanup/confirm")
     def cleanup_confirm(library_id: UUID | Literal["all"], body: CleanupConfirmation, request: Request):
         def action(tx):
+            if body.background and body.kind != "missing":
+                raise PVIError("INVALID_INPUT", "仅缺失文件清理支持后台提交。", 422)
             expires, fingerprint, signed = body.preview.split(".")
             expiry = int(expires)
             if expiry < time.time() or not hmac.compare_digest(
@@ -219,13 +222,20 @@ def register_collection_lifecycle(app, c, mutate, token):
             ):
                 raise PVIError("COLLECTION_PREVIEW_STALE", "清理预览已失效，请重新预览。", 409)
             if body.kind == "missing":
+                if body.background:
+                    job = c.jobs.submit_missing_cleanup(tx, {
+                        "payload_version": 1, "library": str(library_id), "fingerprint": fingerprint,
+                    })
+                    return 202, {"job_id": job["job_id"], "state": job["state"]}
                 return 200, apply_missing(c, tx, str(library_id), fingerprint)
             return 200, apply_cleanup(c, tx, str(library_id), body.kind, fingerprint)
 
-        _, result = c.store.mutate(
+        status, result = c.store.mutate(
             request.method, request.url.path, request.headers.get("idempotency-key", ""),
             request.state.payload, action,
         )
+        if status == 202:
+            return JSONResponse(result, status_code=status)
         if body.kind == "missing":
             return finish_missing(c, str(library_id), result)
         if body.kind == "previews":

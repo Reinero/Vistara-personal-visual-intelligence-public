@@ -69,7 +69,10 @@ def register_local_browse(app, c, mutate):
     from services.api.folder_rename import recover_interrupted_folder_rename
     from services.api.gallery_files import register_gallery_files
 
+    from services.api.gallery_transfer import register_gallery_transfer
+
     register_gallery_files(app, c, mutate)
+    register_gallery_transfer(app, c)
     recover_interrupted_folder_rename(c)
     combined = CatalogQuery(c.store, c.assets, c.tag_projection)
     home = HomeReadViews(c.store)

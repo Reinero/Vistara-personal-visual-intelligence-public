@@ -1,0 +1,69 @@
+<div class='content-wrapper transparent post-view'>
+    <aside class='sidebar'>
+        <button class='pvi-return' type='button'>返回列表</button>
+        <nav class='buttons'>
+            <article class='previous-post'>
+                <% if (ctx.prevPostId) { %>
+                    <% if (ctx.editMode) { %>
+                        <a rel='prev' href='<%= ctx.getPostEditUrl(ctx.prevPostId, ctx.parameters) %>'>
+                    <% } else { %>
+                        <a rel='prev' href='<%= ctx.getPostUrl(ctx.prevPostId, ctx.parameters) %>'>
+                    <% } %>
+                <% } else { %>
+                    <a rel='prev' class='inactive'>
+                <% } %>
+                    <i class='fa fa-chevron-left'></i>
+                    <span class='vim-nav-hint'>&lt; Previous post</span>
+                </a>
+            </article>
+            <article class='next-post'>
+                <% if (ctx.nextPostId) { %>
+                    <% if (ctx.editMode) { %>
+                        <a rel='next' href='<%= ctx.getPostEditUrl(ctx.nextPostId, ctx.parameters) %>'>
+                    <% } else { %>
+                        <a rel='next' href='<%= ctx.getPostUrl(ctx.nextPostId, ctx.parameters) %>'>
+                    <% } %>
+                <% } else { %>
+                    <a rel='next' class='inactive'>
+                <% } %>
+                    <i class='fa fa-chevron-right'></i>
+                    <span class='vim-nav-hint'>Next post &gt;</span>
+                </a>
+            </article>
+            <% if (ctx.canEditPosts || ctx.canDeletePosts || ctx.canFeaturePosts) { %>
+            <article class='edit-post'>
+                <% if (ctx.editMode) { %>
+                    <a href='<%= ctx.getPostUrl(ctx.post.id, ctx.parameters) %>'>
+                        <i class='fa fa-reply'></i>
+                        <span class='vim-nav-hint'>Back to view mode</span>
+                    </a>
+                <% } else { %>
+                    <a href='<%= ctx.getPostEditUrl(ctx.post.id, ctx.parameters) %>'>
+                    <i class='fa fa-pencil'></i>
+                    <span class='vim-nav-hint'>Edit post</span>
+                    </a>
+                <% } %>
+            </article>
+            <% } %>
+        </nav>
+
+        <div class='sidebar-container'></div>
+    </aside>
+
+    <div class='content' data-asset-id='<%- ctx.post.id %>'>
+        <h1><%- ctx.post.displayName %></h1>
+        <p class='pvi-image-error' role='status' hidden>原图不可读，请重新打开预览或查看该图是否仍可访问。</p>
+        <div class='post-container'></div>
+
+        <div class='after-mobile-controls'>
+            <% if (ctx.canCreateComments) { %>
+                <h2>Add comment</h2>
+                <div class='comment-form-container'></div>
+            <% } %>
+
+            <% if (ctx.canListComments) { %>
+                <div class='comments-container'></div>
+            <% } %>
+        </div>
+    </div>
+</div>

@@ -1,26 +1,33 @@
 import base64
 import hashlib
-import os
 import json
+import os
 import stat
-from pathlib import Path
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from sqlalchemy import bindparam, text
 
-from pvi_core.platform.file_safety import has_link, path_key
 from pvi_core.jobs.ingest_failures import failure_query
-from pvi_core.jobs.public import COLLECTION_FOLLOWUP, DIGIKAM_THUMBNAIL_REUSE, THUMBNAIL_COMPACTION
+from pvi_core.jobs.public import (
+    COLLECTION_FOLLOWUP,
+    DIGIKAM_THUMBNAIL_REUSE,
+    SCOPE_PREPARE,
+    SCOPE_RETRY_ERRORS,
+    SCOPED_INGEST,
+    THUMBNAIL_COMPACTION,
+)
 from pvi_core.kernel.rendition_jobs import VERSION as SINGLE_RENDITION_VERSION
 from pvi_core.kernel.types import PVIError, now, uid
+from pvi_core.platform.file_safety import has_link, path_key
 
 TERMINAL = {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"}
 QUEUE_PRIORITY = f"""CASE
     WHEN kind='workflows.tags.source_set_build'
       AND json_extract(payload_json,'$.purpose')='collection_tag_publication' THEN -1
     WHEN kind='{DIGIKAM_THUMBNAIL_REUSE}' THEN 1
-    WHEN kind='workflows.collection_remove' THEN 1
+    WHEN kind IN ('workflows.collection_remove','workflows.collection_missing_cleanup') THEN 1
     WHEN kind='{THUMBNAIL_COMPACTION}' THEN 2 ELSE 0 END"""
 
 
@@ -64,6 +71,9 @@ class SQLJobs:
 
     def submit_collection_followup(self, tx, payload, retry_of=None):
         return self._submit_kind(tx, COLLECTION_FOLLOWUP, payload, retry_of)
+
+    def submit_missing_cleanup(self, tx, payload):
+        return self._submit_kind(tx, "workflows.collection_missing_cleanup", payload)
 
     def submit_collection_remove(self, tx, payload):
         return self._submit_kind(tx, "workflows.collection_remove", payload)
@@ -177,7 +187,7 @@ class SQLJobs:
     def submit_scope_execution(self, tx, library_id, payload, retry_of=None):
         if self.busy(tx, library_id):
             raise PVIError("LIBRARY_BUSY", "A library task is already queued or running", 409)
-        job = self._submit_kind(tx, "workflows.scoped_ingest", payload, retry_of)
+        job = self._submit_kind(tx, SCOPED_INGEST, payload, retry_of)
         tx.connection.execute(
             text("UPDATE jobs SET library_id=:l WHERE job_id=:j"), {"l": library_id, "j": job["job_id"]}
         )
@@ -186,7 +196,7 @@ class SQLJobs:
     def submit_scope(self, tx, library_id, payload):
         if self.busy(tx, library_id):
             raise PVIError("LIBRARY_BUSY", "A library task is already queued or running", 409)
-        job = self._submit_kind(tx, "assets.scope_prepare", payload)
+        job = self._submit_kind(tx, SCOPE_PREPARE, payload)
         tx.connection.execute(
             text("UPDATE jobs SET library_id=:l WHERE job_id=:j"), {"l": library_id, "j": job["job_id"]}
         )
@@ -194,7 +204,7 @@ class SQLJobs:
 
     def cancel_prepared_scope(self, tx, job_id):
         job = self.get(tx, job_id)
-        if job["kind"] != "assets.scope_prepare" or job["state"] != "SUCCEEDED":
+        if job["kind"] != SCOPE_PREPARE or job["state"] != "SUCCEEDED":
             raise PVIError("REVISION_CONFLICT", "Preparation changed", 409)
         tx.connection.execute(
             # Preparation withdrawal invalidates the ready selection, not completed IO.
@@ -342,10 +352,10 @@ class SQLJobs:
             {"name": "ENCODE", "state": "NOT_PLANNED", "reason": "ENCODER_NOT_READY"},
             {"name": "INDEX", "state": "NOT_PLANNED", "reason": "ENCODER_NOT_READY"},
         ]
-        if d["kind"] == "workflows.scoped_ingest":
+        if d["kind"] == SCOPED_INGEST:
             d["stage"] = "SCAN"
             d["stages"] = [{"name": "SCAN", "state": d["state"]}]
-        if d["kind"] == "assets.scope_prepare":
+        if d["kind"] == SCOPE_PREPARE:
             d["stage"] = "SCOPE_PREPARE"
             d["stages"] = [{"name": "SCOPE_PREPARE", "state": d["state"]}]
         if d["kind"] == "assets.rendition_prepare":
@@ -439,10 +449,8 @@ class SQLJobs:
                 }
             },
             "retry": {
-                "allowed": d["kind"]
-                not in {
-                    "assets.scope_prepare",
-                    "workflows.scoped_ingest",
+                "allowed": d["kind"] not in SCOPE_RETRY_ERRORS
+                and d["kind"] not in {
                     "assets.selection_prepare",
                     "assets.organization_batch",
                     "assets.member_selection_prepare",

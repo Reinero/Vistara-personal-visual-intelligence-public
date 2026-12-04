@@ -488,9 +488,17 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         response.set_cookie(cookie, value, httponly=True, samesite="strict")
         return response
 
+    @app.get("/api/pvi/people-representatives")
+    def people_representatives(mode: str, version: str, keys: str = Query(max_length=8192)):
+        return pvi.read("/api/people/representatives?" + urlencode(dict(mode=mode,version=version,keys=keys)))
+
+    @app.get("/api/pvi/people-status")
+    def people_status():
+        return pvi.read("/api/people/status")
+
     @app.get("/api/pvi/people")
-    def people(mode: str="standard", face: str="", after: int = -1, page_version: str = "", group: str = ""):
-        return pvi.read("/api/people?" + urlencode(dict(mode=mode, face=face, after=after, page_version=page_version, group=group)))
+    def people(mode: str="standard", membership_only: bool=False, face: str="", after: int = -1, page_version: str = "", group: str = ""):
+        return pvi.read("/api/people?" + urlencode(dict(mode=mode, membership_only=membership_only, face=face, after=after, page_version=page_version, group=group)))
 
     @app.get("/api/pvi/people-groups")
     def people_groups(mode: str = "standard", q: str = "", cursor: str = "", selected: str = ""):

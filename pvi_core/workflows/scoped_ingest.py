@@ -8,7 +8,6 @@ from pathlib import Path
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
 
-KIND = "workflows.scoped_ingest"
 TERMINAL = {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"}
 logger = logging.getLogger(__name__)
 
@@ -181,12 +180,11 @@ class ScopedIngest:
             "counts": counts,
             "items": self.scopes.batch_items(tx, batch["batch_id"]),
         }
-        self.scopes.finish_batch(tx, batch["batch_id"], attempt["attempt_id"], state, code, data)
+        result_id = self.scopes.finish_batch(tx, batch["batch_id"], attempt["attempt_id"], state, code, data)
         if state == "SUCCEEDED":
             self.jobs.on_people_import(tx, batch["batch_id"], data["items"])
         if getattr(self, "scope_tags", None):
-            saved = self.scopes.batch(tx, batch["batch_id"])
-            self.scope_tags.on_result(tx, batch["batch_id"], saved["result_id"])
+            self.scope_tags.on_result(tx, batch["batch_id"], result_id)
 
     def settle(self, tx, identity):
         batch, attempt, job, prep = self._context(tx, identity)

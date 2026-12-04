@@ -17,7 +17,7 @@ from typing import Literal
 from PIL import Image, UnidentifiedImageError
 
 from pvi_core.assets.external_decode_cache import decode_model_image
-from pvi_core.assets.jpeg_preview import LARGE_JPEG_MAX_SOURCE_PIXELS, open_preview_source
+from pvi_core.assets.jpeg_preview import JPEG_HEADER_LIMIT, LARGE_JPEG_MAX_SOURCE_PIXELS, open_preview_source
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
 
@@ -322,6 +322,14 @@ def raster_source(raw, max_pixels, edge, *, analysis=False):
                 size = image.size
                 if image.getexif().get(274) in {5, 6, 7, 8}:
                     size = size[::-1]
+        if isinstance(raw, DiskRaster) and fmt == "JPEG" and not analysis:
+            with raw.path.open("rb") as stream:
+                header = stream.read(JPEG_HEADER_LIMIT)
+                stream.seek(0)
+                with open_preview_source(header, max_pixels, edge, stream=stream) as (image, original):
+                    if image is not None:
+                        yield image, fmt, original
+                        return
         rendered, size = decode_model_image(_convert, raw, fmt, edge, max_pixels, size, source_digest)
         image = stack.enter_context(Image.open(BytesIO(rendered)))
         if image.width * image.height > max_pixels or max(image.size) > edge:

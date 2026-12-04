@@ -9,6 +9,7 @@ from pvi_core.kernel.types import PVIError
 
 LARGE_JPEG_MAX_SOURCE_PIXELS = 400_000_000
 LARGE_JPEG_MAX_DECODED_PIXELS = 8_000_000
+JPEG_HEADER_LIMIT = 8 * 1024**2
 
 
 def _baseline_size(raw):
@@ -17,7 +18,7 @@ def _baseline_size(raw):
     if not raw.startswith(b"\xff\xd8\xff"):
         return None
     offset = 2
-    header_end = min(len(raw), 8 * 1024**2)
+    header_end = min(len(raw), JPEG_HEADER_LIMIT)
     frame = None
     while offset + 3 < header_end and raw[offset] == 0xFF:
         while offset < header_end and raw[offset] == 0xFF:
@@ -59,11 +60,14 @@ def _baseline_size(raw):
 
 
 @contextmanager
-def open_preview_source(raw, max_pixels, edge):
+def open_preview_source(raw, max_pixels, edge, *, stream=None):
     """Yield a Pillow source and optional original EXIF-oriented dimensions."""
     size = _baseline_size(raw)
     full_budget = min(max_pixels, Image.MAX_IMAGE_PIXELS or LARGE_JPEG_MAX_SOURCE_PIXELS)
     if not size or size[0] * size[1] <= full_budget:
+        if stream is not None:
+            yield None, None
+            return
         with Image.open(BytesIO(raw)) as image:
             yield image, None
         return
@@ -83,7 +87,7 @@ def open_preview_source(raw, max_pixels, edge):
         (choice for choice in reversed(choices) if max(choice[1]) >= min(edge, max(size))), choices[0]
     )
     # The plugin opens just the validated JPEG and leaves the global Pillow pixel limit intact.
-    with JpegImagePlugin.JpegImageFile(BytesIO(raw)) as image:
+    with JpegImagePlugin.JpegImageFile(stream if stream is not None else BytesIO(raw)) as image:
         original_size = image.size
         if original_size != size:
             raise PVIError("IMAGE_DECODE_FAILED", "JPEG dimensions could not be verified", 422)

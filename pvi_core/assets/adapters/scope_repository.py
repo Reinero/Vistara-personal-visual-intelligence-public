@@ -321,6 +321,7 @@ class ScopeRecords:
             ),
             {"b": batch_id, "s": state, "e": error_code, "r": digest},
         )
+        return digest
 
     def result(self, tx, identity):
         from pvi_core.kernel.tag_types import checked
