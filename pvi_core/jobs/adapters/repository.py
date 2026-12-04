@@ -761,6 +761,19 @@ class SQLJobs:
 
     def guard(self, tx, identity, token):
         row = self.get(tx, identity)
+        self._validate_lease(tx, row, token)
+        return row
+
+    def cancellation_requested(self, tx, identity, token):
+        row = tx.connection.execute(text(
+            "SELECT state,lease_token,lease_until,boot_epoch,cancel_requested FROM jobs WHERE job_id=:id"
+        ), {"id": identity}).mappings().first()
+        if row is None:
+            raise PVIError("JOB_NOT_FOUND", "Task not found", 404)
+        self._validate_lease(tx, row, token)
+        return bool(row["cancel_requested"])
+
+    def _validate_lease(self, tx, row, token):
         if (
             row["state"] != "RUNNING"
             or row["lease_token"] != token
@@ -768,7 +781,6 @@ class SQLJobs:
             or row["boot_epoch"] != self.store.epoch(tx)
         ):
             raise PVIError("LEASE_LOST", "Task lease is no longer valid", 409)
-        return row
 
     def renew_lease(self, tx, identity, token):
         self.guard(tx, identity, token)
@@ -804,7 +816,7 @@ class SQLJobs:
         )
 
     def checkpoint(self, tx, identity, token, data):
-        self.guard(tx, identity, token)
+        self.cancellation_requested(tx, identity, token)
         tx.connection.execute(
             text("UPDATE jobs SET checkpoint_json=:p,updated_at=:t WHERE job_id=:id"),
             {"p": json.dumps(data), "t": now(), "id": identity},

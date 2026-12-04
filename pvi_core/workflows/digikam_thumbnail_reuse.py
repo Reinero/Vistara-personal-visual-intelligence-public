@@ -8,8 +8,7 @@ from pathlib import Path
 from PIL import Image
 from sqlalchemy import text
 
-from pvi_core.assets.adapters.digikam_settings import local_database
-from pvi_core.assets.adapters.digikam_thumbnails import DigiKamThumbnails
+from pvi_core.assets.digikam import DigiKamThumbnails, local_database
 from pvi_core.assets.raster import DiskRaster
 from pvi_core.jobs.public import DIGIKAM_THUMBNAIL_REUSE
 from pvi_core.kernel.types import PVIError

@@ -2,6 +2,7 @@
 
 import json
 from collections import defaultdict
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 from typing import Literal
@@ -17,6 +18,7 @@ from pvi_core.kernel.navigation import film_neighbors, film_window
 from pvi_core.kernel.types import PVIError
 from pvi_core.people.ann import ELIGIBLE, PeopleCandidates, parse_pointer
 from pvi_core.people.catalog import (
+    version_stamp,
     VISIBLE,
     VISIBLE_FILE_ROWS,
     Catalog,
@@ -29,6 +31,7 @@ from pvi_core.people.catalog import (
     save_edit,
     visible_face_edit,
 )
+from pvi_core.people.distances import layout, observation_layout
 from pvi_core.people.exact_portraits import ExactGroupPortraits
 from pvi_core.platform.config import StrictModel
 from services.worker.people_scan import runtime
@@ -84,9 +87,9 @@ def indexed_page_context(tx):
     raw = sql.execute(text("SELECT value FROM app_state WHERE name='people_ann_active'")).scalar()
     if raw is None:
         return False, None
-    count = sql.execute(text("SELECT COALESCE(max(position)+1,0) FROM people_faces")).scalar_one()
-    size, revision = sql.execute(text("SELECT length(distances),revision FROM people_index")).one()
-    if size == 4 * count**2:
+    observed, count = observation_layout(sql.connection.driver_connection)
+    revision = sql.execute(text("SELECT revision FROM people_index")).scalar_one()
+    if layout(tx)[2] == observed == count:
         return True, None
     try:
         generation = parse_pointer(raw)["generation"]
@@ -118,14 +121,14 @@ def indexed_people_view(tx, version, after, face, group=""):
         return {"version": version, "choices": [], "candidate_index_available": True, "saved_group": saved}
     _, state, previous = current(tx)
     selected = state["groups"].get(group)
-    scope = "AND p.id IN (SELECT value FROM json_each(:members))" if selected else ""
+    scope = "AND p.id IN (SELECT value FROM json_each(:members))" if group else ""
     rows = sql.execute(
         text(
             f"SELECT p.position,p.id,p.asset_id,a.format FROM people_faces p JOIN assets a ON a.asset_id=p.asset_id "
             f"WHERE p.position>:after AND {ELIGIBLE} {scope} "
             "ORDER BY p.position LIMIT :limit"
         ),
-        {"after": after, "limit": PEOPLE_PAGE + 1, "members": json.dumps(selected["items"]) if selected else None},
+        {"after": after, "limit": PEOPLE_PAGE + 1, "members": json.dumps(selected["items"]) if selected else "[]"},
     ).all()
     page = rows[:PEOPLE_PAGE]
     visible = {row.id for row in page}
@@ -302,6 +305,7 @@ def register_people(app, c, mutate):
     candidates = PeopleCandidates(c.settings.data_dir)
     exact_view_lock = Lock()
     exact_view_cache = None
+    group_page_cache = None
     exact_portraits = ExactGroupPortraits()
 
     def exact_view(tx, mode):
@@ -344,6 +348,54 @@ def register_people(app, c, mutate):
     def neighbors(face: str = Query(min_length=1, max_length=256), limit: int = Query(32, ge=1, le=100)):
         with c.store.read() as tx:
             return candidates.search(tx, face, limit)
+
+    @app.get("/api/people/groups")
+    def group_page(
+        mode: str = Query("standard", max_length=32),
+        q: str = Query("", max_length=128),
+        cursor: str = Query("", max_length=96),
+        selected: str = Query("", max_length=128),
+        limit: int = Query(24, ge=1, le=24),
+    ):
+        nonlocal group_page_cache
+        query = q.strip().casefold()
+        with c.store.read() as tx:
+            _, indexed_version = indexed_page_context(tx)
+            indexed_page = bool(indexed_version)
+            index, edits = gallery_revision(tx)
+            grouping = (index, edits, c.store.revision(tx), c.store.revision(tx, "asset_user"))
+            version = indexed_version if indexed_page else version_stamp(tx, index, edits)
+            scope = sha256(json.dumps([version, grouping, mode, query]).encode()).hexdigest()
+            offset = 0
+            if cursor:
+                stamp, _, position = cursor.partition(".")
+                if stamp != scope or not position.isascii() or not position.isdecimal():
+                    raise PVIError("PEOPLE_GROUP_CURSOR_STALE", "人物分组有变，正在重新读取。", 409)
+                offset = int(position)
+            groups, step, steps = [], 0, 0
+            if not indexed_page:
+                with exact_view_lock:
+                    key = (mode, *grouping)
+                    if group_page_cache and group_page_cache[0] == key:
+                        _, groups, step, steps = group_page_cache
+                    else:
+                        catalog = Catalog(tx, membership_only=True)
+                        groups, step = catalog.groups(mode, portraits=False)
+                        steps = len(catalog.heights)
+                        group_page_cache = key, groups, step, steps
+                    matches = [group for group in groups if query in (
+                        group["name"] or "候选组 " + group["key"]
+                    ).casefold()]
+                    page = matches[offset:offset + limit]
+            else:
+                page, matches = [], []
+            return {
+                "version": version, "indexed_page": indexed_page, "step": step, "steps": steps,
+                "selected_present": not selected or any(group["key"] == selected for group in groups),
+                # Selector portraits use the first visible member. Exact medoids belong to the workbench.
+                "groups": [dict(key=g["key"], name=g["name"], rep=g["items"][0], count=len(g["items"])) for g in page],
+                "next_cursor": f"{scope}.{offset + limit}" if offset + limit < len(matches) else None,
+            }
 
     @app.get("/api/people")
     def view(
@@ -416,7 +468,7 @@ def register_people(app, c, mutate):
                 return Catalog(tx, membership_only=True).around(mode, group, anchor)
             _, state, _ = current(tx)
             selected = state["groups"].get(group)
-            scope = "AND p.id IN (SELECT value FROM json_each(:members))" if selected else ""
+            scope = "AND p.id IN (SELECT value FROM json_each(:members))" if group else ""
             ordered = f"""
                 WITH ordered AS (
                     SELECT p.asset_id, row_number() OVER (ORDER BY min(p.position))-1 AS position,
@@ -424,7 +476,7 @@ def register_people(app, c, mutate):
                     FROM people_faces p WHERE {ELIGIBLE} {scope} GROUP BY p.asset_id
                 )
             """
-            args = {"anchor": anchor, "members": json.dumps(selected["items"]) if selected else None}
+            args = {"anchor": anchor, "members": json.dumps(selected["items"]) if selected else "[]"}
             found = tx.connection.execute(
                 text(ordered + "SELECT position,total FROM ordered WHERE asset_id=:anchor"), args
             ).first()

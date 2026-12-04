@@ -55,9 +55,10 @@ def test_additive_file_write_hits_legacy_postcheck(dual, monkeypatch, tmp_path, 
     after = revisions(container)
     monkeypatch.setattr(CatalogQuery, "execute", execute)
     assert failed.status_code == 409 and failed.json()["error"]["code"] == "QUERY_CONTEXT_CHANGED"
-    assert {key: val - before.get(key, 0) for key, val in after.items() if before.get(key, 0) != val} == {
-        "catalog": 1, "catalog_append": 1,
-    }
+    expected = {"catalog": 1, "catalog_append": 1}
+    if not is_copy:
+        expected["sidebar_visible"] = 1
+    assert {key: val - before.get(key, 0) for key, val in after.items() if before.get(key, 0) != val} == expected
     assert api.post(endpoint, json=rule).status_code == 200
     if initial.json()["next_cursor"] and operation != "offset":
         stale = api.post(endpoint, json={**rule, "cursor": initial.json()["next_cursor"]})

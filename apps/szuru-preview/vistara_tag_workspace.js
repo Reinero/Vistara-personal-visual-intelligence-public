@@ -1,6 +1,7 @@
 "use strict";
 
 const {element, button, get, termsOf, replaceTerms} = require("./pvi_browse.js");
+const {monitorNodeRemoval} = require("./util/views.js");
 const {icon} = require("./vistara_shell.js");
 const {watchContinuation} = require("./vistara_gallery_controls.js");
 
@@ -148,7 +149,7 @@ function attributes(layout, state, go, searchForm, chips) {
     let direction = termsOf(state).find(term => term.field === "orientation" && term.group === "include");
     direction = direction ? direction.value : "";
     let group = state.people_group || "", groupVersion = state.people_version || null;
-    const [appliedRevision, appliedMode = "standard"] = (groupVersion || "").split("@");
+    const appliedMode = (groupVersion || "").split("@")[1] || "standard";
     const peopleModeKey = "pvi-tag-people-mode";
     let peopleMode = group ? appliedMode : sessionStorage.getItem(peopleModeKey) || "standard";
     if (!/^(standard|step-\d+)$/.test(peopleMode)) peopleMode = "standard";
@@ -198,47 +199,28 @@ function attributes(layout, state, go, searchForm, chips) {
     grainLabel.append(grainValue, grain);
     const sentinel = element("div", "", {class: "vistara-scroll-sentinel", "aria-hidden": "true", hidden: ""});
     const applyButton = element("button", "应用筛选", {type: "submit"});
-    const retry = button("重试加载人物组", () => loadGroups(peopleMode));
+    let retryCursor = "";
+    const retry = button("重试加载人物组", () => {
+        if (!loading) loadGroups(peopleMode, retryCursor);
+    });
     retry.hidden = true;
-    let groups = [], matches = [], rendered = 0, serial = 0, timer, loadedMode = null, loading = false;
-    const watch = watchContinuation(sentinel, appendGroups, body);
-    const batchSize = 12;
+    let selectedVersion = groupVersion;
+    let legacyGroups, nextCursor = null, pending, timer, loadedMode = null, loading = false;
+    const watch = watchContinuation(sentinel, () => { if (nextCursor && !loading) loadGroups(peopleMode, nextCursor); }, body);
 
     function selectGroup(key) {
-        if (loading || (key && !groupVersion)) return;
+        if (key && (loading || !groupVersion)) return;
         group = key;
+        if (!key) selectedVersion = null;
         paintSelection();
     }
     function paintSelection() {
         allPeople.setAttribute("aria-pressed", String(!group));
-        allPeople.disabled = loading;
-        applyButton.disabled = loading || Boolean(group && !groupVersion);
+        applyButton.disabled = Boolean(group && !groupVersion);
         for (const item of people.children) {
             item.setAttribute("aria-pressed", String(item.dataset.group === group));
-            item.disabled = loading || !groupVersion;
+            item.disabled = loading;
         }
-    }
-    function appendGroups() {
-        if (loading) return;
-        for (const item of matches.slice(rendered, rendered + batchSize)) {
-            const select = button(item.name || "候选组 " + item.key, () => selectGroup(item.key));
-            select.dataset.group = item.key;
-            select.setAttribute("aria-pressed", String(group === item.key));
-            select.prepend(element("img", "", {src: "/api/pvi/portrait/" + item.rep, alt: "", loading: "lazy"}));
-            select.append(element("span", String(item.items.length), {class: "vistara-tag-count"}));
-            people.append(select);
-        }
-        rendered = Math.min(matches.length, rendered + batchSize);
-        watch(rendered < matches.length);
-    }
-    function drawGroups() {
-        people.replaceChildren();
-        const query = groupSearch.value.trim().toLocaleLowerCase();
-        matches = groups.filter(item => (item.name || "候选组 " + item.key).toLocaleLowerCase().includes(query));
-        rendered = 0;
-        if (!loading) peopleStatus.textContent = matches.length ? "" : "没有匹配的人物组";
-        appendGroups();
-        paintSelection();
     }
     function setLoading(value) {
         loading = value;
@@ -250,63 +232,131 @@ function attributes(layout, state, go, searchForm, chips) {
             peopleStatus.textContent = "正在读取人物组…";
         }
     }
-    async function loadGroups(requested) {
+    async function loadGroups(requested, cursor = "") {
         clearTimeout(timer);
-        const request = ++serial;
+        if (pending) pending.abort();
+        const request = new AbortController();
+        pending = request;
         setLoading(true);
+        if (!cursor) {
+            if (requested !== loadedMode) {
+                groupVersion = null;
+                paintSelection();
+            }
+            nextCursor = null;
+            people.replaceChildren();
+        }
         try {
-            const reply = await get("pvi/people", {mode: requested});
-            if (!drawer.isConnected || request !== serial) return;
-            if (group && (!reply.groups.some(item => item.key === group)
-                || (loadedMode === null && appliedRevision && appliedRevision !== reply.version))) group = "";
-            groups = reply.groups;
+            const params = new URLSearchParams({mode: requested, q: groupSearch.value, cursor, selected: group});
+            const legacyOffset = cursor.startsWith("legacy:") ? Number(cursor.slice(7)) : 0;
+            const response = legacyOffset ? null : await fetch("/api/pvi/people-groups?" + params, {signal: request.signal});
+            // A rebuilt frontend can be served by the previous local process until it safely restarts.
+            const legacy = !response || response.status === 404;
+            let reply = legacy ? legacyGroups : await response.json();
+            if (response && legacy) {
+                const previous = await fetch("/api/pvi/people?" + new URLSearchParams({mode: requested}),
+                    {signal: request.signal});
+                if (!previous.ok) throw new Error("人物组暂不可用。");
+                reply = await previous.json();
+                const query = groupSearch.value.trim().toLocaleLowerCase();
+                reply.selected_present = !group || reply.groups.some(item => item.key === group);
+                reply.groups = reply.groups.filter(item => (item.name || "候选组 " + item.key).toLocaleLowerCase().includes(query))
+                    .map(({key, name, rep, items}) => ({key, name, rep, count: items.length}));
+                legacyGroups = reply;
+            }
+            if (legacy) {
+                const end = legacyOffset + 24;
+                reply = Object.assign({}, reply, {groups: reply.groups.slice(legacyOffset, end),
+                    next_cursor: end < reply.groups.length ? "legacy:" + end : null});
+            }
+            if (!drawer.isConnected || request.signal.aborted) return;
+            if (!legacy && !response.ok) {
+                if (cursor && reply.code === "PEOPLE_GROUP_CURSOR_STALE") {
+                    groupVersion = null;
+                    loadGroups(requested);
+                    return;
+                }
+                if (requested !== "standard" && reply.code === "INVALID_STEP") {
+                    peopleMode = "standard";
+                    loadGroups(peopleMode);
+                    return;
+                }
+                throw new Error(reply.description || "人物组暂不可用。");
+            }
             loadedMode = requested;
-            groupVersion = requested === "standard" ? reply.version : reply.version + "@" + requested;
-            grain.max = reply.steps || 0;
-            grain.value = reply.step || 0;
-            grain.disabled = !reply.steps || Boolean(reply.indexed_page);
-            grainLabel.hidden = Boolean(reply.indexed_page);
+            const version = requested === "standard" ? reply.version : reply.version + "@" + requested;
+            const staleSelection = group && (!reply.selected_present || (selectedVersion && selectedVersion !== version));
+            groupVersion = staleSelection ? null : version;
+            grain.max = reply.steps;
+            grain.value = reply.step;
+            grain.disabled = !reply.steps || reply.indexed_page;
+            grainLabel.hidden = reply.indexed_page;
             grainValue.textContent = grain.value + " / " + grain.max;
             sessionStorage.setItem(peopleModeKey, requested);
-            setLoading(false);
-            drawGroups();
-        } catch (error) {
-            if (!drawer.isConnected || request !== serial) return;
-            if (requested !== "standard" && error.response && error.response.code === "INVALID_STEP") {
-                peopleMode = "standard";
-                loadGroups(peopleMode);
-                return;
+            for (const item of reply.groups) {
+                const select = button(item.name || "候选组 " + item.key, () => {
+                    groupVersion = version;
+                    selectedVersion = version;
+                    peopleStatus.textContent = "";
+                    selectGroup(item.key);
+                });
+                select.dataset.group = item.key;
+                if (item.rep) select.prepend(element("img", "", {src:"/api/pvi/portrait/" + item.rep, alt:"", loading:"lazy"}));
+                select.append(element("span", String(item.count), {class:"vistara-tag-count"}));
+                people.append(select);
             }
-            if (requested !== loadedMode) groupVersion = null;
+            nextCursor = reply.next_cursor;
+            setLoading(false);
+            peopleStatus.textContent = staleSelection ? "人物分组已变化，请重新选择或清除人物条件。"
+                : people.childElementCount ? "" : "没有匹配的人物组";
+            watch(Boolean(nextCursor));
+        } catch (error) {
+            if (!drawer.isConnected || request.signal.aborted) return;
+            retryCursor = cursor;
             setLoading(false);
             peopleStatus.textContent = error.message;
             retry.hidden = false;
         }
     }
-    groupSearch.addEventListener("input", drawGroups);
-    grain.addEventListener("input", () => {
-        peopleMode = "step-" + grain.value;
-        grainValue.textContent = grain.value + " / " + grain.max;
-        serial++;
+    function scheduleGroups() {
+        if (pending) pending.abort();
         setLoading(true);
         clearTimeout(timer);
         timer = setTimeout(() => { if (drawer.isConnected) loadGroups(peopleMode); }, 160);
+    }
+    groupSearch.addEventListener("input", scheduleGroups);
+    grain.addEventListener("input", () => {
+        peopleMode = "step-" + grain.value;
+        groupVersion = null;
+        grainValue.textContent = grain.value + " / " + grain.max;
+        scheduleGroups();
+    });
+    monitorNodeRemoval(drawer, () => {
+        if (pending) pending.abort();
+        clearTimeout(timer);
+        watch(false);
+    });
+    const peopleSection = element("details", "", {class:"vistara-filter-card"});
+    peopleSection.append(element("summary", "人物聚类"), groupSearch, allPeople, grainLabel, peopleStatus, people, sentinel, retry);
+    peopleSection.open = Boolean(group);
+    peopleSection.addEventListener("toggle", () => {
+        if (peopleSection.open && loadedMode === null && !loading) loadGroups(peopleMode);
     });
     body.append(card("文件格式", formatOptions.host),
         card("分辨率与画幅", widthOptions.host, width, orientOptions.host),
         card("最小文件大小", unitOptions.host, sizeOptions.host, size),
-        card("人物聚类", groupSearch, allPeople, grainLabel, peopleStatus, people, sentinel, retry));
+        peopleSection);
 
     function display(open, focus = false) {
         drawer.hidden = !open;
         layout.classList.toggle("vistara-drawer-closed", !open);
         control.setAttribute("aria-expanded", String(open));
         if (!narrow) sessionStorage.setItem(drawerMemory, String(open));
-        if (open && loadedMode === null && !loading) loadGroups(peopleMode);
+        if (open && peopleSection.open && loadedMode === null && !loading) loadGroups(peopleMode);
         if (focus) control.focus();
     }
     function apply(reset) {
-        if (!reset && (loading || (group && !groupVersion))) return;
+        if (!reset && group && !groupVersion) return;
         const terms = termsOf(state).filter(term => !(term.field === "orientation" && term.group === "include"));
         if (!reset && direction) {
             if (terms.length >= 12) {

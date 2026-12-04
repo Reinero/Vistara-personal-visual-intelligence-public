@@ -27,6 +27,21 @@ def legacy_schema(tmp_path):
     return ddl
 
 
+def restore_empty_people_0045(config, connection):
+    """Recreate an empty historical people schema in a test fixture."""
+    if connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0046_people_distance_rows":
+        # This fixture has no people results, so restore the empty 0045 table
+        # before replaying existing historical downgrades.
+        for table in ("people_faces", "people_distance_rows"):
+            assert connection.exec_driver_sql(f"SELECT 1 FROM {table} LIMIT 1").first() is None
+        for table in ("people_index", "people_distance_base"):
+            assert connection.exec_driver_sql(f"SELECT length(distances) FROM {table}").scalar_one() == 0
+        connection.exec_driver_sql("DROP TABLE people_distance_rows")
+        connection.exec_driver_sql("DROP TABLE people_index")
+        connection.exec_driver_sql("ALTER TABLE people_distance_base RENAME TO people_index")
+        command.stamp(config, "0045_digikam_comments")
+
+
 def revert_fixture_prediction_table(store, ddl=None):
     """Transplant the released table definition into a synthetic populated fixture."""
     if ddl is None:
@@ -39,6 +54,7 @@ def revert_fixture_prediction_table(store, ddl=None):
     with store.engine.connect() as connection:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
         config.attributes["connection"] = connection
+        restore_empty_people_0045(config, connection)
         command.downgrade(config, "0036_source_input_page_pool")
         connection.commit()
     store.engine.dispose()

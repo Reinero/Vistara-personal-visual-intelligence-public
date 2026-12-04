@@ -129,7 +129,7 @@ def test_supported_original_limit_uses_preview_above_32_mib(container, client, s
     assert media(client, limited["current"], "preview").status_code == 200
 
 
-def test_detail_ticket_distinguishes_appends_from_visibility_changes(container, client, source):
+def test_detail_ticket_survives_unrelated_catalog_changes_but_rejects_hidden_asset(container, client, source):
     aid, existing, _ = prepared(container, client, source)
     request = {
         "version": 1, "action": "OPEN", "current_asset_id": aid,
@@ -149,5 +149,10 @@ def test_detail_ticket_distinguishes_appends_from_visibility_changes(container, 
 
     with container.store.write() as tx:
         container.store.bump(tx)
+
+    assert media(client, detail, "detail").status_code == 200
+
+    with container.store.write() as tx:
+        tx.connection.exec_driver_sql("UPDATE asset_visibility SET hidden=1 WHERE asset_id=?", (aid,))
 
     assert media(client, detail, "detail").status_code == 409

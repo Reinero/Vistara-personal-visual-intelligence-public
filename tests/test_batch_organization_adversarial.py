@@ -128,7 +128,7 @@ def test_mid_attempt_backup_restores_original_scope_without_duplicate_events(
     monkeypatch.setattr(container.jobs, "checkpoint", stop_after_committed_item)
     run_worker(container, stopping=stop, once=True)
     pending = get(client, batch)
-    assert pending["state"] == "RUNNING" and pending["counts"]["success"] == 1
+    assert pending["state"] == "QUEUED" and pending["counts"]["success"] == 1
     maintenance().backup(container.store, container.settings.data_dir, tmp_path / "backup")
     maintenance().restore(tmp_path / "backup", tmp_path / "restored")
     restored = build(container.settings.model_copy(update={"data_dir": tmp_path / "restored"}))

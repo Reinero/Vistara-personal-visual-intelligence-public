@@ -492,6 +492,10 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
     def people(mode: str="standard", face: str="", after: int = -1, page_version: str = "", group: str = ""):
         return pvi.read("/api/people?" + urlencode(dict(mode=mode, face=face, after=after, page_version=page_version, group=group)))
 
+    @app.get("/api/pvi/people-groups")
+    def people_groups(mode: str = "standard", q: str = "", cursor: str = "", selected: str = ""):
+        return pvi.read("/api/people/groups?" + urlencode(dict(mode=mode, q=q, cursor=cursor, selected=selected)))
+
     @app.get("/api/pvi/people-neighbors")
     def people_neighbors(face: str, limit: int = 32):
         return pvi.read("/api/people/neighbors?" + urlencode(dict(face=face, limit=limit)))

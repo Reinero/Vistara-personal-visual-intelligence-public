@@ -1,7 +1,6 @@
 """Appearance groups in the current PVI database; membership is always per observation."""
 
 import json
-from array import array
 from bisect import bisect_right
 from collections import defaultdict
 from uuid import uuid4
@@ -10,6 +9,7 @@ from sqlalchemy import text
 
 from pvi_core.kernel.navigation import film_neighbors, film_window
 from pvi_core.kernel.types import PVIError
+from pvi_core.people.distances import load_square
 
 VISIBLE_FILE_ROWS = """FROM asset_files f JOIN libraries l USING(library_id)
  LEFT JOIN asset_visibility v ON v.asset_id=f.asset_id
@@ -227,21 +227,19 @@ def people_filmstrip(assets, anchor):
 
 class Catalog:
     def __init__(self, tx, *, membership_only=False):
-        columns = "revision,tree,density" if membership_only else "revision,tree,density,distances"
-        row = tx.connection.execute(text(f"SELECT {columns} FROM people_index")).mappings().one()
+        row = tx.connection.execute(text("SELECT revision,tree,density FROM people_index")).mappings().one()
         self.index_rev = row["revision"]
         self.tree = json.loads(row["tree"])
         self.heights = sorted({r[2] for r in self.tree})
         self.density = json.loads(row["density"])
-        self.dist = array("f")
-        if not membership_only:
-            self.dist.frombytes(row["distances"])
         records = tx.connection.execute(
             text(f"SELECT p.id,p.asset_id,p.position,a.format,"
                  f"EXISTS(SELECT 1 {VISIBLE_FILE_ROWS} AND f.asset_id=p.asset_id) AS eligible "
                  "FROM people_faces p JOIN assets a ON a.asset_id=p.asset_id ORDER BY p.position")
         ).all()
         self.ids = [r.id for r in records]
+        if not membership_only:
+            self.dist = load_square(tx, len(self.ids))
         self.pos = {r.id: r.position for r in records}
         self.assets = {r.id: r.asset_id for r in records if r.eligible}
         self.formats = {r.id: r.format for r in records if r.eligible}
@@ -306,8 +304,9 @@ class Catalog:
     def around(self, mode, group, anchor):
         if group:
             selected = next((item for item in self.groups(mode, portraits=False)[0] if item["key"] == group), None)
-            if selected:
-                return people_filmstrip((self.assets[face] for face in selected["items"]), anchor)
+            if selected is None:
+                return film_neighbors([anchor], 0, 1, 0)
+            return people_filmstrip((self.assets[face] for face in selected["items"]), anchor)
         return people_filmstrip(self.assets.values(), anchor)
 
     def recommendations(self, ident):

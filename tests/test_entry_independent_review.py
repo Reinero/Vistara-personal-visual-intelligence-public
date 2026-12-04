@@ -179,7 +179,7 @@ def test_backup_failure_never_migrates_or_remembers_an_old_library(tmp_path, mon
     entry = service.select(config)
     monkeypatch.setattr(
         bootstrap.maintenance(),
-        "backup",
+        "backup_for_upgrade",
         lambda *a, **k: (_ for _ in ()).throw(PVIError("SYNTHETIC_BACKUP_FAILURE", "failed", 409)),
     )
     with pytest.raises(PVIError):

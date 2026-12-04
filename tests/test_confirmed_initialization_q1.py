@@ -271,7 +271,7 @@ def test_ai18_queued_backup_resumes_without_model(fresh, tmp_path):
         restored.store.engine.dispose()
 
 
-def test_ai14_stopping_worker_keeps_frozen_input_and_can_reprepare(fresh):
+def test_ai14_stopping_worker_keeps_frozen_input_and_can_resume(fresh):
     from threading import Event
 
     c, api = fresh
@@ -283,11 +283,11 @@ def test_ai14_stopping_worker_keeps_frozen_input_and_can_reprepare(fresh):
     stop.set()
     c.source_sets.run(job, stop)
     state = read(api, v["build_id"])
-    assert not state["current"] and state["build"]["state"] == "CANCELLED"
+    assert not state["current"] and state["build"]["state"] == "QUEUED"
     with c.store.read() as tx:
         assert c.source_sets.pub.build(tx, v["build_id"])["input_json"] == old
-    new = submit(api, body(api))
-    assert new["build_id"] != v["build_id"]
+    run_worker(c, once=True)
+    assert read(api, v["build_id"])["build"]["is_current"]
 
 
 def test_ai19_old_empty_body_still_builds_v1_and_unrelated_build_is_not_init(fresh):

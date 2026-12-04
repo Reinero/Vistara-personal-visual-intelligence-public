@@ -18,6 +18,7 @@ from pvi_core.kernel.types import PVIError
 from pvi_core.people.ann import ARTIFACT as PEOPLE_ANN_ARTIFACT
 from pvi_core.people.ann import ROOT as PEOPLE_ANN_ROOT
 from pvi_core.people.ann import artifact_paths as people_ann_artifact_paths
+from pvi_core.people.distances import validate_distance_backup
 from pvi_core.platform.adapters.mixed_album_backup import requires_mixed_album_reader
 from pvi_core.platform.file_safety import directory_guard, has_link
 from pvi_core.taxonomy import source_storage as source_checkpoints
@@ -309,6 +310,7 @@ def _validate_source_revision_triggers(db, triggers):
 DATABASE_VALIDATORS = {
     "source_publication": _validate_source_chunks,
     "people_file_move": validate_move_backup,
+    "people_distances": validate_distance_backup,
     "correction_ledger": _validate_corrections,
     "read_integrity": _validate_read_integrity,
 }
@@ -1443,6 +1445,7 @@ def inspect_backup(source: Path):
         "0043_digikam_import",
         "0044_digikam_ratings",
         "0045_digikam_comments",
+        "0046_people_distance_rows",
     }:
         raise PVIError("BACKUP_INCOMPATIBLE", "Unsupported backup schema", 409)
     _verify_backup_files(source, manifest["files"], manifest["format_version"])

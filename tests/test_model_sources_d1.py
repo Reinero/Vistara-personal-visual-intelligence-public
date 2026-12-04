@@ -99,12 +99,21 @@ def snapshot(store, legacy_only=True):
             assert result.pop("tag_source_progress_parts", []) == []
             assert result.pop("tag_user_aliases", []) == []
             assert result.pop("collection_lifecycle", []) == []
+            for table in ("digikam_catalog_files", "digikam_collections", "digikam_import_assets",
+                          "digikam_import_comments", "digikam_import_ratings", "digikam_import_sources",
+                          "digikam_import_tags"):
+                assert result.pop(table, []) == []
+            # These tables and counters are derived by later migrations.
+            result.pop("catalog_home_count", None)
+            result.pop("sidebar_visible_assets", None)
+            for row in result["job_items"]:
+                assert row.pop("details_json", None) is None
             for table in ("people_faces", "people_scans", "people_edits", "people_imports"):
                 assert result.pop(table, []) == []
-            assert result.pop(
-                "people_index",
-                [{"singleton": 1, "revision": 0, "distances": b"", "tree": "[]", "density": "[]"}],
-            ) == [{"singleton": 1, "revision": 0, "distances": b"", "tree": "[]", "density": "[]"}]
+            empty_people_index = [{"singleton": 1, "revision": 0, "distances": b"", "tree": "[]", "density": "[]"}]
+            assert result.pop("people_index", empty_people_index) == empty_people_index
+            assert result.pop("people_distance_base", empty_people_index) == empty_people_index
+            assert result.pop("people_distance_rows", []) == []
             for table in ("assets", "libraries"):
                 for row in result[table]:
                     assert row.pop("retired_at", None) is None
@@ -116,7 +125,7 @@ def snapshot(store, legacy_only=True):
             result["revisions"] = [
                 r
                 for r in result["revisions"]
-                if r["name"] not in {"source_registry", "asset_user", "tag_aliases"}
+                if r["name"] not in {"source_registry", "asset_user", "tag_aliases", "sidebar_visible"}
             ]
             for row in result["tag_correction_events"]:
                 for column in (

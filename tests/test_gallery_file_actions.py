@@ -5,9 +5,9 @@ import os
 import pytest
 from test_local_browse import browse, setup
 
+from pvi_core.assets.adapters.file_mutations import checked_rename, identity
 from pvi_core.kernel.types import PVIError
 from services.api.folder_rename import recover_interrupted_folder_rename
-from services.api.gallery_files import checked_rename, identity
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows handle rename")

@@ -13,12 +13,12 @@ from pathlib import Path
 import psutil
 from sqlalchemy import bindparam, text
 
-from pvi_core.assets.adapters.scope_files import change_time_ns
 from pvi_core.bootstrap.container import image_files
 from pvi_core.kernel.types import PVIError
 from pvi_core.people.ann import active_pointer, delta_watermark
-from pvi_core.people.capacity import VECTOR_BYTES, check_exact_index, check_staging
+from pvi_core.people.capacity import VECTOR_BYTES, check_exact_index
 from pvi_core.people.catalog import VISIBLE
+from pvi_core.people.distances import layout, observation_layout
 from pvi_core.platform.file_safety import directory_guard, has_link
 from pvi_core.platform.process_owner import WindowsOwner
 
@@ -46,15 +46,6 @@ def exact_budget(tx, path, old_count, count):
         available_ram=psutil.virtual_memory().available,
         free_disk=shutil.disk_usage(path).free,
     )
-
-
-def stage_exact_distances(tx, destination):
-    rowid, size = tx.connection.execute(text("SELECT rowid,length(distances) FROM people_index")).one()
-    with destination.open("wb") as output:
-        if size:
-            db = tx.connection.connection.driver_connection
-            with db.blobopen("people_index", "distances", rowid, readonly=True) as distances:
-                shutil.copyfileobj(distances, output, length=1024**2)
 
 
 def people_command(interpreter, folder, phase):
@@ -107,22 +98,29 @@ def run_model(c, cfg, folder, phase, jid, token, counts, stopping):
             while proc.poll() is None:
                 if stopping.is_set():
                     break
-                with c.store.write() as tx:
-                    if c.jobs.guard(tx, jid, token)["cancel_requested"]:
+                with c.store.read() as tx:
+                    if c.jobs.cancellation_requested(tx, jid, token):
                         break
-                    previous = counts["scanned"]
-                    while (folder / f"progress-{counts['scanned'] + 1}").exists():
-                        counts["scanned"] += 1
-                        cumulative = (folder / f"progress-{counts['scanned']}").read_text()
-                        fields = cumulative.split()
-                        if fields and all(field.isdecimal() for field in fields):
-                            counts["faces"] = int(fields[0])
-                            if len(fields) == 2:
-                                counts["resumed_detected"] = int(fields[1])
-                                counts["inferred_this_run"] = counts["scanned"] - int(fields[1])
-                                if counts["inferred_this_run"] and counts.get("stage") == "PEOPLE_RESUME_DETECT":
-                                    counts["stage"] = "PEOPLE_DETECT"
-                    if counts["scanned"] != previous:
+                previous = counts["scanned"]
+                while (folder / f"progress-{counts['scanned'] + 1}").exists():
+                    counts["scanned"] += 1
+                    cumulative = (folder / f"progress-{counts['scanned']}").read_text()
+                    fields = cumulative.split()
+                    if fields and all(field.isdecimal() for field in fields):
+                        counts["faces"] = int(fields[0])
+                        if len(fields) >= 2:
+                            counts["resumed_detected"] = int(fields[1])
+                            counts["inferred_this_run"] = counts["scanned"] - int(fields[1])
+                            if len(fields) >= 5:
+                                counts["read_this_run"] = int(fields[2])
+                                counts["read_bytes_this_run"] = int(fields[3])
+                                counts["peak_input_staging_bytes"] = int(fields[4])
+                            if len(fields) >= 6:
+                                counts["resumed_prepared"] = int(fields[5])
+                            if counts["inferred_this_run"] and counts.get("stage") == "PEOPLE_RESUME_DETECT":
+                                counts["stage"] = "PEOPLE_DETECT"
+                if counts["scanned"] != previous:
+                    with c.store.write() as tx:
                         c.jobs.checkpoint(tx, jid, token, counts)
                 stopping.wait(0.35)
         finally:
@@ -259,8 +257,8 @@ def run(c, job, stopping):
         if not set(selected) <= visible_selection(tx, selected, selection_progress):
             raise PVIError("SOURCE_CHANGED", "所选资产已变化，请重新选择。", 409)
         fresh = [k for k in selected if k not in seen]
-    counts.update(selected=len(selected), reused=len(selected) - len(fresh), scanned=0, faces=0, prepared=0, prepared_bytes=0)
-    publish_stage("PEOPLE_RESUME" if validating_resume else "PEOPLE_PREPARE")
+    counts.update(selected=len(selected), reused=len(selected) - len(fresh), scanned=0, faces=0)
+    publish_stage("PEOPLE_SOURCE")
 
     def finish(tx):
         c.jobs.checkpoint(tx, jid, token, counts)
@@ -274,11 +272,11 @@ def run(c, job, stopping):
     files = image_files(c.settings)
     with workspace(c, jid, stopping) as folder:
         with c.store.read() as tx:
-            index = tx.connection.execute(
-                text("SELECT revision,length(distances) AS size FROM people_index")
-            ).one()
-            old_count = tx.connection.execute(text("SELECT COALESCE(max(position)+1,0) FROM people_faces")).scalar_one()
-            bounded = index.size != 4 * old_count**2
+            index = tx.connection.execute(text("SELECT revision FROM people_index")).one()
+            table, base, extent = layout(tx)
+            observed, count = observation_layout(tx.connection.connection.driver_connection)
+            old_count = max(extent, observed)
+            bounded = extent != observed or count != extent
             pointer = active_pointer(tx) if bounded else None
             if bounded and pointer is None:
                 raise PVIError("PEOPLE_INDEX_INVALID", "人物索引矩阵与观测数不一致。", 409)
@@ -288,91 +286,30 @@ def run(c, job, stopping):
                 delta_watermark(tx, pointer)
             else:
                 exact_budget(tx, folder, old_count, old_count)
-        hashes = {}
-        next_cancel_check = 0.0
-
-        def record_preparation():
-            nonlocal next_cancel_check
-            now = time.monotonic()
-            if now >= next_cancel_check:
-                next_cancel_check = now + 0.75
-                with c.store.write() as tx:
-                    c.jobs.checkpoint(tx, jid, token, counts)
-                    if c.jobs.guard(tx, jid, token)["cancel_requested"]:
-                        raise PVIError("TASK_CANCELLED", "人物扫描已取消", 409)
-
-        def staging_guard():
-            if getattr(stopping, "stopping", stopping).is_set():
-                raise PVIError("TASK_CANCELLED", "人物扫描暂存已停止", 409)
-            counts["file_bytes"] = staged.tell()
-            record_preparation()
-
-        for asset in fresh:
-            if stopping.is_set():
-                with c.store.write() as tx:
-                    c.jobs.checkpoint(tx, jid, token, counts)
-                return
-            with c.store.read() as tx:
-                detail = c.assets.detail(tx, asset)
-                available = [f for f in detail["files"] if f["enabled"] and f["status"] == "AVAILABLE"]
-                if detail["hidden"] or not available:
-                    raise PVIError("SOURCE_CHANGED", "图片已不可用", 409)
-                src = available[0]
-                lib = c.scopes.library(tx, src["library_id"])
-            path = Path(src["normalized_path"])
-            target = folder / asset
-            marker = folder / (asset + ".source")
-            def signature():
-                info = path.stat()
-                return [str(path), detail["sha256"], info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, change_time_ns(path, info)]
-            stamp = signature()
-            if marker.is_file() and target.is_file():
-                saved = json.loads(marker.read_text())
-                info = target.stat()
-                if (stamp[-1] is not None and saved == [stamp, info.st_ino, info.st_size, info.st_mtime_ns,
-                                                        change_time_ns(target, info)] and info.st_size == src["size"]):
-                    hashes[asset] = detail["sha256"]
-                    counts["prepared"] += 1
-                    counts["prepared_bytes"] += src["size"]
-                    counts["resumed_prepared"] = counts.get("resumed_prepared", 0) + 1
-                    try:
-                        record_preparation()
-                    except PVIError as exc:
-                        if exc.code != "TASK_CANCELLED":
-                            raise
-                        with c.store.write() as tx:
-                            c.jobs.finish(tx, jid, token, "CANCELLED")
-                        return
-                    continue
-            check_staging(folder, src["size"])
-            try:
-                part = folder / "preparing.tmp"
-                with part.open("wb") as staged:
-                    _, hashes[asset] = files.stream_source(
-                        path, Path(lib["root"]),
-                        min(files.source_limit("people"), src["size"]), expected=detail["sha256"], output=staged,
-                        guard=staging_guard,
-                    )
-                if stamp != signature():
-                    raise PVIError("SOURCE_CHANGED", "图片在准备期间变化", 409)
-                part.replace(target)
-                info = target.stat()
-                receipt = folder / "source.tmp"
-                receipt.write_text(json.dumps([stamp, info.st_ino, info.st_size, info.st_mtime_ns, change_time_ns(target, info)]))
-                receipt.replace(marker)
-                counts["prepared"] += 1
-                counts["prepared_bytes"] += src["size"]
-                counts["read_this_run"] = counts.get("read_this_run", 0) + 1
-                if counts["stage"] == "PEOPLE_RESUME" and counts["prepared"] >= counts.get("previous_prepared", 0):
-                    counts["stage"] = "PEOPLE_PREPARE"
-            except PVIError as exc:
-                if exc.code != "TASK_CANCELLED":
-                    raise
-                if not stopping.is_set():
-                    with c.store.write() as tx:
-                        c.jobs.finish(tx, jid, token, "CANCELLED")
-                return
-        request = dict(cfg, assets=fresh, source_hashes=hashes)
+        # Freeze source bindings in one indexed query. Raw bytes are read by the
+        # model consumer only when a detection receipt cannot be reused.
+        with c.store.read() as tx:
+            bindings = tx.connection.execute(text("""
+                WITH candidates AS (
+                    SELECT a.asset_id,a.sha256,f.normalized_path,f.size,l.root,
+                           row_number() OVER(PARTITION BY a.asset_id ORDER BY f.normalized_path,f.file_id) AS choice
+                    FROM json_each(:ids) wanted CROSS JOIN asset_files f ON f.asset_id=wanted.value
+                    JOIN assets a USING(asset_id) JOIN libraries l USING(library_id)
+                    LEFT JOIN asset_visibility v ON v.asset_id=a.asset_id
+                    WHERE a.retired_at IS NULL AND l.enabled=1 AND l.retired_at IS NULL
+                      AND f.status='AVAILABLE' AND COALESCE(v.hidden,0)=0
+                ) SELECT asset_id,sha256,normalized_path,size,root FROM candidates WHERE choice=1
+            """), {"ids": json.dumps(fresh)}).mappings()
+            sources = {row["asset_id"]: dict(row) for row in bindings}
+            maximum = files.source_limit("people")
+        if len(sources) != len(fresh):
+            raise PVIError("SOURCE_CHANGED", "图片已不可用", 409)
+        if stopping.is_set():
+            return
+        request = dict(cfg, assets=fresh, sources=sources, max_source_bytes=maximum,
+                       database=c.store.path.as_uri(), distance_table=table, distance_base=base,
+                       distance_extent=extent, distance_revision=index.revision,
+                       source_hashes={aid: source["sha256"] for aid, source in sources.items()})
         if job.get("parallel_people"):
             request["share_model_decodes"] = True
         (folder / "request.json").write_text(json.dumps(request), encoding="utf8")
@@ -386,6 +323,8 @@ def run(c, job, stopping):
             stats = json.loads(stats_file.read_text())
             counts.update(scanned=stats["completed"], faces=stats["faces"],
                           resumed_detected=stats["resumed_detected"], inferred_this_run=stats["inferred_this_run"])
+            for field in ("read_this_run", "read_bytes_this_run", "peak_input_staging_bytes", "resumed_prepared"):
+                counts[field] = stats.get(field, 0)
             with c.store.write() as tx:
                 c.jobs.checkpoint(tx, jid, token, counts)
         if not model_succeeded(c, jid, token, stopping, returncode):
@@ -404,7 +343,6 @@ def run(c, job, stopping):
                 if revision != index.revision:
                     raise PVIError("GENERATION_CHANGED", "扫描水位已变化，请重试", 409)
                 exact_budget(tx, folder, old_count, old_count + len(faces))
-                stage_exact_distances(tx, folder / "old.dist")
                 with (folder / "old.vec").open("wb") as out:
                     for vec in tx.connection.execute(
                         text("SELECT feature FROM people_faces ORDER BY position")
@@ -415,7 +353,8 @@ def run(c, job, stopping):
             returncode = run_model(c, cfg, folder, "cluster", jid, token, counts, cluster_stop)
             if not model_succeeded(c, jid, token, cluster_stop, returncode):
                 return
-            if (folder / "new.dist").stat().st_size != 4 * (old_count + len(faces)) ** 2:
+            expected_bytes = 4 * len(faces) * (2 * old_count + len(faces) + 1) // 2
+            if (folder / "new.rows").stat().st_size != expected_bytes:
                 raise PVIError("PEOPLE_INDEX_INVALID", "新人物距离与观测数不一致。", 409)
         publish_stage("PEOPLE_COMMIT")
         with c.store.write() as tx:
@@ -452,13 +391,13 @@ def run(c, job, stopping):
                 tx.connection.execute(text("UPDATE people_index SET revision=revision+1"))
             elif faces:
                 result = json.loads((folder / "result.json").read_text("utf8"))
+                with (folder / "new.rows").open("rb") as rows:
+                    for position in range(old_count, old_count + len(faces)):
+                        tx.connection.exec_driver_sql("INSERT INTO people_distance_rows VALUES(?,?)",
+                                                      (position, rows.read(4 * (position + 1))))
                 tx.connection.execute(
-                    text("UPDATE people_index SET revision=revision+1,distances=:d,tree=:t,density=:h"),
-                    dict(
-                        d=(folder / "new.dist").read_bytes(),
-                        t=json.dumps(result["tree"]),
-                        h=json.dumps(result["density"]),
-                    ),
+                    text("UPDATE people_index SET revision=revision+1,tree=:t,density=:h"),
+                    dict(t=json.dumps(result["tree"]), h=json.dumps(result["density"])),
                 )
             counts.update(scanned=len(fresh), faces=len(faces))
             for key in ("previous_prepared", "previous_scanned", "previous_faces"):

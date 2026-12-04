@@ -43,3 +43,24 @@ def test_interactive_claim_with_aging_and_fifo_setting(container, monkeypatch):
     claim(recent)
     claim(backfill)
     claim(last_interactive)
+
+
+def test_narrow_poll_validates_current_lease_and_cancellation(container):
+    import pytest
+
+    from pvi_core.kernel.types import PVIError
+
+    with container.store.write() as tx:
+        queued = container.jobs.submit_people(tx, {"assets": []})
+    job = container.jobs.claim("fixture")
+    jid, token = job["job_id"], job["lease_token"]
+    assert jid == queued["job_id"]
+    with container.store.read() as tx:
+        assert not container.jobs.cancellation_requested(tx, jid, token)
+        with pytest.raises(PVIError, match="lease") as lost:
+            container.jobs.cancellation_requested(tx, jid, "old-token")
+        assert lost.value.code == "LEASE_LOST"
+    with container.store.write() as tx:
+        container.jobs.cancel(tx, jid)
+    with container.store.read() as tx:
+        assert container.jobs.cancellation_requested(tx, jid, token)

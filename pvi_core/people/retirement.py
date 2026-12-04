@@ -10,6 +10,7 @@ from sqlalchemy import bindparam, text
 from pvi_core.kernel.types import PVIError
 from pvi_core.people.ann import active_pointer
 from pvi_core.people.catalog import current, restrict_state
+from pvi_core.people.distances import layout, load_square, observation_layout, replace_square
 
 
 def cluster_python():
@@ -21,16 +22,14 @@ def cluster_python():
 
 def remove_observations(tx, assets):
     c = tx.connection
-    extent = c.execute(text("SELECT COALESCE(max(position)+1,0) FROM people_faces")).scalar_one()
-    matrix_bytes = c.execute(text("SELECT length(distances) FROM people_index")).scalar_one()
-    if matrix_bytes != 4 * extent**2 and active_pointer(tx) is not None:
+    observed, count = observation_layout(c.connection.driver_connection)
+    if not layout(tx)[2] == observed == count and active_pointer(tx) is not None:
         _remove_indexed_observations(tx, assets)
         return
     rows = c.execute(text("SELECT position,id,asset_id FROM people_faces ORDER BY position")).all()
     keep = [r for r in rows if r.asset_id not in assets]
     if len(keep) != len(rows):
-        source = array("f")
-        source.frombytes(c.execute(text("SELECT distances FROM people_index")).scalar_one())
+        source = load_square(tx, len(rows))
         if len(source) != len(rows) ** 2 or any(r.position != i for i, r in enumerate(rows)):
             raise PVIError("PEOPLE_INDEX_INVALID", "人物全库索引需要修复，无法安全移除。", 409)
         distances = array("f", (source[a.position * len(rows) + b.position] for a in keep for b in keep))
@@ -61,9 +60,10 @@ def remove_observations(tx, assets):
                 c.execute(
                     text("UPDATE people_faces SET position=:p WHERE id=:id"), {"p": position, "id": row.id}
                 )
+        replace_square(tx, distances, len(keep))
         c.execute(
-            text("UPDATE people_index SET revision=revision+1,distances=:d,tree=:t,density=:h"),
-            {"d": distances.tobytes(), "t": json.dumps(tree), "h": json.dumps(density)},
+            text("UPDATE people_index SET revision=revision+1,tree=:t,density=:h"),
+            {"t": json.dumps(tree), "h": json.dumps(density)},
         )
         rev, state, previous = current(tx)
         clean = restrict_state(state, {r.id for r in keep})

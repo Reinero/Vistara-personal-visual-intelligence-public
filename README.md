@@ -7,7 +7,7 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机用 WD SwinV2 和 PixAI 预测标签，按动漫人脸聚类整理角色插画。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.15"><strong>⬇ 下载 0.2.15 Early Access · Windows 11 x64</strong></a>
+  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.16"><strong>⬇ 下载 0.2.16 Early Access · Windows 11 x64</strong></a>
 </p>
 
 ## 快速上手
@@ -30,7 +30,13 @@
 
 合集在后台运行时自动同步目录变化。系统日志显示后台任务、索引状态和清理结果，支持筛选及导出已加载的结果。GIF 可在详情和全屏播放。
 
-### 0.2.15 的合集与整理更新
+### 0.2.16 的人物索引与图库更新
+
+升级前请保留可恢复的图库备份。首次升级到 0046 会保留已有的人物距离方阵，后续精确扫描追加距离行。返回 0045 需要恢复升级前的备份。
+
+备份与恢复会检查人物距离数据的类型、长度和覆盖范围。图库返回时可定位回退图片，人物分组加载下一页失败后可保留已加载内容并重试。
+
+### 合集与整理
 
 已有 digiKam 图库时，可以在 **合集** 预览目录映射，把配置导入选定的 PVI 合集。已核实且未变化的图片直接关联，新增、变化或身份存疑的文件再定向核验。标签预测和人脸扫描仍可按合集分别开启。
 

@@ -255,6 +255,7 @@ def test_missing_cleanup_rechecks_originals_preserves_shared_and_logs_reclaimed_
     (other / shared.name).write_bytes(shared.read_bytes())
     library = register(client, container, source, "missing-target")
     register(client, container, other, "missing-other")
+    run_worker(container, once=True)
     with container.store.read() as tx:
         db = tx.connection
         rows = {Path(p).name: (asset, sha, ref) for p, asset, sha, ref in db.execute(text("""
@@ -316,6 +317,7 @@ def test_missing_cleanup_rechecks_originals_preserves_shared_and_logs_reclaimed_
 
 def test_missing_cleanup_retries_locked_cache_without_double_counting(container, client, source, monkeypatch):
     library = register(client, container, source, "locked-missing")
+    run_worker(container, once=True)
     with container.store.read() as tx:
         ref = tx.connection.execute(text("SELECT thumbnail_ref FROM assets")).scalar_one()
     thumb = container.settings.data_dir / "thumbnails" / ref
@@ -353,6 +355,7 @@ def test_all_collection_cleanup_deduplicates_shared_assets(container, client, so
     second.write_bytes(raw)
     library = register(client, container, source, "bulk-a")
     register(client, container, copy, "bulk-b")
+    run_worker(container, once=True)
     with container.store.write() as tx:
         asset, sha = tx.connection.execute(text("SELECT asset_id,sha256 FROM assets")).one()
         tx.connection.execute(text("INSERT INTO people_scans VALUES(:a,'fixture')"), {"a": asset})

@@ -356,8 +356,21 @@ def relocate_data(settings, profile, destination):
                     else:
                         before = entry.stat()
                         require(entry.is_file() and before.st_nlink == 1, "MAINTENANCE_UNSAFE_PATH")
-                        digest = _digest(entry, before)
-                        shutil.copy2(entry, clone)
+                        hasher = hashlib.sha256()
+                        with entry.open("rb") as raw, clone.open("xb") as output:
+                            opened = os.fstat(raw.fileno())
+                            require((opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) ==
+                                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns),
+                                    "MAINTENANCE_COPY_MISMATCH", "复制期间源文件身份变化。")
+                            while chunk := raw.read(1024 * 1024):
+                                output.write(chunk)
+                                hasher.update(chunk)
+                        after = entry.stat()
+                        require((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) ==
+                                (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns),
+                                "MAINTENANCE_COPY_MISMATCH", "复制期间源文件变化。")
+                        shutil.copystat(entry, clone)
+                        digest = hasher.hexdigest()
                         require(_digest(clone, clone.stat()) == digest,
                                 "MAINTENANCE_COPY_MISMATCH", "复制校验失败，原图库配置已保留。")
                 copy(source, temporary, top=True)

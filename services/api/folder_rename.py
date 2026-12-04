@@ -9,9 +9,9 @@ from pathlib import Path
 from filelock import FileLock
 from sqlalchemy import text
 
+from pvi_core.assets.adapters.file_mutations import identity, rename_handle
 from pvi_core.kernel.tag_types import require
 from pvi_core.platform.file_safety import directory_guard, has_link
-from services.api.gallery_files import identity, rename_handle
 
 
 def folder_identity(path):

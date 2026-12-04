@@ -11,11 +11,11 @@ from pathlib import Path
 from filelock import FileLock, Timeout
 from sqlalchemy import text
 
+from pvi_core.assets.adapters.file_mutations import checked_file, identity, rename_handle
 from pvi_core.kernel.people_move_reservation import KEY, ROOTS_KEY, move_record, pending_move
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.file_safety import directory_guard, has_link
-from services.api.gallery_files import checked_file, identity, rename_handle
 
 logger = logging.getLogger(__name__)
 

@@ -1085,7 +1085,7 @@ def test_scan_request_cancel_during_preflight_and_restart_during_discovery(dual,
     stopping = Event()
     monkeypatch.setattr(c.ingest_tagging, "preflight", lambda _, *, stopping: stopping.set())
     c.ingest_tagging.run_scan_request(job, stopping)
-    assert api.get("/api/jobs/"+job["job_id"]).json()["state"] == "RUNNING"
+    assert api.get("/api/jobs/"+job["job_id"]).json()["state"] == "QUEUED"
     c.store.begin_epoch()
     monkeypatch.undo()
     run_worker(c, once=True)

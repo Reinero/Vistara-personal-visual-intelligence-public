@@ -1241,6 +1241,9 @@ def test_source_page_upgrade_keeps_old_backup_and_guards_shared_backup(dual, mon
         cfg = Config()
         cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "migrations"))
         cfg.attributes["connection"] = tx.connection
+        from execution_recipe_fixtures import restore_empty_people_0045
+
+        restore_empty_people_0045(cfg, tx.connection)
         command.downgrade(cfg, "0037_source_build_checkpoints")
         expected = [tuple(row)[:2] for row in c.source_sets.pub.repo.source_input_pages(tx, old)]
         assert expected and any(isinstance(row[1], bytes) for row in expected) == (old_format == 10)

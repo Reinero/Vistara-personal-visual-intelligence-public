@@ -102,6 +102,7 @@ STAGES = {
     "DIGIKAM_METADATA": "核对标签、评分和说明",
     "PEOPLE_RESUME_SELECT": "接续任务，核对所选图片", "PEOPLE_RESUME": "正在核验原图断点",
     "PEOPLE_RESUME_DETECT": "正在核验检测断点",
+    "PEOPLE_SOURCE": "核对原图位置和检测断点",
     "PEOPLE_SELECT": "核对所选图片", "PEOPLE_PREPARE": "校验并准备原图",
     "PEOPLE_DETECT": "检测人脸并提取特征", "PEOPLE_CLUSTER": "计算人物聚类",
     "PEOPLE_COMMIT": "写入人物结果",
@@ -130,6 +131,7 @@ COUNTS = (
     ("previous_prepared", "续跑前已准备"), ("previous_scanned", "续跑前已检测"),
     ("resumed_prepared", "本轮复用原图"), ("resumed_detected", "本轮复用检测"),
     ("read_this_run", "本轮实读原图"), ("inferred_this_run", "本轮实际推理"),
+    ("read_bytes_this_run", "本轮实读字节"), ("peak_input_staging_bytes", "本轮原图暂存峰值字节"),
     ("prepared", "已准备"), ("prepared_bytes", "已准备字节"), ("file_bytes", "当前文件已读字节"), ("scanned", "已检测"), ("selected", "已选择"),
     ("discovered", "已发现"), ("succeeded", "成功"), ("failed", "失败"), ("reused", "复用"),
     ("skipped", "跳过"), ("new", "新增"), ("faces", "人脸"), ("chunks", "已整理批次"),
@@ -373,6 +375,8 @@ def register_system_logs(app, container, mutate):
                 }
                 if (asset_count := pending_asset_count(tx, pending)) is not None:
                     pending_index["assets"] = asset_count
+        people_scan = next((row for row in rows if row["live_state"] == "RUNNING"
+                            and row["kind"] == "people.scan"), None)
         items = [{
             "id": row["job_id"], "action": row["kind"],
             "title": ("清理标签后的索引更新" if row["cleanup_index"] else
@@ -381,7 +385,10 @@ def register_system_logs(app, container, mutate):
             "status": STATES[row["live_state"]], "collection": row["collection"], "model": row["model"],
             "created_at": row["created_at"], "updated_at": row["updated_at"],
             "next_ready": row["job_id"] == next_ready,
-            "queue_reason": ({-1: "自动发布优先，让已保存的标签尽快可搜",
+            "queue_reason": ("人物扫描正在运行，入库将在后台执行通道空出后领取"
+                             if people_scan is not None and row["live_state"] == "QUEUED"
+                             and row["kind"] in {"workflows.scoped_ingest", "workflows.library_ingest"}
+                             else {-1: "自动发布优先，让已保存的标签尽快可搜",
                               1: "匹配已有缩略图后再压缩本地缓存", 2: "缩略图压缩在其他就绪任务之后执行"}
                              .get(row["priority"]) if row["live_state"] == "QUEUED" else None),
             **_work_summary(row["kind"], row["live_state"], _checkpoint(row["checkpoint_json"]),

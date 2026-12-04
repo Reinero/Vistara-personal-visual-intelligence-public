@@ -209,7 +209,7 @@ def test_f10_real_schema23_restore_upgrade_preserves_org_receipts_then_both_owne
             )
         ]
         for table in tables:
-            where = " WHERE name != 'tag_aliases'" if table == "revisions" else ""
+            where = " WHERE name NOT IN ('tag_aliases','sidebar_visible')" if table == "revisions" else ""
             columns = ",".join(row[1] for row in dst.execute("PRAGMA table_info(" + table + ")"))
             rows = src.execute("SELECT " + columns + " FROM " + table + where).fetchall()
             if rows:

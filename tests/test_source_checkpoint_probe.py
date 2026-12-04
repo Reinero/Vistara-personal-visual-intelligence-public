@@ -1,3 +1,5 @@
+from pathlib import Path
+
 # ruff: noqa: F811
 """Exercise the production row writer through interrupted publication and restore."""
 
@@ -106,6 +108,8 @@ def test_damaged_row_checkpoint_is_not_a_shorter_prefix(dual, damage):
 def test_rollback_export_failure_leaves_verified_copy_at_new_schema(dual, tmp_path, monkeypatch):
     import sqlite3
 
+    from alembic.config import Config
+    from execution_recipe_fixtures import restore_empty_people_0045
     from test_source_sets_d2 import activate, predict
 
     from pvi_core.platform.adapters.maintenance import backup
@@ -117,6 +121,11 @@ def test_rollback_export_failure_leaves_verified_copy_at_new_schema(dual, tmp_pa
     activate(dual)
     with c.store.write() as tx:
         request = c.source_sets.queue(tx, c.source_sets.freeze(tx, sid))
+        cfg = Config()
+        cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "migrations"))
+        cfg.attributes["connection"] = tx.connection
+        restore_empty_people_0045(cfg, tx.connection)
+        exporter.command.downgrade(cfg, REVISION)
     archive = tmp_path / "backup"
     backup(c.store, c.settings.data_dir, archive)
     downgrade = exporter.command.downgrade

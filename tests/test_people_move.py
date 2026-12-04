@@ -8,7 +8,7 @@ from PIL import Image
 from sqlalchemy import text
 
 from pvi_core.kernel.types import PVIError
-from services.api import people_move
+from services.api import local_file_moves
 from services.worker.main import run_worker
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows verified file rename")
@@ -52,22 +52,22 @@ def test_named_group_moves_verified_assets_and_rolls_back(container, client, sou
     assert preview.status_code == 200, preview.text
     assert preview.json()["moves"] == 2 and not (source / "整理").exists()
     confirm = selection | {"preview": preview.json()["preview"]}
-    real = people_move.checked_rename
+    real = local_file_moves.rename_verified
     attempts = 0
 
-    def fail_second(old, new, identity, digest):
+    def fail_second(api, handle, new, identity):
         nonlocal attempts
         if new.parent.name == "整理":
             attempts += 1
         if new.parent.name == "整理" and attempts == 2:
             raise PVIError("INJECTED_RENAME_FAILURE", "rollback fixture", 409)
-        real(old, new, identity, digest)
+        real(api, handle, new, identity)
 
     def commit(body, key):
         return client.post(base + "/confirm", json=body, headers={"Idempotency-Key": key})
 
     with monkeypatch.context() as patch:
-        patch.setattr("services.api.people_move.checked_rename", fail_second)
+        patch.setattr("services.api.local_file_moves.rename_verified", fail_second)
         assert commit(confirm, "group").json()["error"]["code"] == "INJECTED_RENAME_FAILURE"
     assert (source / "blue.png").exists() and (source / "red.png").exists()
     target = source / "整理"
@@ -93,7 +93,10 @@ def test_named_group_moves_verified_assets_and_rolls_back(container, client, sou
         ).one()
         assert row.asset_id == files[0].asset_id
         assert row.normalized_path == os.path.normcase(str(target / "blue.png"))
-    assert client.post(base + "/preview", json=selection).status_code == 409
+    refreshed = client.post(base + "/preview", json=selection)
+    assert refreshed.status_code == 200
+    assert refreshed.json()["moves"] == 0
+    assert commit(confirm, "stale-preview").json()["error"]["code"] == "MOVE_PREVIEW_STALE"
     sibling = source.parent / "other-collection"
     sibling.mkdir()
     with container.store.write() as tx:

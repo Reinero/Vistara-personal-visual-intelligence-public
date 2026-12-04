@@ -6,6 +6,8 @@ from contextlib import closing
 
 from sqlalchemy import text
 
+from pvi_core.people.distances import group_portrait, layout, load_square
+
 CACHE_GROUPS = 512
 MAX_CACHED_GROUP_SIZE = 128
 
@@ -14,6 +16,7 @@ class ExactGroupPortraits:
     def __init__(self):
         self.revision = None
         self.recent = OrderedDict()
+        self.matrix = None
 
     def apply(self, tx, catalog, groups):
         # Revision stamps describe persisted matrix data. Group edits, visibility,
@@ -21,6 +24,7 @@ class ExactGroupPortraits:
         if self.revision != catalog.index_rev:
             self.revision = catalog.index_rev
             self.recent.clear()
+            self.matrix = None
 
         missing = []
         for group in groups:
@@ -34,18 +38,28 @@ class ExactGroupPortraits:
         if not missing:
             return
 
-        row = tx.connection.execute(text("SELECT rowid FROM people_index")).scalar_one()
-        width = len(catalog.ids)
-        if sum(len(key) for key, _ in missing if len(key) > 1) >= width // 2 and width > 0:
-            # Dense work can be cheaper as one sequential BLOB read.
-            matrix = array("f")
-            matrix.frombytes(tx.connection.execute(text("SELECT distances FROM people_index")).scalar_one())
+        table, base, width = layout(tx)
+        if self.matrix is not None or width and sum(len(key) for key, _ in missing) >= max(1, width // 2):
+            if self.matrix is not None:
+                matrix = self.matrix
+            elif width == base:
+                matrix = array("f")
+                matrix.frombytes(tx.connection.execute(text(f"SELECT distances FROM {table}")).scalar_one())
+            else:
+                matrix = load_square(tx, width)
+            if len(matrix) * matrix.itemsize <= 320 * 1024**2:
+                self.matrix = matrix
             for key, group in missing:
                 self.decorate(key, group, lambda position: matrix, catalog.pos, stride=width)
             return
+        if width != base:
+            for key, group in missing:
+                rep, values = group_portrait(tx, table, base, key, [catalog.pos[face] for face in key])
+                self.remember(key, group, rep, values)
+            return
 
         raw = tx.connection.connection.driver_connection
-        with closing(raw.blobopen("people_index", "distances", row, readonly=True)) as blob:
+        with closing(raw.blobopen(table, "distances", 1, readonly=True)) as blob:
             def read_row(position):
                 blob.seek(4 * position * width)
                 values = array("f")
@@ -73,6 +87,9 @@ class ExactGroupPortraits:
             if best is None or candidate < best:
                 best, distances = candidate, values
         representative = best[1]
+        self.remember(key, group, representative, distances)
+
+    def remember(self, key, group, representative, distances):
         group.update(rep=representative, distances=list(distances))
         if 1 < len(key) <= MAX_CACHED_GROUP_SIZE:
             self.recent[key] = (representative, distances)

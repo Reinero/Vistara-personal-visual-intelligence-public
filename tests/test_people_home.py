@@ -4,7 +4,7 @@ from array import array
 from sqlalchemy import text
 
 
-def test_people_groups_order_medoid_and_undo(client, container):
+def test_people_groups_order_medoid_and_undo(client, container, monkeypatch):
     ids = ["00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"]
     faces = [ids[0] + "-1", ids[0] + "-2", ids[1] + "-1"]
     with container.store.write() as tx:
@@ -52,6 +52,18 @@ def test_people_groups_order_medoid_and_undo(client, container):
     group = first["groups"][0]
     actual = dict(zip(group["items"], group["distances"], strict=True))
     assert actual[faces[1]] == 0 < actual[faces[0]] < actual[faces[2]]
+    endpoint = "/api/people/groups"
+    params = {"mode": "step-0", "limit": 1}
+    response = client.get(endpoint, params=params)
+    assert response.status_code == 200, response.text
+    page = response.json()
+    expected = view("step-0")["groups"]
+    assert page["groups"] == [dict(key=expected[0]["key"], name=expected[0]["name"],
+                                   rep=expected[0]["items"][0], count=len(expected[0]["items"]))]
+    cursor = page["next_cursor"]
+    assert client.get(endpoint, params=params | {"cursor": cursor}).json()["groups"][0]["key"] == expected[1]["key"]
+    assert client.get(endpoint, params=params | {"cursor": cursor, "q": "候选组"}).status_code == 409
+    assert not client.get(endpoint, params=params | {"q": "无此分组"}).json()["groups"]
     fine = view("step-1")
     data = dict(
         version=fine["version"],
@@ -61,6 +73,9 @@ def test_people_groups_order_medoid_and_undo(client, container):
         mode="step-1",
     )
     assert edit(data, "name").status_code == 200
+    assert client.get(endpoint, params=params | {"cursor": cursor}).status_code == 409
+    results = client.get(endpoint, params={"q": "练"}).json()
+    assert len(results["groups"]) == 1 and results["groups"][0]["name"] == "演练"
     assert edit(data, "stale").status_code == 409
     saved = view("hdb")
     assert saved["faces"] == first["faces"] and saved["groups"][0]["items"] == faces[:2]
@@ -152,6 +167,24 @@ def test_people_groups_order_medoid_and_undo(client, container):
     assert edit(dict(action="undo", version=view("hdb")["version"]), "undo-photos").status_code == 200
     assert edit(dict(action="undo", version=view("hdb")["version"]), "undo").status_code == 200
     assert all(not g["saved"] for g in view("hdb")["groups"])
+    from services.api import people
+
+    anchor = "00000000-0000-0000-0000-000000000001"
+    path = f"/api/people/around/{anchor}"
+    for indexed in (False, True):
+        if indexed:
+            monkeypatch.setattr(people, "indexed_page_context", lambda tx: (True, "test-index"))
+        whole = client.get(path).json()
+        assert whole["total_count"] == 2
+        expired = client.get(path, params={"group": "removed-group"})
+        assert expired.status_code == 200
+        assert expired.json()["filmstrip"] == [anchor]
+        assert expired.json()["next"] is None
+    assert client.get("/api/people").json()["faces"]
+    expired = client.get("/api/people", params={"group": "removed-group"})
+    assert expired.status_code == 200
+    assert expired.json()["faces"] == []
+    assert expired.json()["next_after"] is None
     with container.store.write() as tx:
         tx.connection.execute(text("UPDATE libraries SET enabled=0"))
     assert view("standard")["faces"] == []

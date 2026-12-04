@@ -16,7 +16,7 @@ from sqlalchemy.exc import OperationalError
 from pvi_core.kernel.time_bounds import iso_utc_nanoseconds
 from pvi_core.kernel.types import PVIError, now, uid
 
-SCHEMA_HEAD = "0045_digikam_comments"
+SCHEMA_HEAD = "0046_people_distance_rows"
 
 
 def file_birth_ns(path):
@@ -147,6 +147,7 @@ class Database:
                 "0042_sidebar_visibility",
                 "0043_digikam_import",
                 "0044_digikam_ratings",
+                "0045_digikam_comments",
             }
         ):
             raise PVIError("SCHEMA_MISMATCH", "Unsupported database revision", 503)

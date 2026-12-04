@@ -3,10 +3,11 @@
 import base64
 import hashlib
 import json
+import sqlite3
 import sys
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from io import BytesIO
 from itertools import islice
 from threading import Lock
@@ -17,8 +18,11 @@ from PIL import Image, ImageOps
 
 from pvi_core.assets.external_decode_cache import model_decode_cache
 from pvi_core.assets.raster import INLINE_SOURCE_BYTES, MODEL_EDGE, DiskRaster, model_source
+from pvi_core.assets.source_io import stream_verified_source
 
+from .capacity import check_staging
 from .ccip import box_detector, deepghs, detector_input, session
+from .distances import read_square
 
 WEIGHTS = {
     "face": "403b5bc93b6ff789b7d183418df4a1364049bac00c24acd927604a7ff6891483",
@@ -49,6 +53,45 @@ def staged_model_input(folder, asset, hashes):
     if size <= INLINE_SOURCE_BYTES:
         return path.read_bytes(), MODEL_EDGE
     return DiskRaster(path, size, hashes[asset]), 4096
+
+# Two concurrent image decodes may each hold this many encoded bytes in RAM.
+INPUT_MEMORY_BYTES = INLINE_SOURCE_BYTES
+
+
+@contextmanager
+def bounded_input(folder, asset, source, maximum, disk_slot):
+    path, root = Path(source["normalized_path"]), Path(source["root"])
+    size = source["size"]
+    expected = source["sha256"]
+    if type(size) is not int or not 0 < size <= maximum:
+        raise ValueError("人物源文件大小超过当前限额")
+    # Reuse a staged legacy original when available. Verify its digest before
+    # inference so the legacy receipt alone cannot authorize changed bytes.
+    legacy = folder / asset
+    saved = legacy.is_file()
+    if saved:
+        path, root = legacy, folder
+    edge = MODEL_EDGE if size <= INLINE_SOURCE_BYTES else 4096
+    if size <= INPUT_MEMORY_BYTES:
+        with BytesIO() as output:
+            info, _ = stream_verified_source(path, root, size, expected=expected, output=output)
+            yield (output.getvalue(), edge), (0 if saved else info.st_size), saved, 0
+        return
+    with disk_slot:
+        if saved:
+            info, _ = stream_verified_source(path, root, size, expected=expected)
+            # The worker-owned workspace is held for the life of this task.
+            yield (DiskRaster(path, info.st_size, expected), edge), 0, True, 0
+            return
+        check_staging(folder, size)
+        part = folder / "model-input.tmp"
+        try:
+            with part.open("wb") as output:
+                info, digest = stream_verified_source(path, root, size, expected=expected, output=output)
+            yield (DiskRaster(part, info.st_size, digest), edge), info.st_size, False, info.st_size
+        finally:
+            part.unlink(missing_ok=True)
+
 
 def character_boxes(faces, people):
     matches = []
@@ -91,6 +134,10 @@ def detect_faces(folder):
 
     faces = []
     hashes = config.get("source_hashes", {})
+    sources = config.get("sources")
+    disk_slot = Lock()
+    if sources is not None:
+        (folder / "model-input.tmp").unlink(missing_ok=True)
 
     # Keep at most two decoded sources in flight; commit vectors in frozen asset order.
     def process(asset):
@@ -107,43 +154,67 @@ def detect_faces(folder):
                                  and (folder / (face["id"] + ".jpg")).is_file()
                                  for i, face in enumerate(items, 1)))
                 if valid:
-                    return items, vectors, True
+                    if sources is not None:
+                        (folder / asset).unlink(missing_ok=True)
+                        (folder / (asset + ".source")).unlink(missing_ok=True)
+                    return items, vectors, True, 0, False, 0
             except (OSError, ValueError, KeyError, TypeError):
                 pass
         face_detect, detect, embed = get_models()
         vectors = BytesIO()
         scope = model_decode_cache(folder.parent.parent) if config.get("share_model_decodes") else nullcontext()
+        read_bytes = disk_bytes = 0
+        staged = False
         with scope:
-            items = list(detect_asset(folder, asset, face_detect, detect, embed, vectors, hashes))
+            if sources is None:
+                items = list(detect_asset(folder, asset, face_detect, detect, embed, vectors, hashes))
+            else:
+                with bounded_input(folder, asset, sources[asset], config["max_source_bytes"], disk_slot) as (
+                    model_input, read_bytes, staged, disk_bytes
+                ):
+                    items = list(detect_asset(folder, asset, face_detect, detect, embed, vectors, hashes,
+                                              model_input=model_input))
         data = vectors.getvalue()
         tmp = receipt.with_suffix(".detecting")
         tmp.write_text(json.dumps({"digest": hashes.get(asset), "faces":items, "vector_hash":hashlib.sha256(data).hexdigest(),
                                    "vectors":base64.b64encode(data).decode("ascii")}))
         tmp.replace(receipt)
-        return items, data, False
+        if staged:
+            (folder / asset).unlink(missing_ok=True)
+            (folder / (asset + ".source")).unlink(missing_ok=True)
+        return items, data, False, read_bytes, staged, disk_bytes
 
     assets = iter(config["assets"])
     with ThreadPoolExecutor(max_workers=2) as pool, (folder / "new.vec").open("wb") as output:
         pending = deque(pool.submit(process, asset) for asset in islice(assets, 2))
-        completed = reused = 0
+        completed = reused = reads = read_bytes = reused_inputs = peak = 0
         while pending:
-            items, vectors, cached = pending.popleft().result()
+            items, vectors, cached, amount, staged, disk_bytes = pending.popleft().result()
+            reads += int(amount > 0)
+            read_bytes += amount
+            reused_inputs += int(staged)
+            peak = max(peak, disk_bytes)
             reused += int(cached)
             output.write(vectors)
             faces.extend(items)
             completed += 1
             marker = folder / "detected-progress.tmp"
-            marker.write_text(f"{len(faces)} {reused}")
+            marker.write_text(f"{len(faces)} {reused} {reads} {read_bytes} {peak} {reused_inputs}")
             marker.replace(folder / f"progress-{completed}")
             asset = next(assets, None)
             if asset is not None and not (folder / "stop").exists():
                 pending.append(pool.submit(process, asset))
-    (folder / "detect-stats.json").write_text(json.dumps({"completed": completed, "faces": len(faces), "resumed_detected": reused, "inferred_this_run": completed - reused}))
+    (folder / "detect-stats.json").write_text(json.dumps({
+        "completed": completed, "faces": len(faces), "resumed_detected": reused,
+        "inferred_this_run": completed - reused, "read_this_run": reads,
+        "read_bytes_this_run": read_bytes, "peak_input_staging_bytes": peak,
+        "resumed_prepared": reused_inputs,
+    }))
     (folder / "detected.json").write_text(json.dumps(faces), encoding="utf8")
 
 
-def detect_asset(folder, asset, face_detect, detect, embed, output, hashes):
-    raw, edge = staged_model_input(folder, asset, hashes)
+def detect_asset(folder, asset, face_detect, detect, embed, output, hashes, *, model_input=None):
+    raw, edge = model_input if model_input is not None else staged_model_input(folder, asset, hashes)
     with model_source(raw, edge=edge) as (src, original):
         oriented = ImageOps.exif_transpose(src)
         if oriented.mode == "RGB" and "transparency" not in oriented.info:
@@ -167,19 +238,10 @@ def detect_asset(folder, asset, face_detect, detect, embed, output, hashes):
         yield dict(id=face_id, asset=asset, box=original_box(box, img.size, original))
 
 
-def cluster(folder):
-    from scipy.cluster.hierarchy import linkage
-    from scipy.spatial.distance import squareform
-    from sklearn.cluster import HDBSCAN
-
-    if (folder / "stop").exists():
-        return
+def exact_distances(folder):
     config = json.loads((folder / "request.json").read_text("utf8"))
     old = np.fromfile(folder / "old.vec", dtype="<f4").reshape(-1, 768)
     n = len(old)
-    old_dist = folder / "old.dist"
-    if old_dist.stat().st_size != 4 * n * n:
-        raise ValueError("既有人物距离矩阵与观测数不一致")
     new = np.fromfile(folder / "new.vec", dtype="<f4").reshape(-1, 768)
     metric_path = Path(config["weights"]) / "ccip_onnx/model_metrics.onnx"
     with metric_path.open("rb") as handle:
@@ -188,7 +250,12 @@ def cluster(folder):
     metric = session(metric_path)
     d = np.empty((n + len(new), n + len(new)), dtype="<f4")
     if n:
-        d[:n, :n] = np.memmap(old_dist, dtype="<f4", mode="r", shape=(n, n))
+        with closing(sqlite3.connect(config["database"] + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
+            revision = db.execute("SELECT revision FROM people_index").fetchone()[0]
+            if revision != config["distance_revision"] or n != config["distance_extent"]:
+                raise ValueError("既有人物距离矩阵与观测数不一致")
+            read_square(db, config["distance_table"], config["distance_base"], n, d.ravel(), stride=len(d))
     if len(new):
         # Rectangular equivalent of the pinned CCIP ONNX metric's normalized matmul.
         def unit(x):
@@ -204,13 +271,30 @@ def cluster(folder):
         np.fill_diagonal(d, 0)
     if not np.isfinite(d).all():
         raise ValueError("特征或距离无效")
+    return d, n
+
+
+def write_distance_rows(folder, distances, start):
+    with (folder / "new.rows").open("wb") as output:
+        for row in range(start, len(distances)):
+            output.write(distances[row, :row + 1].tobytes())
+
+
+def cluster(folder):
+    from scipy.cluster.hierarchy import linkage
+    from scipy.spatial.distance import squareform
+    from sklearn.cluster import HDBSCAN
+
+    if (folder / "stop").exists():
+        return
+    d, n = exact_distances(folder)
     tree = linkage(squareform(d), method="complete").tolist() if len(d) > 1 else []
     density = (
         HDBSCAN(metric="precomputed", min_cluster_size=3, min_samples=2).fit_predict(d.astype(float)).tolist()
         if len(d) >= 3
         else [-1] * len(d)
     )
-    d.tofile(folder / "new.dist")
+    write_distance_rows(folder, d, n)
     (folder / "result.json").write_text(json.dumps(dict(tree=tree, density=density)), encoding="utf8")
 
 

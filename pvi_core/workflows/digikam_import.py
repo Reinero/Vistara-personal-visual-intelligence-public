@@ -14,8 +14,7 @@ from unicodedata import normalize
 
 from sqlalchemy import text
 
-from pvi_core.assets.adapters.digikam_catalog import disk_stamp, mapped_root, safe_join
-from pvi_core.assets.adapters.digikam_settings import detect_digikam
+from pvi_core.assets.digikam import detect_digikam, disk_stamp, mapped_root, safe_join
 from pvi_core.assets.raster import EXTENSIONS
 from pvi_core.kernel.tag_types import checksum, require
 from pvi_core.kernel.types import PVIError

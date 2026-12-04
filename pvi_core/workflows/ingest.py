@@ -10,7 +10,7 @@ from pathlib import Path
 
 from sqlalchemy import text
 
-from pvi_core.assets.adapters.digikam_catalog import baseline_stamps, initialize_baseline
+from pvi_core.assets.digikam import baseline_stamps, initialize_baseline
 from pvi_core.assets.public import ImageInfo
 from pvi_core.assets.raster import EXTENSIONS
 from pvi_core.kernel.types import PVIError

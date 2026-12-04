@@ -257,3 +257,21 @@ def test_global_pause_blocks_claims_and_keeps_existing_batch_pauses(container, c
     assert resumed.status_code == 200 and not resumed.json()["paused"]
     assert container.jobs.claim("resume")["job_id"] == people["job_id"]
     assert container.jobs.claim("individually-held") is None
+
+
+def test_activity_explains_ingest_wait_during_people_scan(container, client, source):
+    with container.store.write() as tx:
+        library = container.assets.register(tx, str(source), "等待中的合集")
+        people = container.jobs.submit_people(tx, {})
+    job = container.jobs.claim("fixture")
+    assert job["job_id"] == people["job_id"]
+    with container.store.write() as tx:
+        container.workflows.queue(tx, library["library_id"], catalog_only=True)
+    items = client.get("/api/system/activity").json()["items"]
+    ingest = next(row for row in items if row["action"] == "workflows.library_ingest")
+    assert ingest["state"] == "QUEUED"
+    assert "人物扫描正在运行" in ingest["queue_reason"]
+    with container.store.write() as tx:
+        container.jobs.finish(tx, job["job_id"], job["lease_token"], "SUCCEEDED")
+    items = client.get("/api/system/activity").json()["items"]
+    assert next(row for row in items if row["id"] == ingest["id"])["queue_reason"] is None
