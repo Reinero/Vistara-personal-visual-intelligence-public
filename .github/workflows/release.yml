@@ -39,7 +39,7 @@ jobs:
               if ($payload.GetEntry($name).Length -le 0) { throw "Missing payload file $name" }
             }
           } finally { $payload.Dispose() }
-          git archive --format=zip --output=dist/PVI-source.zip $env:GITHUB_SHA
+          git -c core.autocrlf=false archive --format=zip --output=dist/PVI-source.zip $env:GITHUB_SHA
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           git show HEAD:SOURCE-REVISION.txt | Set-Content dist/SOURCE-REVISION.txt -Encoding ascii
           $env:GITHUB_SHA | Set-Content dist/BUILD-REVISION.txt -Encoding ascii
