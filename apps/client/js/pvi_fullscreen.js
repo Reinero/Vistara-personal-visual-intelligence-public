@@ -2,7 +2,7 @@
 
 const PostList = require("./models/post_list.js");
 const Post = require("./models/post.js");
-const { originalSupported, psdCompositeUrl, neighbors, prepare, release } = require("./pvi_detail_preview.js");
+const { originalSupported, neighbors, prepare, release } = require("./pvi_detail_preview.js");
 const router = require("./router.js");
 const { call } = require("./pvi_workstation.js");
 
@@ -10,6 +10,7 @@ function register() {
     let viewer = null;
     function open(id, anchor, params) {
         if (viewer || !id) return;
+        const detailContext = router.ctx.path.startsWith("/post/") ? router.ctx : null;
         const dialog = document.createElement("dialog");
         dialog.className = "pvi-full-viewer";
         dialog.setAttribute("aria-label", "全屏原图");
@@ -53,7 +54,7 @@ function register() {
             entry.promise.then(() => {entry.ready = true;}, () => {});
             return entry;
         }
-        let activePreview, loadingThumbnail, queuedSteps = 0;
+        let activePreview, compositeRequest, loadingThumbnail, queuedSteps = 0;
         function discard(entry) {
             if (!entry) return;
             entry.abort.abort();
@@ -65,6 +66,15 @@ function register() {
             else if (navigating) queuedSteps += direction;
         }
         let navigating = false;
+        let lastWheel = -Infinity;
+        dialog.addEventListener("wheel", event => {
+            if (event.ctrlKey || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+            event.preventDefault();
+            const now = performance.now();
+            if (now - lastWheel < 180) return;
+            lastWheel = now;
+            move(Math.sign(event.deltaY));
+        }, {passive:false});
         function control(label, fn) {
             const button = document.createElement("button");
             button.textContent = label;
@@ -89,6 +99,7 @@ function register() {
                 thumbnails.clear();
                 for (const entry of cache.values()) discard(entry);
                 discard(activePreview);
+                if (compositeRequest) compositeRequest.abort.abort();
                 if (loadingThumbnail && loadingThumbnail !== image) loadingThumbnail.removeAttribute("src");
                 release(image);
                 document.removeEventListener("fullscreenchange", changed);
@@ -99,6 +110,11 @@ function register() {
                     document.exitFullscreen().catch(() => {});
                 dialog.remove();
                 viewer = null;
+                if (detailContext && router.ctx === detailContext && image.dataset.assetId && image.dataset.assetId !== id) {
+                    const {getPostUrl} = require("./util/views.js");
+                    router.replace(getPostUrl(image.dataset.assetId, params), history.state, true);
+                    return;
+                }
                 const latest =
                     image.dataset.assetId &&
                     document.querySelector(
@@ -124,12 +140,14 @@ function register() {
         async function load(asset) {
             if (!asset) return;
             const ticket = ++sequence;
+            if (compositeRequest) compositeRequest.abort.abort();
+            compositeRequest = null;
             if (pendingImage && pendingImage !== image) pendingImage.removeAttribute("src");
             pendingImage = null;
             discard(activePreview);
             if (loadingThumbnail && loadingThumbnail !== image) loadingThumbnail.removeAttribute("src");
             loadingThumbnail = null;
-            const entry = cache.get(asset) || preview(asset);
+            let entry = cache.get(asset);
             cache.delete(asset);
             activePreview = entry;
             function paint(replacement) {
@@ -182,7 +200,7 @@ function register() {
             });
             setFeedback("");
             let fitted = false;
-            if (!entry.ready) {
+            if (!entry || !entry.ready) {
                 const low = smallFrame(asset);
                 thumbnails.delete(asset);
                 loadingThumbnail = low;
@@ -190,30 +208,45 @@ function register() {
                     if (!fitted && image.dataset.assetId !== asset) paint(low);
                 }).catch(() => {});
             }
-            const fit = entry.promise.then(ready => {
+            function showFit(task) { return task.promise.then(ready => {
                 if (!fitted && paint(ready)) fitted = true;
                 else release(ready);
-            });
-            fit.catch(() => {});
+            }); }
+            let fit = entry && showFit(entry);
+            if (fit) fit.catch(() => {});
             try {
-                // A held arrow can advance several frames before a full-resolution decode finishes.
-                await new Promise(resolve => setTimeout(resolve, 90));
-                if (ticket !== sequence) return;
                 const post = await Post.get(asset, {noProgress:true});
                 if (ticket !== sequence) return;
                 const psd = post.assetFormat === "PSD";
+                if (!psd && !entry) {
+                    activePreview = entry = preview(asset);
+                    fit = showFit(entry);
+                    fit.catch(() => {});
+                }
                 if (!psd && !originalSupported(post)) { await fit; return; }
-                const high = new Image();
-                pendingImage = high;
-                high.src = psd ? psdCompositeUrl(asset) : "/media/"+encodeURIComponent(asset)+"/original";
-                await high.decode();
+                let high;
+                if (psd) {
+                    const current = document.querySelector('.post-view img[data-psd-composite-asset="' + CSS.escape(asset) + '"]');
+                    if (current && current.complete && current.naturalWidth) {
+                        high = current.cloneNode();
+                        high.dataset.borrowedPreview = "true";
+                        await high.decode();
+                    } else {
+                        compositeRequest = prepare(asset, false, true, true);
+                        high = await compositeRequest.promise;
+                    }
+                } else {
+                    high = new Image();
+                    pendingImage = high;
+                    high.src = "/media/"+encodeURIComponent(asset)+"/original";
+                    await high.decode();
+                }
                 if (paint(high)) {
                     fitted = true;
                     high.alt = psd ? "PSD 高清原始合成" : "原图";
-                }
+                } else release(high);
             } catch (error) {
-                if (ticket === sequence && image.dataset.assetId !== asset)
-                    setFeedback("无法显示图片：" + error.message);
+                if (ticket === sequence) setFeedback("高清图暂不可用：" + error.message);
             }
         }
         viewer = { dialog, previous, next };

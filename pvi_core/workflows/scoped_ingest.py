@@ -5,6 +5,8 @@ import logging
 import time
 from pathlib import Path
 
+from sqlalchemy import text
+
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
 
@@ -265,6 +267,7 @@ class ScopedIngest:
         job_id, token = job["job_id"], job["lease_token"]
         batch_id = job["payload"]["batch_id"]
         last_checkpoint = 0.0
+        thumbs = dict.fromkeys(("thumb_digikam", "thumb_cached", "thumb_generated"), 0)
 
         def guard(tx):
             current = self.jobs.guard(tx, job_id, token)
@@ -288,12 +291,18 @@ class ScopedIngest:
                 tx,
                 job_id,
                 token,
-                {**counts, "processed": counts["succeeded"] + counts["failed"], "total": total},
+                {**counts, **thumbs, "processed": counts["succeeded"] + counts["failed"], "total": total},
             )
 
         try:
             with self.store.read() as tx:
                 batch, attempt, current, prep = self._context(tx, batch_id)
+                for kind, count in tx.connection.execute(text("""
+                    SELECT json_extract(details_json,'$.thumbnail'), count(*) FROM job_items
+                    WHERE job_id=:job AND state='SUCCEEDED' GROUP BY 1
+                """), {"job": job_id}):
+                    if kind in thumbs:
+                        thumbs[kind] = count
                 require(attempt["job_id"] == job_id, "LEASE_LOST")
                 guard(tx)
                 self.scopes.check_policy(prep)
@@ -334,9 +343,11 @@ class ScopedIngest:
                             info.sha256,
                             file_id,
                         )
-                        self.jobs.item(
-                            tx, job_id, token, entry["manifest_item_id"], "SUCCEEDED", asset_id=aid
-                        )
+                        kind = ("thumb_digikam" if info.thumbnail_ref.startswith("digikam-")
+                                else "thumb_generated" if info.thumbnail_written else "thumb_cached")
+                        self.jobs.item(tx, job_id, token, entry["manifest_item_id"], "SUCCEEDED",
+                                       asset_id=aid, details={"thumbnail": kind})
+                        thumbs[kind] += 1
                         if time.monotonic() - last_checkpoint >= 0.25:
                             checkpoint(tx)
                             last_checkpoint = time.monotonic()

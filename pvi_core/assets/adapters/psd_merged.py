@@ -2,9 +2,10 @@
 
 from array import array
 from contextlib import ExitStack
+from io import BytesIO
 from math import sqrt
 
-from PIL import Image
+from PIL import Image, ImageCms
 
 MAX_SOURCE_PIXELS = 64_000_000
 
@@ -41,8 +42,20 @@ def read_rgb_composite(stream, edge, max_pixels):
     if resources > 8 * 1024**2 or stream.tell() + resources > end:
         return None
     stream.seek(marker)
-    if Resource.ICC_PROFILE in ImageResources.read(stream):
-        return None  # Keep the existing colour-managed external path.
+    metadata = ImageResources.read(stream)
+    profile = metadata.get_data(Resource.ICC_PROFILE)
+    if profile is not None:
+        # The external reader also applies orientation. Preserve that behaviour
+        # for documents with orientation metadata, and only tag pixels with a valid RGB profile.
+        if (not isinstance(profile, bytes) or len(profile) > 4 * 1024**2
+                or any(key in metadata for key in (Resource.EXIF_DATA_1, Resource.EXIF_DATA_3,
+                                                   Resource.XMP_METADATA))):
+            return None
+        try:
+            if ImageCms.getOpenProfile(BytesIO(profile)).profile.xcolor_space.strip() != "RGB":
+                return None
+        except (ImageCms.PyCMSError, TypeError):
+            return None
     skip_block()  # Layer and mask data is intentionally not parsed.
     compression = integer(2)
     if compression not in {Compression.RAW, Compression.RLE}:
@@ -77,4 +90,7 @@ def read_rgb_composite(stream, edge, max_pixels):
             with Image.frombuffer("L", (width, height), plane, "raw", "L", 0, 1) as native:
                 resized = native.resize(target, Image.Resampling.LANCZOS) if target != native.size else native.copy()
             planes.append(layers.enter_context(resized))
-        return Image.merge("RGB", planes)
+        composite = Image.merge("RGB", planes)
+        if profile is not None:
+            composite.info["icc_profile"] = profile
+        return composite

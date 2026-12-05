@@ -84,10 +84,10 @@ function clear(except = []) {
 }
 
 function release(image) {
-    if (image.src.startsWith("blob:")) URL.revokeObjectURL(image.src);
+    if (!image.dataset.borrowedPreview && image.src.startsWith("blob:")) URL.revokeObjectURL(image.src);
 }
 
-function prepare(id, original = false, psd = false) {
+function prepare(id, original = false, psd = false, requireComposite = false) {
     const abort = new AbortController();
     const entry = {abort};
     entry.promise = (async () => {
@@ -95,13 +95,14 @@ function prepare(id, original = false, psd = false) {
         const regular = "/media/" + encodeURIComponent(id) + "/" + variant;
         const url = psd ? psdCompositeUrl(id) : regular;
         let response = await fetch(url, {signal: abort.signal});
-        for (const delay of [120, 240]) {
-            if (response.status !== 429) break;
+        for (const delay of requireComposite ? [120, 240, 480, 960] : [120, 240]) {
+            if (response.status !== 429 && !(requireComposite && response.status === 503)) break;
             await new Promise(resolve => setTimeout(resolve, delay));
             response = await fetch(url, {signal: abort.signal});
         }
-        if (!response.ok && psd) response = await fetch(regular, {signal: abort.signal});
-        if (!response.ok) throw new Error("目标图片暂不可读");
+        const composite = psd && response.ok;
+        if (!response.ok && psd && !requireComposite) response = await fetch(regular, {signal: abort.signal});
+        if (!response.ok) throw new Error("图片请求失败（HTTP " + response.status + "）");
         const blob = await response.blob();
         const largePreview = psd || blob.type === "image/gif";
         if (!original && blob.size > (largePreview ? 32 * 1024 * 1024 : maxEncodedBytes)) {
@@ -113,6 +114,7 @@ function prepare(id, original = false, psd = false) {
             await image.decode();
             if (abort.signal.aborted) throw new Error("预览加载已取消");
             image.dataset.pviReadyAt = performance.now();
+            if (composite) image.dataset.psdCompositeAsset = id;
             if (original) image.dataset.pviOriginal = "true";
             return image;
         } catch (error) {

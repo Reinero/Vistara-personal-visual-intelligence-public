@@ -588,6 +588,7 @@ document.addEventListener("auxclick", (e) => {
 });
 
 module.exports = {
+    getPostUrl: getPostUrl,
     htmlToDom: htmlToDom,
     getTemplate: getTemplate,
     emptyContent: emptyContent,

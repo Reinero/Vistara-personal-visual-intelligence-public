@@ -81,9 +81,20 @@ def _rgba(layer, source, target):
 def supports_regions(psd, layers):
     from psd_tools.constants import Compression, Resource, Tag
 
-    if (psd.depth != 8 or psd.color_mode.name != "RGB" or Resource.ICC_PROFILE in psd.image_resources
-            or not layers):
+    if psd.depth != 8 or psd.color_mode.name != "RGB" or not layers:
         return False
+    profile = psd.image_resources.get_data(Resource.ICC_PROFILE)
+    if profile is not None:
+        from io import BytesIO
+        from PIL import ImageCms
+
+        if not isinstance(profile, bytes) or len(profile) > 4 * 1024**2:
+            return False
+        try:
+            if ImageCms.getOpenProfile(BytesIO(profile)).profile.xcolor_space.strip() != "RGB":
+                return False
+        except ImageCms.PyCMSError:
+            return False
     for layer in layers.values():
         if (layer.kind not in {"pixel", "group"} or (layer.is_group() and layer.clipping) or layer.has_effects() or layer.has_vector_mask()
                 or layer.has_mask() or layer.fill_opacity != 255
@@ -108,12 +119,14 @@ def scaled_document(psd, layers, edge):
 
 def region_document(psd, layers, box, size):
     from psd_tools import PSDImage
-    from psd_tools.constants import Compression, Tag
+    from psd_tools.constants import Compression, Resource, Tag
 
     ids = {id(layer): key for key, layer in layers.items()}
     x, y, right, bottom = box
     sx, sy = size[0] / (right - x), size[1] / (bottom - y)
     proxy = PSDImage.new("RGBA", size)
+    if Resource.ICC_PROFILE in psd.image_resources:
+        proxy.image_resources[Resource.ICC_PROFILE] = psd.image_resources[Resource.ICC_PROFILE]
     mapping = {}
 
     def copy(source, parent):

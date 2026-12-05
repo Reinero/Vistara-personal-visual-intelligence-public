@@ -923,6 +923,10 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
     def home_view_state(view: str = Query(..., max_length=160)):
         return pvi.read("/api/browse/home-view?" + urlencode({"view": view}))
 
+    @app.get("/api/pvi/path-suggestions")
+    def path_suggestions(field: Literal["name", "folder"], q: str = Query(min_length=1, max_length=128)):
+        return pvi.read("/api/browse/path-suggestions?" + urlencode({"field": field, "q": q}))
+
     @app.get("/api/pvi/tag-index")
     def tag_index(
         source: Source = "any",
