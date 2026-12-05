@@ -226,7 +226,15 @@ def _convert(raw, fmt, edge, max_pixels, known_size, *, source_limit=None, lossl
             '<policy domain="filter" rights="none" pattern="*"/></policymap>', encoding="ascii"
         )
         environment = {**os.environ, "MAGICK_TEMPORARY_PATH": folder, "MAGICK_CONFIGURE_PATH": folder}
-        limits = ["-limit", "memory", "192MiB", "-limit", "map", "512MiB", "-limit", "disk", "8GiB",
+        map_limit = "512MiB"
+        if fmt == "JPEG" and known_size and 32_000_000 <= known_size[0] * known_size[1] <= MODEL_PIXELS:
+            # A Q16-HDRI pixel cache can exceed the default mapping at this
+            # size. Random disk reads during resizing then dominate a scan.
+            import psutil
+
+            if psutil.virtual_memory().available >= 2 * 1024**3:
+                map_limit = "1024MiB"
+        limits = ["-limit", "memory", "192MiB", "-limit", "map", map_limit, "-limit", "disk", "8GiB",
                   "-limit", "width", "65535", "-limit", "height", "65535", "-limit", "thread", "2"]
         source = f"{coder}:{path}[0]"
 
@@ -282,7 +290,8 @@ def psd_display_composite(raw, max_encoded_bytes):
                         scale = (limit / (image.width * image.height)) ** 0.5
                         image.thumbnail((int(image.width * scale), int(image.height * scale)), Image.Resampling.LANCZOS)
                     with BytesIO() as output:
-                        image.save(output, "WEBP", lossless=True, method=0, exact=True)
+                        image.save(output, "WEBP", lossless=True, method=0, exact=True,
+                                   icc_profile=image.info.get("icc_profile", b""))
                         if output.tell() <= max_encoded_bytes:
                             return output.getvalue()
             raise PVIError("MEDIA_RESOURCE_LIMIT", "PSD 高清合成图超过传输预算。", 422)

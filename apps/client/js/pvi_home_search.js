@@ -169,18 +169,68 @@ function installHomeSearch(host, form, draft, parameters, navigate, browseVersio
         draft.focus();
         suggestions();
     }
+    function completeValue(field, group, input, revision) {
+        const prefix = "$" + (group === "exclude" ? "-" : "") + field + ":";
+        const q = input.replace(/^"/, "").replace(/"$/, "");
+        function display(rows) {
+            if (generation !== revision || !draft.isConnected || document.activeElement !== draft) return;
+            showMenu(rows.slice(0, 8).map(({label, term}) => ({
+                label: prefix + label, action: () => {
+                    try {
+                        addPending([Object.assign({}, term, {group})]);
+                        draft.value = "";
+                        draft.focus();
+                        showMenu([]);
+                    } catch (err) { error.textContent = err.message; }
+                },
+            })));
+        }
+        showMenu([]);
+        if (["favorite", "tagged", "score", "digikam_rating", "date"].includes(field)) {
+            const today = new Date();
+            const localDate = new Date(today.getTime() - today.getTimezoneOffset()*60000).toISOString().slice(0,10);
+            const values = field === "date" ? [localDate] : ["favorite","tagged"].includes(field)
+                ? ["yes","no"] : [1,2,3,4,5].map(n => (q.match(/^[<>]=?|^=/) || [""])[0] + n);
+            display(values.filter(value => value.startsWith(q)).map(value => ({label:value, term:parseWord(prefix + value)})));
+            return;
+        }
+        if (!q || q.length > 128) return;
+        timer = setTimeout(async () => {
+            try {
+                if (field === "digikam") {
+                    const {call} = require("./pvi_workstation.js");
+                    const data = await call("digikam_import_labels", null, {}, {q});
+                    display(data.items.map(row => ({label:row.label, term:{field,value:row.tag_key,label:row.label}})));
+                } else if (field === "tag") {
+                    const params = {source:source.input.value,q};
+                    const version = browseVersion();
+                    if (version) params.home_view = version;
+                    const data = await get("pvi/tag-index", params);
+                    display(data.items.map(row => ({label:row.raw_tag,term:{field:row.field,value:row.value}})));
+                } else {
+                    const data = await get("pvi/path-suggestions", {field,q});
+                    display(data.items.map(value => ({label:value,term:{field,value}})));
+                }
+            } catch (_) { display([]); }
+        }, 220);
+    }
     function suggestions() {
         clearTimeout(timer);
         const revision = ++generation;
         const query = draft.value.trim();
         if (query.startsWith("$")) {
+            const command = /^\$(-?)(tag|digikam|digikam_rating|folder|name|date|score|favorite|tagged):(.*)$/i.exec(query);
+            if (command) {
+                completeValue(command[2].toLowerCase(), command[1] ? "exclude" : "include", command[3], revision);
+                return;
+            }
             const prefix = query.split(":")[0].toLowerCase();
             showMenu(templates.filter(([value]) => value.startsWith(prefix)).map(([value, label, example]) => ({
                 label: value + (example || ""), detail: label,
                 action: () => {
                     draft.value = value;
                     draft.focus();
-                    showMenu([]);
+                    suggestions();
                 },
             })));
             return;
@@ -256,6 +306,10 @@ function installHomeSearch(host, form, draft, parameters, navigate, browseVersio
             for (const [index, row] of Array.from(menu.children).entries()) row.setAttribute("aria-selected", String(index === active));
             draft.setAttribute("aria-activedescendant", menu.children[active].id);
             menu.children[active].scrollIntoView({block: "nearest"});
+        } else if (event.key === "Tab" && !event.shiftKey && draft.value.startsWith("$")
+                && options.length && (active >= 0 || options.length === 1)) {
+            event.preventDefault();
+            options[active >= 0 ? active : 0].action();
         } else if (event.key === "Enter" && active >= 0) {
             event.preventDefault();
             options[active].action();

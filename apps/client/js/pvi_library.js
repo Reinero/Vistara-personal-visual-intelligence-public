@@ -908,7 +908,7 @@ function render(ctx) {
             role:"group", "aria-label":"为 "+item.displayName+" 评分"});
         const status = element("small", "", {role:"status"});
         const path = "pvi/feedback/" + item.id;
-        const stars = [1,2,3,4,5].map(value => button(item.rating >= value ? "★" : "☆", async()=>{
+        const stars = [1,2,3,4,5].map(value => button("", async()=>{
             for (const star of stars) star.disabled = true;
             status.textContent = "";
             try {
@@ -921,14 +921,17 @@ function render(ctx) {
                 const result=await response.json();
                 if(!response.ok)throw Error(result.description||"评分未能保存。");
                 item.rating=result.rating;
-                for(const [i,star] of stars.entries()){
-                    star.textContent=item.rating>i?"★":"☆";
-                    star.setAttribute("aria-pressed",String(item.rating===i+1));
-                }
+                stars.forEach(paintStar);
             }catch(error){status.textContent=error.message;}
             finally{for(const star of stars)star.disabled=false;}
         },value+" 星"));
-        stars.forEach((star,index)=>star.setAttribute("aria-pressed",String(item.rating===index+1)));
+        function paintStar(star, index) {
+            const filled = item.rating > index;
+            star.classList.toggle("is-filled", filled);
+            star.textContent = filled ? "★" : "☆";
+            star.setAttribute("aria-pressed", String(item.rating === index + 1));
+        }
+        stars.forEach(paintStar);
         group.append(...stars,status);
         return group;
     }

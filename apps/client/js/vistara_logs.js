@@ -74,6 +74,14 @@ function currentActivity(openHistory, published) {
         title.append(element("h3", row.title), element("span", row.next_ready ? "预计下一项" : row.status, {class: "pvi-system-task-state"}));
         content.append(title);
         if (row.collection) content.append(element("p", row.collection, {class: "pvi-system-collection"}));
+        if (row.source_root) {
+            content.append(element("p", "来源目录 · " + row.source_root));
+            const selected = (row.scope_selection || []).map(item =>
+                (item.relative_path || "合集根目录") + (item.recursive ? "（含子目录）" : ""));
+            if (selected.length) content.append(element("p", "入库范围 · " + selected.join("、")));
+            if (!row.counts.some(count => count.label === "本次新生成缩略图"))
+                content.append(element("p", "缩略图来源尚无逐项记录"));
+        }
         if (row.model) content.append(element("p", row.model, {class: "pvi-system-collection"}));
         if (row.phase) content.append(element("p", held && row.state === "PAUSED" ? "后台已暂停，等待继续" : row.phase));
         if (row.queue_reason) content.append(element("p", row.queue_reason, {class:"pvi-system-task-note"}));

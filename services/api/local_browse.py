@@ -123,6 +123,25 @@ def register_local_browse(app, c, mutate):
             c.evaluation_workflows.record_development_searches([body.filter_query, result["canonical_text"]])
         return dict(result, home_view=snapshot)
 
+    @app.get("/api/browse/path-suggestions")
+    def path_suggestions(field: Literal["name", "folder"], q: str = Query(min_length=1, max_length=128)):
+        name = "substr(rel,length(rtrim(rel,replace(rel,'/','')))+1)"
+        value = name if field == "name" else f"rtrim(substr(rel,1,length(rel)-length({name})), '/')"
+        with c.store.read() as tx:
+            rows = tx.connection.execute(text(f"""
+                WITH paths AS (
+                    SELECT replace(substr(f.normalized_path,length(rtrim(l.root,'/\\'))+2),'\\','/') AS rel
+                    FROM asset_files f JOIN libraries l USING(library_id) JOIN assets a USING(asset_id)
+                    LEFT JOIN asset_visibility v USING(asset_id)
+                    WHERE l.enabled=1 AND l.retired_at IS NULL AND f.status='AVAILABLE'
+                      AND a.retired_at IS NULL AND COALESCE(v.hidden,0)=0
+                )
+                SELECT DISTINCT {value} AS suggestion FROM paths
+                WHERE instr(pvi_casefold({value}),pvi_casefold(:q))>0 AND length({value})<=128
+                ORDER BY suggestion LIMIT 8
+            """), {"q": q})
+            return {"items": list(rows.scalars())}
+
     @app.get("/api/browse/fullscreen-revision")
     def fullscreen_revision():
         from pvi_core.kernel.tag_types import checksum

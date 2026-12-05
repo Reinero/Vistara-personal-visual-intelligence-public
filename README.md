@@ -7,9 +7,9 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机用 WD SwinV2 和 PixAI 预测标签，按动漫人脸聚类整理角色插画。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/download/v0.2.19/PVI-0.2.19-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/releases/tag/v0.2.19" title="v0.2.19 Early Access · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Early_Access-v0.2.19-8250DF" alt="v0.2.19 Early Access · 版本说明、源码与 SHA-256"></a>
-  <a href="https://github.com/Reinero/personal-visual-intelligence-public/actions/workflows/public-verify.yml" title="Public CI · main"><img src="https://github.com/Reinero/personal-visual-intelligence-public/actions/workflows/public-verify.yml/badge.svg?branch=main" alt="Public CI · main"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.2.20/PVI-0.2.20-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.2.20" title="v0.2.20 Early Access · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Early_Access-v0.2.20-8250DF" alt="v0.2.20 Early Access · 版本说明、源码与 SHA-256"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml" title="Public CI · main"><img src="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml/badge.svg?branch=main" alt="Public CI · main"></a>
   <a href="LICENSE" title="许可证 GPL-3.0-only"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0--only-0969DA" alt="许可证 GPL-3.0-only"></a>
 </p>
 
@@ -56,7 +56,7 @@ RTX 5080 上，64 张图库图片的连续处理吞吐中位数从 282 升至 47
 | digiKam 缩略图   | 开启复用后，后台也会分批匹配已入库的图片。缓存验证通过后切换引用，并从待压缩清单排除命中项。                                            |
 | 标签、星级与说明 | digiKam 普通标签可按层级检索，与 WD、PixAI 的预测分别保留来源。详情可查看来源说明。星级默认继承，手动改分后采用个人评分，收藏独立保存。 |
 
-Windows 上复用 digiKam 的 PGF 缩略图需要单独构建解码器。可用 [构建脚本](https://github.com/Reinero/personal-visual-intelligence-public/blob/ef8e9e99a2f58a1c13b9d707ebe2fc271462e5f3/scripts/build_digikam_pgf_decoder.ps1) 从 digiKam 源码编译，在配置的 `[digikam]` 段指定缩略图数据库和 `pgf_decoder` 路径。
+Windows 上复用 digiKam 的 PGF 缩略图需要单独构建解码器。可用 [构建脚本](https://github.com/Reinero/Vistara-personal-visual-intelligence-public/blob/ef8e9e99a2f58a1c13b9d707ebe2fc271462e5f3/scripts/build_digikam_pgf_decoder.ps1) 从 digiKam 源码编译，在配置的 `[digikam]` 段指定缩略图数据库和 `pgf_decoder` 路径。
 
 F11 全屏会预读前后图片，翻页时保留当前画面直到目标首帧就绪。人物扫描在任务卡和日志中显示准备、检测、聚类和写入阶段。扫描准备可复用已核验哈希，历史入库回执会标出当前仍可重试的数量。
 
@@ -129,7 +129,7 @@ flowchart LR
 <summary>Windows 源码安装与仅浏览模式</summary>
 
 ```powershell
-git clone https://github.com/Reinero/personal-visual-intelligence-public.git
+git clone https://github.com/Reinero/Vistara-personal-visual-intelligence-public.git
 cd personal-visual-intelligence-public
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1 -Launch
 ```

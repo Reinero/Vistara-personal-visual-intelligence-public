@@ -229,6 +229,16 @@ def _work_summary(action, state, data, *, source_batches=None, people_total=None
               if not (automatic_index and key == "chunks")
               if not (action == "assets.scope_prepare" and key == "reused")
               if (value := _count(data.get(key))) is not None and (value or key not in {"failed", "skipped"})]
+    if action == "workflows.scoped_ingest":
+        classified = 0
+        for key, label in (("thumb_digikam", "复用 digiKam 缩略图"), ("thumb_cached", "复用 PVI 缓存"),
+                           ("thumb_generated", "本次新生成缩略图")):
+            if (value := _count(data.get(key))) is not None:
+                counts.append({"label": label, "value": value})
+                classified += value
+        unclassified = (_count(data.get("succeeded")) or 0) - classified
+        if unclassified > 0:
+            counts.append({"label": "此前成功项（无本次缩略图分类）", "value": unclassified})
     if action == "assets.scope_prepare":
         checked, skipped = _count(data.get("hashed")), _count(data.get("excluded"))
         if checked is not None and skipped is not None:
@@ -254,7 +264,7 @@ def _work_summary(action, state, data, *, source_batches=None, people_total=None
         "unit": "张" if action in TAG_INDEX_KINDS | {
             "people.scan", "workflows.tags.predict", "workflows.tags.legacy_import",
             "assets.digikam_thumbnail_reuse", "assets.thumbnail_compaction",
-        } else "个文件" if action == "assets.scope_prepare" else "项",
+        } else "个文件" if action in {"assets.scope_prepare", "workflows.scoped_ingest"} else "项",
     }
     outcome = None
     if (action == "assets.thumbnail_compaction" and state == "SUCCEEDED"
@@ -332,7 +342,7 @@ def register_system_logs(app, container, mutate):
                 WITH selected AS (
                     SELECT j.job_id,j.kind,{QUEUE_PRIORITY} AS priority,
                            CASE WHEN j.state='QUEUED' AND (:held OR h.name IS NOT NULL) THEN 'PAUSED' ELSE j.state END AS live_state,
-                           j.created_at,j.updated_at,j.checkpoint_json,
+                           j.created_at,j.updated_at,j.checkpoint_json,json_extract(j.payload_json,'$.batch_id') AS batch_id,
                            COALESCE(j.library_id,json_extract(j.payload_json,'$.library_id'),
                                     json_extract(j.payload_json,'$.auto_library_id')) AS library_id,
                            json_type(j.payload_json,'$.changes')='object' AS automatic_sync,
@@ -345,11 +355,16 @@ def register_system_logs(app, container, mutate):
                              j.job_id IS :next_ready DESC, priority, j.created_at,j.job_id LIMIT :limit
                 )
                 SELECT s.*, l.display_name AS collection, m.tagger_id AS model,
+                       l.root AS source_root, prep.selection_json AS source_selection,
+                       json_extract(prepared.checkpoint_json,'$.hashed') AS scope_total,
                        CASE WHEN s.kind IN ('workflows.tags.source_set_build','workflows.tags.predict') THEN
                            (SELECT MAX(p.count) FROM tag_source_builds b JOIN tag_source_progress p USING(build_id)
                             WHERE b.job_id=s.job_id)
                        END AS source_batches
                 FROM selected s LEFT JOIN libraries l USING(library_id)
+                LEFT JOIN ingest_batches batch ON s.kind='workflows.scoped_ingest' AND batch.batch_id=s.batch_id
+                LEFT JOIN ingest_preparations prep ON prep.preparation_id=batch.preparation_id
+                LEFT JOIN jobs prepared ON prepared.job_id=prep.job_id
                 LEFT JOIN tag_prediction_runs r ON s.kind='workflows.tags.predict'
                     AND r.run_id=(SELECT json_extract(payload_json,'$.run_id') FROM jobs WHERE job_id=s.job_id)
                 LEFT JOIN tag_prediction_profiles p USING(profile_id)
@@ -397,6 +412,12 @@ def register_system_logs(app, container, mutate):
                             source_batches=row["source_batches"], people_total=row["people_total"],
                             cleanup_index=row["cleanup_index"]),
         } for row in rows]
+        for item, row in zip(items, rows):
+            if row["kind"] == "workflows.scoped_ingest":
+                item["source_root"] = row["source_root"]
+                item["scope_selection"] = _checkpoint(row["source_selection"]).get("include", [])
+                if item["progress"] is None and row["scope_total"] is not None:
+                    item["progress"] = {"done": 0, "total": row["scope_total"], "unit": "个文件"}
         return {"background_paused": held, "items": items, "totals": totals, "worker_online": container.store.worker_online(),
                 "tag_index": {
                     "published_at": head.created_at if head else None,
