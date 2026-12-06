@@ -41,6 +41,7 @@ ROUTES = {
     "background_resume": ("WRITE", "/api/system/background/resume"),
     "system_logs": ("GET", "/api/system/logs"),
     "system_activity": ("GET", "/api/system/activity"),
+    "log_ingest_formats": ("GET", "/api/system/logs/jobs/{id}/formats"),
     "log_ingest_failures": ("GET", "/api/system/logs/jobs/{id}/failures"),
     "log_retry_tags": ("WRITE", "/api/system/logs/jobs/{id}/retry-tags"),
     "collection": ("WRITE", "/api/collections/local"),

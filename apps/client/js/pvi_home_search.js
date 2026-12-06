@@ -15,25 +15,6 @@ const templates = [
     ["$-tagged:yes", "排除已打标", ""], ["$-tagged:no", "排除未打标", ""],
 ];
 
-function tokens(value, finish) {
-    let word = "", quoted = false, escaped = false;
-    const ready = [];
-    for (const c of value) {
-        if (c === '"' && !escaped) quoted = !quoted;
-        if (/\s/.test(c) && !quoted) {
-            if (word) ready.push(word);
-            word = "";
-        } else word += c;
-        escaped = quoted && c === "\\" && !escaped;
-    }
-    if (finish) {
-        if (quoted) throw new Error("请闭合双引号。");
-        if (word) ready.push(word);
-        word = "";
-    }
-    return {ready, remainder: word};
-}
-
 function unquote(value) {
     return value[0] === '"' ? JSON.parse(value) : value;
 }
@@ -127,7 +108,8 @@ function installHomeSearch(host, form, draft, parameters, navigate, browseVersio
     draft.setAttribute("aria-autocomplete", "list");
     draft.setAttribute("aria-controls", menu.id);
     draft.setAttribute("autocomplete", "off");
-    draft.placeholder = "搜索标签、别名、英文原词或 $name:文件名";
+    draft.placeholder = "输入标签或 $name:文件名，Enter 添加，再按 Enter 搜索；Ctrl+Enter 直接搜索";
+    draft.setAttribute("aria-keyshortcuts", "Enter Control+Enter");
 
     const go = next => navigate(replaceTerms({source: source.input.value, mode: mode.input.value}, next));
     function addPending(items) {
@@ -268,21 +250,6 @@ function installHomeSearch(host, form, draft, parameters, navigate, browseVersio
     function onInput() {
         if (composing) return;
         error.textContent = "";
-        try {
-            const parsed = tokens(draft.value, false);
-            if (parsed.ready.length) {
-                addPending(parsed.ready.map(parseWord));
-                draft.value = parsed.remainder;
-                if (!parsed.remainder) {
-                    clearTimeout(timer);
-                    ++generation;
-                    showMenu([]);
-                    return;
-                }
-            }
-        } catch (err) {
-            error.textContent = err.message;
-        }
         suggestions();
     }
     draft.addEventListener("compositionstart", () => {composing = true;});
@@ -310,19 +277,40 @@ function installHomeSearch(host, form, draft, parameters, navigate, browseVersio
                 && options.length && (active >= 0 || options.length === 1)) {
             event.preventDefault();
             options[active >= 0 ? active : 0].action();
-        } else if (event.key === "Enter" && active >= 0) {
+        } else if (event.key === "Enter") {
             event.preventDefault();
-            options[active].action();
+            if (event.ctrlKey) {
+                form.requestSubmit();
+            } else if (active >= 0) {
+                options[active].action();
+            } else if (!draft.value.trim()) {
+                form.requestSubmit();
+            } else {
+                try {
+                    commitDraft();
+                } catch (err) {
+                    error.textContent = err.message;
+                }
+            }
         } else if (event.key === "Backspace" && !draft.value && pending.length) {
             pending.pop();
             drawChips();
         }
     });
+    function commitDraft() {
+        const value = draft.value.trim();
+        if (value) addPending([parseWord(value)]);
+        draft.value = "";
+        error.textContent = "";
+        clearTimeout(timer);
+        ++generation;
+        showMenu([]);
+    }
     form.addEventListener("submit", event => {
         event.preventDefault();
         if (composing) return;
         try {
-            addPending(tokens(draft.value, true).ready.map(parseWord));
+            commitDraft();
             const next = [...applied, ...pending];
             const unique = new Map(next.map(term => [JSON.stringify([term.field, term.value, term.group, term.start, term.before]), term]));
             go([...unique.values()]);

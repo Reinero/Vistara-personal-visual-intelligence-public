@@ -16,6 +16,7 @@ from PIL import Image, ImageCms, ImageOps, __version__, features
 from pvi_core.assets.adapters.files import has_link
 from pvi_core.assets.adapters.scope_files import directory_guard
 from pvi_core.kernel.tag_types import canonical, checksum, require
+from pvi_core.kernel.rendition_jobs import FAST_FIT_CODEC, LEGACY_CODEC, compatible_recipe
 from pvi_core.kernel.types import PVIError, uid
 
 RECIPES = {"fit1600": 1600, "fit2560": 2560}
@@ -33,7 +34,7 @@ def recipe(name):
         "color": "ICC_TO_SRGB_OR_ASSUME_SRGB",
         "alpha": "PRESERVE",
         "resize": "LANCZOS_NO_UPSCALE",
-        "codec": "MIN_PNG_WEBP_LOSSLESS_JPEG90_444_OPAQUE",
+        "codec": FAST_FIT_CODEC if name == "fit1600" else LEGACY_CODEC,
         "pillow": __version__,
         "webp": features.version("webp") if features.check("webp") else None,
         "jpeg": features.version("jpg"),
@@ -68,20 +69,21 @@ class RenditionFiles:
         unit = self.allocation_unit
         return (size + unit - 1) // unit * unit
 
-    def key(self, sha, name):
+    def key(self, sha, name, *, frozen=None):
         require(
             isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha),
             "RENDITION_IDENTITY_INVALID",
         )
-        return checksum({"asset_sha256": sha, "recipe": recipe(name)})
+        return checksum({"asset_sha256": sha, "recipe": frozen or recipe(name)})
 
     def needs_repair(self, sha, name):
         # An absent manifest can mean an intentional eviction or a never-viewed asset.
-        manifest = self.root / (self.key(sha, name) + ".json")
-        return manifest.is_file() and self.metadata(sha, name)["state"] != "READY"
+        meta = self.metadata(sha, name)
+        return meta["state"] != "READY" and (self.root / (meta["recipe_key"] + ".json")).is_file()
 
-    def metadata(self, sha, name):
-        key = self.key(sha, name)
+    def metadata(self, sha, name, *, frozen=None):
+        expected = (frozen or recipe(name)).copy()
+        key = self.key(sha, name, frozen=expected)
         missing = {"recipe_id": name, "recipe_key": key, "state": "MISSING"}
         if not self.root.exists():
             return missing
@@ -90,14 +92,22 @@ class RenditionFiles:
                 manifest = self.root / (key + ".json")
                 require(not has_link(manifest), "RENDITION_CORRUPT")
                 if not manifest.exists():
-                    return missing
+                    if frozen is not None or name != "fit1600":
+                        return missing
+                    expected["codec"] = LEGACY_CODEC
+                    key = checksum({"asset_sha256": sha, "recipe": expected})
+                    manifest = self.root / (key + ".json")
+                    require(not has_link(manifest), "RENDITION_CORRUPT")
+                    if not manifest.is_file():
+                        return missing
+                    missing["recipe_key"] = key
                 require(manifest.stat().st_size <= 16384, "RENDITION_CORRUPT")
                 envelope = json.loads(manifest.read_text(encoding="utf-8"))
                 data = envelope["data"]
                 require(
                     checksum(data) == envelope["checksum"]
                     and data["asset_sha256"] == sha
-                    and data["recipe"] == recipe(name)
+                    and data["recipe"] == expected
                     and data["recipe_key"] == key,
                     "RENDITION_CORRUPT",
                 )
@@ -146,8 +156,8 @@ class RenditionFiles:
         except (OSError, ValueError, KeyError, TypeError, PVIError):
             return missing | {"state": "BROKEN", "reason_code": "RENDITION_CORRUPT"}
 
-    def read(self, sha, name):
-        meta = self.metadata(sha, name)
+    def read(self, sha, name, *, frozen=None):
+        meta = self.metadata(sha, name, frozen=frozen)
         require(meta["state"] == "READY", "RENDITION_NOT_READY", "屏幕预览尚未准备", 409)
         path = self.root / f"{meta['recipe_key']}-{meta['content_hash']}.bin"
         with directory_guard(self.root):
@@ -290,14 +300,17 @@ class RenditionFiles:
                 return released
         require(False, "RENDITION_CACHE_FULL", "预览文件正被读取，请稍后重试", 409)
 
-    def generate(self, raw, sha, name, guard=lambda: None):
+    def generate(self, raw, sha, name, guard=lambda: None, *, frozen=None):
         from pvi_core.assets.raster import raster_source, source_digest
         require(source_digest(raw) == sha, "ASSET_CONTENT_CHANGED")
         with raster_source(raw, self.limits.max_pixels, recipe(name)["edge"]) as (image, _, __):
-            return self.generate_image(image, sha, name, guard)
+            return self.generate_image(image, sha, name, guard, frozen=frozen or recipe(name))
 
-    def generate_image(self, source, sha, name, guard=lambda: None):
-        key = self.key(sha, name)
+    def generate_image(self, source, sha, name, guard=lambda: None, *, frozen=None):
+        current = recipe(name)
+        spec = frozen or current
+        require(compatible_recipe(spec, current), "RENDITION_REPREPARE_REQUIRED")
+        key = self.key(sha, name, frozen=spec)
         with _slots:
             guard()
             with directory_guard(self.root.parent):
@@ -308,7 +321,7 @@ class RenditionFiles:
                 FileLock(str(self.root / (key + ".lock")), timeout=10),
             ):
                 try:
-                    _, existing = self.read(sha, name)
+                    _, existing = self.read(sha, name, frozen=frozen)
                     return existing
                 except (PVIError, OSError, ValueError):
                     pass
@@ -335,25 +348,33 @@ class RenditionFiles:
                     image = image.convert("RGBA" if alpha else "RGB")
                 image.thumbnail((RECIPES[name], RECIPES[name]), Image.Resampling.LANCZOS)
                 image.info.clear()  # EXIF orientation/ICC already applied; don't embed stale transforms.
-                best = None
-                for fmt, options in [("PNG", {}), ("WEBP", {"lossless": True, "exact": True})] + (
-                    [] if alpha else [("JPEG", {"quality": 90, "subsampling": 0})]
-                ):
-                    if fmt == "WEBP" and not features.check("webp"):
-                        continue
+
+                def encode(fmt, **options):
                     guard()
-                    buffer = io.BytesIO()
-                    image.save(buffer, format=fmt, **options)
-                    encoded = buffer.getvalue()
-                    if best is None or len(encoded) < len(best[0]):
-                        best = (encoded, fmt)
-                encoded, fmt = best
+                    with io.BytesIO() as buffer:
+                        image.save(buffer, format=fmt, **options)
+                        return buffer.getvalue(), fmt
+
+                png = encode("PNG")
+                jpeg = None if alpha else encode("JPEG", quality=90, subsampling=0)
+                candidates = [png]
+                if features.check("webp"):
+                    # Spend the full lossless search when it can compete with JPEG.
+                    fast = (
+                        spec["codec"] == FAST_FIT_CODEC
+                        and jpeg is not None
+                        and len(png[0]) > 3 * len(jpeg[0])
+                    )
+                    candidates.append(encode("WEBP", lossless=True, exact=True, method=0 if fast else 4))
+                if jpeg is not None:
+                    candidates.append(jpeg)
+                encoded, fmt = min(candidates, key=lambda candidate: len(candidate[0]))
                 require(len(encoded) <= 32 * 1024**2, "MEDIA_RESOURCE_LIMIT")
                 digest = hashlib.sha256(encoded).hexdigest()
                 filename = f"{key}-{digest}.bin"
                 data = {
                     "asset_sha256": sha,
-                    "recipe": recipe(name),
+                    "recipe": spec,
                     "recipe_key": key,
                     "content_hash": digest,
                     "width": image.width,
@@ -386,4 +407,4 @@ class RenditionFiles:
                             os.replace(temporary, target)
                         finally:
                             temporary.unlink(missing_ok=True)
-                    return self.metadata(sha, name)
+                    return self.metadata(sha, name, frozen=spec)

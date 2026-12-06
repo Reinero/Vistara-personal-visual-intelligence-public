@@ -32,8 +32,8 @@ class Assets:
     def rendition_content(self, sha, name):
         return self.files.rendition_content(sha, name)
 
-    def generate_rendition(self, raw, sha, name, guard):
-        return self.files.generate_rendition(raw, sha, name, guard)
+    def generate_rendition(self, raw, sha, name, guard, *, frozen=None):
+        return self.files.generate_rendition(raw, sha, name, guard, frozen=frozen)
 
     def navigation_file(self, tx, item, sha256):
         from pvi_core.kernel.tag_types import require
@@ -66,9 +66,9 @@ class Assets:
             )
 
     @contextmanager
-    def navigation_source(self, binding):
+    def navigation_source(self, binding, *, disk_only=False):
         with self.files.processing_input(
-            Path(binding["path"]), Path(binding["root"]), "preview", expected=binding["sha256"]
+            Path(binding["path"]), Path(binding["root"]), "preview", expected=binding["sha256"], disk_only=disk_only
         ) as (source, _):
             yield source
 

@@ -2,7 +2,7 @@
 
 const PostList = require("./models/post_list.js");
 const Post = require("./models/post.js");
-const { originalSupported, neighbors, prepare, release } = require("./pvi_detail_preview.js");
+const { originalSupported, neighbors, prepare, release, largeGif, animation } = require("./pvi_detail_preview.js");
 const router = require("./router.js");
 const { call } = require("./pvi_workstation.js");
 
@@ -218,6 +218,12 @@ function register() {
                 const post = await Post.get(asset, {noProgress:true});
                 if (ticket !== sequence) return;
                 const psd = post.assetFormat === "PSD";
+                if (largeGif(post)) {
+                    compositeRequest = animation(asset);
+                    const animated = await compositeRequest.promise;
+                    if (paint(animated)) fitted = true;
+                    return;
+                }
                 if (!psd && !entry) {
                     activePreview = entry = preview(asset);
                     fit = showFit(entry);

@@ -56,8 +56,8 @@ class LocalImageFiles:
     def rendition_content(self, sha, name):
         return self.renditions.read(sha, name)
 
-    def generate_rendition(self, raw, sha, name, guard):
-        return self.renditions.generate(raw, sha, name, guard)
+    def generate_rendition(self, raw, sha, name, guard, *, frozen=None):
+        return self.renditions.generate(raw, sha, name, guard, frozen=frozen)
 
     def validate_root(self, root: str) -> Path:
         p = Path(root).expanduser()
@@ -129,7 +129,7 @@ class LocalImageFiles:
         return stream_verified_source(path, root, maximum, expected=expected, output=output, guard=guard)
 
     @contextmanager
-    def processing_input(self, path, root, stage, *, expected=None):
+    def processing_input(self, path, root, stage, *, expected=None, disk_only=False):
         maximum = self.source_limit(stage)
         try:
             size = path.stat().st_size
@@ -138,7 +138,7 @@ class LocalImageFiles:
         if size > maximum:
             raise PVIError("FILE_TOO_LARGE", "文件超过当前处理阶段的源文件限额。", 422,
                            size_bytes=size)
-        if size <= INLINE_SOURCE_BYTES:
+        if size <= INLINE_SOURCE_BYTES and not disk_only:
             try:
                 raw, info = self.snapshot(path, root)
             except PVIError as exc:

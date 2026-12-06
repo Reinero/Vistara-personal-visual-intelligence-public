@@ -10,13 +10,13 @@ def ready():
 
 
 class DesktopFrontend:
-    def __init__(self, app, port, token, sessions, request_shutdown=None, read_thumbnail=None):
+    def __init__(self, app, port, token, sessions, request_shutdown=None, read_thumbnail=None, gif_playback=None):
         from services.webui.client import PVI, create_client
 
         self.backend = app
         self.client = create_client(
             PVI(f"http://127.0.0.1:{port}", token), DIST, port, sessions=sessions,
-            request_shutdown=request_shutdown, read_thumbnail=read_thumbnail,
+            request_shutdown=request_shutdown, read_thumbnail=read_thumbnail, gif_playback=gif_playback,
         )
 
     async def __call__(self, scope, receive, send):

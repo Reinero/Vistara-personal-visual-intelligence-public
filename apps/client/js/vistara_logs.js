@@ -261,6 +261,42 @@ function systemLogs() {
     dedupe.addEventListener("change",()=>paint());
     const filters = element("form", "", {class: "pvi-system-log-filters"});
 
+    function showFailures(row, group, label) {
+        const dialog = element("dialog", "", {"aria-label": "入库失败文件"});
+        const entries = element("ul");
+        const message = element("p", "", {role: "status"});
+        let after = "";
+        const more = button("加载更多", loadPage);
+        async function loadPage() {
+            more.disabled = true;
+            message.textContent = "正在读取失败文件…";
+            try {
+                const page = await call("log_ingest_failures", row.id, {}, {group, after, limit: 50});
+                for (const file of page.items) {
+                    const entry = element("li");
+                    const reason = row.errors.find(error => error.code === file.code);
+                    entry.append(element("strong", file.path || "历史回执未记录路径"),
+                        element("p", file.message || (reason ? reason.message : file.code)), element("code", file.code));
+                    entries.append(entry);
+                }
+                after = page.next_cursor;
+                more.hidden = !after;
+                message.textContent = "已显示 " + number.format(entries.children.length) + " 条原始失败回执";
+            } catch (error) {
+                message.textContent = error.message;
+                more.textContent = "重新读取";
+            } finally {
+                more.disabled = false;
+            }
+        }
+        dialog.append(element("h3", label), element("p", row.collection || row.title),
+            button("关闭", () => dialog.close()), entries, message, more);
+        panel.append(dialog);
+        dialog.addEventListener("close", () => dialog.remove(), {once: true});
+        dialog.showModal();
+        loadPage();
+    }
+
     function render(row) {
         const item = element("li", "", {"data-level": row.level});
         const body=element("div","",{class:"log-event"});
@@ -268,8 +304,11 @@ function systemLogs() {
         const heading = element("div", "", {class: "pvi-system-log-title"});
         heading.append(element("strong", row.title));
         if (row.import_resolution) {
-            heading.append(element("small", row.import_resolution === "RESOLVED" ? "已解决" : "部分已解决",
-                {class: "log-resolution"}));
+            const badge = element("small", row.import_resolution === "RESOLVED" ? "已解决" : "部分已解决",
+                {class: "log-resolution"});
+            if (row.import_resolution === "RESOLVED") badge.prepend(element("span", "√ ",
+                {class: "log-resolved-check", "aria-hidden": "true"}));
+            heading.append(badge);
         }
         item.append(element("time",localTime(row.at),{datetime:row.at}),
             element("span",levels[row.level]||row.level,{class:"pvi-system-level"}),
@@ -283,6 +322,31 @@ function systemLogs() {
         for (const error of row.errors) {
             body.append(element("p", (error.count ? number.format(error.count) + " 项 · " : "") + error.message));
         }
+        if (row.action === "workflows.library_ingest" && (row.progress || row.import_resolution || row.ingest_failures)) {
+            body.append(button("查看跳过格式与支持格式", async () => {
+                const dialog = element("dialog", "", {"aria-label": "扫描文件格式"});
+                const content = element("div", "正在读取格式明细…");
+                dialog.append(element("h3", "扫描文件格式"), content, button("关闭", () => dialog.close()));
+                panel.append(dialog);
+                dialog.addEventListener("close", () => dialog.remove(), {once: true});
+                dialog.showModal();
+                try {
+                    const data = await call("log_ingest_formats", row.id);
+                    const skipped = Object.entries(data.skipped).map(([ext, n]) => ext + " × " + number.format(n));
+                    content.replaceChildren(element("h4", "本次按格式跳过"),
+                        element("p", skipped.join("、") || "无"),
+                        element("h4", "当前可尝试入库的扩展名"),
+                        element("p", data.supported.map(ext => "." + ext).join("、")));
+                } catch (error) { content.textContent = error.message; }
+            }));
+        }
+        if (row.ingest_failures) {
+            const labels = {decode:"解码失败", limit:"超出限制", format:"格式问题", other:"其他失败"};
+            for (const [group, count] of Object.entries(row.ingest_failures.groups)) {
+                if (count) body.append(button((row.import_resolution ? "查看原扫描" : "查看") + labels[group] + "文件",
+                    () => showFailures(row, group, labels[group])));
+            }
+        }
         if (row.id) {
             const details = element("details");
             details.append(element("summary", "技术详情"), element("code", row.action + " · " + row.id));
@@ -293,8 +357,8 @@ function systemLogs() {
         }
         item.append(button("复制",async()=>{
             try{
-                await navigator.clipboard.writeText([localTime(row.at),row.title,row.action,row.id,
-                    row.phase, ...Array.from(numbers.children, node=>node.textContent),
+                await navigator.clipboard.writeText([localTime(row.at),row.title,row.collection,row.action,row.id,
+                    row.phase,row.outcome, ...Array.from(numbers.children, node=>node.textContent),
                     ...row.errors.map(error=>error.code+" "+error.message)].filter(Boolean).join(" · "));
                 status.textContent="已复制日志。";
             }catch(error){status.textContent=error.message;}
