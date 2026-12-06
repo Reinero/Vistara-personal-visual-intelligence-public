@@ -17,7 +17,7 @@ from typing import Literal
 from PIL import Image, UnidentifiedImageError
 
 from pvi_core.assets.external_decode_cache import decode_model_image
-from pvi_core.assets.jpeg_preview import JPEG_HEADER_LIMIT, LARGE_JPEG_MAX_SOURCE_PIXELS, open_preview_source
+from pvi_core.assets.jpeg_preview import JPEG_HEADER_LIMIT, LARGE_JPEG_MAX_SOURCE_PIXELS, completed_progressive_scans, open_preview_source
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
 
@@ -96,6 +96,50 @@ def animated_webp(raw):
     if int.from_bytes(header[4:8], "little") + 8 > source_size(raw):
         raise PVIError("IMAGE_DECODE_FAILED", "动画 WebP 文件不完整。", 422)
     return True
+
+
+def _write_first_webp_frame(raw, destination):
+    # Keep the animation canvas and blend flags so an offset or transparent frame
+    # still renders as it would in the original. ImageMagick decodes all frames
+    # before selecting [0] if it receives the full animation.
+    invalid = "动画 WebP 首帧结构不完整。"
+    with raw.path.open("rb") as source:
+        header = source.read(30)
+        end = int.from_bytes(header[4:8], "little") + 8
+        if (len(header) != 30 or header[16:20] != b"\x0a\0\0\0"
+                or not 30 <= end <= raw.size):
+            raise PVIError("IMAGE_DECODE_FAILED", invalid, 422)
+        flags = header[20] & ~0x04  # XMP is not needed for the rendered image.
+        chunks = {}
+        while source.tell() + 8 <= end:
+            offset = source.tell()
+            kind, length = struct.unpack("<4sI", source.read(8))
+            padded = length + (length & 1)
+            if offset + 8 + padded > end:
+                raise PVIError("IMAGE_DECODE_FAILED", invalid, 422)
+            if kind in (b"ICCP", b"ANIM", b"ANMF", b"EXIF"):
+                chunks.setdefault(kind, (offset, 8 + padded))
+            if b"ANMF" in chunks and (not flags & 0x08 or b"EXIF" in chunks):
+                break
+            source.seek(padded, os.SEEK_CUR)
+        if (chunks.get(b"ANIM", (0, 0))[1] != 14
+                or chunks.get(b"ANMF", (0, 0))[1] < 32):
+            raise PVIError("IMAGE_DECODE_FAILED", invalid, 422)
+        if b"EXIF" not in chunks:
+            flags &= ~0x08
+
+        riff_size = 22 + sum(size for _, size in chunks.values())
+        with destination.open("xb") as output:
+            output.write(b"RIFF" + struct.pack("<I", riff_size) + header[8:20]
+                         + bytes([flags]) + header[21:])
+            for offset, remaining in chunks.values():
+                source.seek(offset)
+                while remaining:
+                    block = source.read(min(remaining, 1024**2))
+                    if not block:
+                        raise PVIError("IMAGE_DECODE_FAILED", invalid, 422)
+                    output.write(block)
+                    remaining -= len(block)
 
 
 def raster_format(raw):
@@ -214,6 +258,9 @@ def _convert(raw, fmt, edge, max_pixels, known_size, *, source_limit=None, lossl
         if fmt == "PSD":
             path = directory / "composite"
             _write_psd_composite(raw, path)
+        elif fmt == "WEBP" and isinstance(raw, DiskRaster) and animated_webp(raw):
+            path = directory / "first-frame.webp"
+            _write_first_webp_frame(raw, path)
         elif isinstance(raw, DiskRaster):
             path = raw.path
         else:
@@ -326,6 +373,18 @@ def raster_source(raw, max_pixels, edge, *, analysis=False):
                 if image.width * image.height <= max_pixels and (
                     not analysis or max(image.size) ** 2 <= MODEL_PIXELS
                 ):
+                    if fmt == "JPEG" and image.info.get("progressive") and not raw.endswith(b"\xff\xd9"):
+                        start = image.fp.tell()
+                        try:
+                            image.load()
+                        except OSError as exc:
+                            if "image file is truncated" not in str(exc):
+                                raise
+                            prefix = completed_progressive_scans(raw, start, image.layer)
+                            if prefix is None:
+                                raise
+                            image = stack.enter_context(Image.open(BytesIO(prefix)))
+                            image.load()
                     yield image, fmt, original
                     return
                 size = image.size

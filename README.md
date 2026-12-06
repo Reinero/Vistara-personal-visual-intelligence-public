@@ -7,8 +7,8 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机用 WD SwinV2 和 PixAI 预测标签，按动漫人脸聚类整理角色插画。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.2.20/PVI-0.2.20-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.2.20" title="v0.2.20 Early Access · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Early_Access-v0.2.20-8250DF" alt="v0.2.20 Early Access · 版本说明、源码与 SHA-256"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.2.21/PVI-0.2.21-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.2.21" title="v0.2.21 Early Access · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Early_Access-v0.2.21-8250DF" alt="v0.2.21 Early Access · 版本说明、源码与 SHA-256"></a>
   <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml" title="Public CI · main"><img src="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml/badge.svg?branch=main" alt="Public CI · main"></a>
   <a href="LICENSE" title="许可证 GPL-3.0-only"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0--only-0969DA" alt="许可证 GPL-3.0-only"></a>
 </p>
@@ -130,7 +130,7 @@ flowchart LR
 
 ```powershell
 git clone https://github.com/Reinero/Vistara-personal-visual-intelligence-public.git
-cd personal-visual-intelligence-public
+cd Vistara-personal-visual-intelligence-public
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1 -Launch
 ```
 

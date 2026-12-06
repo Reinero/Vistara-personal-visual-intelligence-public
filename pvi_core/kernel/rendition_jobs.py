@@ -5,6 +5,14 @@ from pvi_core.kernel.tag_types import checksum, require
 KIND = "assets.rendition_prepare"
 VERSION = "asset-rendition-v1"
 BACKFILL_VERSION = "asset-rendition-backfill-v1"
+LEGACY_CODEC = "MIN_PNG_WEBP_LOSSLESS_JPEG90_444_OPAQUE"
+FAST_FIT_CODEC = "MIN_PNG_WEBP_LOSSLESS_M0_IF_PNG_GT_3JPEG90_444"
+
+
+def compatible_recipe(frozen, current):
+    return frozen == current or (
+        current["codec"] == FAST_FIT_CODEC and frozen == (current | {"codec": LEGACY_CODEC})
+    )
 
 
 def validate_payload(value):
@@ -117,7 +125,7 @@ def validate_recipe(value):
         and r["color"] == "ICC_TO_SRGB_OR_ASSUME_SRGB"
         and r["alpha"] == "PRESERVE"
         and r["resize"] == "LANCZOS_NO_UPSCALE"
-        and r["codec"] == "MIN_PNG_WEBP_LOSSLESS_JPEG90_444_OPAQUE"
+        and (r["codec"] == LEGACY_CODEC or (r["name"] == "fit1600" and r["codec"] == FAST_FIT_CODEC))
         and isinstance(r["pillow"], str)
         and bool(r["pillow"])
         and all(r[k] is None or isinstance(r[k], str) for k in ("webp", "jpeg", "zlib", "lcms")),

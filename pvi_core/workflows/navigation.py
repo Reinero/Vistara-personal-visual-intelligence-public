@@ -3,7 +3,7 @@
 import hashlib
 import io
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from threading import BoundedSemaphore, Lock
 
 from PIL import Image, ImageOps
@@ -418,6 +418,32 @@ class BrowseNavigation:
             self.describe(data)
             self.psd_cached = digest, data
             return data
+
+    @contextmanager
+    def gif_playback(self, ticket):
+        value = self.open_media(ticket)
+        item = value["file"]
+        require(value["stamp"].get("allow_original") and "original" in value["variants"],
+                "NAVIGATION_CONTEXT_INVALID", status=403)
+        require(item["format"] == "GIF", "MEDIA_DESCRIPTION_INVALID")
+        require(item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES, "MEDIA_RESOURCE_LIMIT")
+        require(self.slots.acquire(blocking=False), "MEDIA_BUSY", status=429)
+        try:
+            with self.store.read() as tx:
+                self.assert_stamp(tx, value["origin"], value["stamp"])
+                binding = self.assets.navigation_file(tx, item, value["sha256"])
+            with self.assets.navigation_source(binding, disk_only=True) as source:
+                with source.path.open("rb") as stream:
+                    header = stream.read(10)
+                require(header[:6] in (b"GIF87a", b"GIF89a")
+                        and int.from_bytes(header[6:8], "little") == item["width"]
+                        and int.from_bytes(header[8:10], "little") == item["height"], "MEDIA_DESCRIPTION_INVALID")
+                with self.store.read() as tx:
+                    self.assert_stamp(tx, value["origin"], value["stamp"])
+                    self.assets.navigation_file(tx, item, value["sha256"])
+                yield source.path
+        finally:
+            self.slots.release()
 
     def media(self, ticket, variant):
         value = self.open_media(ticket)

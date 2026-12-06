@@ -125,17 +125,61 @@ function prepare(id, original = false, psd = false, requireComposite = false) {
     return entry;
 }
 
-function take(scope, id, original, psd = false) {
+function largeGif(post) {
+    return post.mimeType === "image/gif" && post.fileSize > 32 * 1024 * 1024
+        && post.canvasWidth * post.canvasHeight * 4 <= 32 * 1024 * 1024;
+}
+
+function animation(id) {
+    const abort = new AbortController();
+    const image = new Image();
+    const promise = new Promise((resolve, reject) => {
+        let frame;
+        function ready() {
+            cancelAnimationFrame(frame);
+            image.onload = null;
+            image.dataset.pviReadyAt = performance.now();
+            resolve(image);
+        }
+        function checkSize() {
+            // A GIF can paint progressively as soon as the decoder knows its canvas.
+            // decode() on an offscreen animated image waits for the full resource.
+            if (image.naturalWidth) ready();
+            else frame = requestAnimationFrame(checkSize);
+        }
+        image.onload = ready;
+        image.onerror = () => {
+            if (abort.signal.aborted) return;
+            if (!image.title) {
+                image.title = "动画暂不可用，当前显示静态预览。";
+                image.src = "/media/" + encodeURIComponent(id) + "/detail";
+            } else {
+                cancelAnimationFrame(frame);
+                reject(new Error("动画和静态预览均无法加载。"));
+            }
+        };
+        abort.signal.addEventListener("abort", () => {
+            cancelAnimationFrame(frame);
+            image.removeAttribute("src");
+            reject(new Error("预览加载已取消"));
+        }, {once:true});
+        image.src = "/media/" + encodeURIComponent(id) + "/animation";
+        checkSize();
+    });
+    return {abort, promise};
+}
+
+function take(scope, id, original, psd = false, gif = false) {
     const key = scope + ":" + id;
-    const entry = !original && !psd && prepared.get(key);
+    const entry = !original && !psd && !gif && prepared.get(key);
     if (entry) prepared.delete(key);
-    if (psd && prepared.has(key)) {
+    if ((psd || gif) && prepared.has(key)) {
         const regular = prepared.get(key);
         prepared.delete(key);
         regular.abort.abort();
         regular.promise.then(release, () => {});
     }
-    const task = entry || prepare(id, original, psd);
+    const task = gif ? animation(id) : entry || prepare(id, original, psd);
     activeEntry = task;
     return task.promise;
 }
@@ -201,4 +245,4 @@ function originalSupported(post) {
     return browserFormats.includes(post.mimeType) && post.canvasWidth * post.canvasHeight * 4 <= budget && post.fileSize <= budget;
 }
 
-module.exports = {rememberPage, neighbors, take, warm, clear, release, prepare, opening, originalSupported, psdCompositeUrl};
+module.exports = {rememberPage, neighbors, take, warm, clear, release, prepare, opening, originalSupported, psdCompositeUrl, largeGif, animation};

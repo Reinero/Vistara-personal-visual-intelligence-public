@@ -39,7 +39,7 @@ class PostMainController extends BasePostController {
         const image = measure("image", postRequest.then(post => {
             if (router.ctx !== ctx) throw new Error("预览加载已取消");
             original = preferOriginal && preview.originalSupported(post);
-            return preview.take(scope, parameters.id, original, post.assetFormat === "PSD");
+            return preview.take(scope, parameters.id, original, post.assetFormat === "PSD", preview.largeGif(post));
         })).then(ready => {
             if (router.ctx !== ctx) {
                 preview.release(ready);

@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from io import BytesIO
+import re
 
 from PIL import Image, JpegImagePlugin
 
@@ -10,6 +11,42 @@ from pvi_core.kernel.types import PVIError
 LARGE_JPEG_MAX_SOURCE_PIXELS = 400_000_000
 LARGE_JPEG_MAX_DECODED_PIXELS = 8_000_000
 JPEG_HEADER_LIMIT = 8 * 1024**2
+_SCAN_MARKER = re.compile(b"\xff(?=[^\xff\x00\xd0-\xd7])")
+
+
+def completed_progressive_scans(raw, start, layers):
+    """Keep complete contiguous scans, beginning with DC for every component."""
+    count = len(layers)
+    header = start - (8 + 2 * count)
+    if header < 0 or raw[header:header + 2] != b"\xff\xda" or raw[header + 4] != count:
+        return None
+    if (set(raw[header + 5:start - 3:2]) != {layer[0] for layer in layers}
+            or raw[start - 3:start - 1] != b"\0\0" or raw[start - 1] >> 4):
+        return None
+    last_complete = None
+    for index in range(128):
+        marker = _SCAN_MARKER.search(raw, start)
+        if marker is None:
+            break
+        pos = marker.start()
+        boundary = pos
+        # Progressive encoders can redefine Huffman tables between scans.
+        while raw[pos:pos + 2] == b"\xff\xc4":
+            table_size = int.from_bytes(raw[pos + 2:pos + 4], "big")
+            if table_size < 19:
+                break
+            pos += 2 + table_size
+        if raw[pos:pos + 2] != b"\xff\xda":
+            break
+        length = int.from_bytes(raw[pos + 2:pos + 4], "big")
+        if pos + 2 + length > len(raw) or length < 8 or length != 6 + 2 * raw[pos + 4]:
+            break
+        if boundary <= start:
+            break
+        if index:
+            last_complete = boundary
+        start = pos + 2 + length
+    return raw[:last_complete] + b"\xff\xd9" if last_complete is not None else None
 
 
 def _baseline_size(raw):

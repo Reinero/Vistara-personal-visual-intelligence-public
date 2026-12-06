@@ -36,6 +36,14 @@ class CatalogItem:
     details: dict | None = None
 
 
+def record_thumbnail(counts, reference, written=False):
+    if not reference:
+        return {}
+    category = ("thumb_digikam" if reference.startswith("digikam-")
+                else "thumb_generated" if written else "thumb_cached")
+    counts[category] += 1
+    return {"thumbnail": category}
+
 
 def inspect_window(paths, executor, inspect, root):
     def submit(path):
@@ -188,6 +196,10 @@ class LibraryWorkflows:
                 return False
             if stopping.is_set():
                 return False
+            reused_ids = [item.asset_id for item in items if item.asset_id and item.state == "SUCCEEDED"]
+            references = dict(tx.connection.execute(text(
+                "SELECT asset_id,thumbnail_ref FROM assets WHERE asset_id IN (SELECT value FROM json_each(:ids))"
+            ), {"ids": json.dumps(reused_ids)}).tuples().all()) if reused_ids else {}
             for item in items:
                 if item.state == "SEEN":
                     self.assets.seen(tx, library_id, item.path, token)
@@ -209,12 +221,14 @@ class LibraryWorkflows:
                             if item.info.thumbnail_written or previous_ref != ref:
                                 next_counts["thumbnail_candidates"] += 1
                                 details = {"thumbnail_candidate": True}
+                        details = (details or {}) | record_thumbnail(next_counts, ref, item.info.thumbnail_written)
                         asset_id = self.assets.record(tx, library_id, item.path, item.info, token)
                         if catalog_mode:
                             tx.connection.execute(text(
                                 "DELETE FROM digikam_catalog_files WHERE library_id=:lib AND path=:path"
                             ), {"lib": library_id, "path": path_key(item.path)})
                     else:
+                        details = record_thumbnail(next_counts, references.get(asset_id))
                         self.assets.seen(tx, library_id, item.path, token)
                 if state == "FAILED":
                     self.assets.failed_file(tx, library_id, item.path, code, token, stamp=stamp)
@@ -305,7 +319,9 @@ class LibraryWorkflows:
                         else:
                             reused = self.assets.reuse(tx, job["library_id"], path, token)
                         if reused:
-                            self.jobs.item(tx, identity, token, key, "SUCCEEDED", asset_id=reused)
+                            ref = tx.connection.execute(text("SELECT thumbnail_ref FROM assets WHERE asset_id=:id"), {"id": reused}).scalar()
+                            self.jobs.item(tx, identity, token, key, "SUCCEEDED", asset_id=reused,
+                                           details=record_thumbnail(counts, ref))
                             count_result("SUCCEEDED")
                             self.jobs.checkpoint(tx, identity, token, counts)
                     if reused:
@@ -314,7 +330,8 @@ class LibraryWorkflows:
                 with self.store.write() as tx:
                     self.jobs.guard(tx, identity, token)
                     asset_id = self.assets.record(tx, job["library_id"], path, info, token)
-                    self.jobs.item(tx, identity, token, key, "SUCCEEDED", asset_id=asset_id)
+                    self.jobs.item(tx, identity, token, key, "SUCCEEDED", asset_id=asset_id,
+                                   details=record_thumbnail(counts, info.thumbnail_ref, info.thumbnail_written))
                     count_result("SUCCEEDED")
                     self.jobs.checkpoint(tx, identity, token, counts)
             except PVIError as exc:
@@ -342,6 +359,8 @@ class LibraryWorkflows:
             ).scalar_one()
         root = Path(library["root"])
         counts = dict(job["checkpoint"] or {"processed": 0, "succeeded": 0, "failed": 0, "skipped": 0})
+        for category in ("thumb_digikam", "thumb_cached", "thumb_generated"):
+            counts.setdefault(category, 0)
         if catalog_only and not job["retry_of"] and not counts["processed"] and "stage" not in counts:
             counts.setdefault("thumbnail_candidates", 0)
         retry_only_failed = catalog_only and job["payload"].get("retry_only_failed", False)

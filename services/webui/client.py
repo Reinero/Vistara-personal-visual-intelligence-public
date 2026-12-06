@@ -15,6 +15,8 @@ from unicodedata import normalize
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from uuid import UUID
 
+from starlette.concurrency import run_in_threadpool
+
 from fastapi import FastAPI, Query
 from fastapi import Request as BrowserRequest
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
@@ -281,7 +283,26 @@ def query_identity(page, rule):
     return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
 
 
-def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read_thumbnail=None):
+class GifPlaybackResponse(Response):
+    """Own the verified disk snapshot until delivery finishes or the client disconnects."""
+    def __init__(self, snapshot):
+        super().__init__()
+        self.snapshot = snapshot
+
+    async def __call__(self, scope, receive, send):
+        try:
+            path = await run_in_threadpool(self.snapshot.__enter__)
+        except PVIError as exc:
+            raise PreviewError(exc.status, exc.message, exc.code) from exc
+        try:
+            response = FileResponse(path, media_type="image/gif", headers={"Cache-Control": "no-store"})
+            response.chunk_size = 1024 * 1024
+            await response(scope, receive, send)
+        finally:
+            self.snapshot.__exit__(None, None, None)
+
+
+def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read_thumbnail=None, gif_playback=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     session = secrets.token_urlsafe(32)
     def valid_cookie(request):
@@ -1002,7 +1023,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         return Response(raw, media_type=mime, headers={"Cache-Control": "no-store"})
 
     @app.get("/media/{aid}/{variant}")
-    def media(aid: UUID, variant: Literal["thumbnail", "original", "detail", "psd-composite"]):
+    def media(aid: UUID, variant: Literal["thumbnail", "original", "detail", "psd-composite", "animation"]):
         headers = {}
         if variant == "thumbnail":
             try:
@@ -1017,11 +1038,15 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 "origin": {"kind": "CATALOG", "filters": catalog_filters()},
                 "current_asset_id": str(aid),
             }
-            path = "/api/browse/navigation/detail?asset_only=true" + ("&original=true" if variant == "original" else "")
+            path = "/api/browse/navigation/detail?asset_only=true" + ("&original=true" if variant in {"original", "animation"} else "")
             for attempt in range(2):
                 try:
                     start = perf_counter()
                     result = pvi.read(path, request)
+                    if variant == "animation":
+                        if gif_playback is None:
+                            raise PreviewError(503, "动画播放暂不可用")
+                        return GifPlaybackResponse(gif_playback(result["current"]["media_ticket"]))
                     token_ready = perf_counter()
                     params = urlencode({"ticket": result["current"]["media_ticket"], "variant": variant})
                     raw, mime, timing = pvi.read(f"/api/browse/media?{params}", image=True, timed=True)

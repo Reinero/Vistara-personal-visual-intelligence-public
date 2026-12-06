@@ -1,6 +1,6 @@
 """Recoverable rendition preparation through assets and jobs public seams."""
 
-from pvi_core.kernel.rendition_jobs import BACKFILL_VERSION, VERSION, validate_payload
+from pvi_core.kernel.rendition_jobs import BACKFILL_VERSION, VERSION, compatible_recipe, validate_payload
 from pvi_core.kernel.tag_types import checksum, require
 from pvi_core.kernel.types import PVIError
 
@@ -34,7 +34,7 @@ class RenditionPreparation:
         validate_payload(payload)
         require(payload["store_id"] == self.store.local_user(tx), "RENDITION_TASK_INVALID")
         require(
-            payload["recipe"] == self.assets.rendition_recipe(payload["recipe_id"]),
+            compatible_recipe(payload["recipe"], self.assets.rendition_recipe(payload["recipe_id"])),
             "RENDITION_REPREPARE_REQUIRED",
         )
         return self.assets.navigation_file(tx, payload["file"], payload["asset_sha256"])
@@ -75,7 +75,7 @@ class RenditionPreparation:
         validate_payload(payload)
         require(
             payload["store_id"] == self.store.local_user(tx)
-            and payload["recipe"] == self.assets.rendition_recipe(payload["recipe_id"]),
+            and compatible_recipe(payload["recipe"], self.assets.rendition_recipe(payload["recipe_id"])),
             "RENDITION_REPREPARE_REQUIRED",
         )
         view = self.selections.get(tx, payload["selection_id"])
@@ -117,7 +117,9 @@ class RenditionPreparation:
                 binding = self.validate(tx, payload)
             with self.assets.navigation_source(binding) as raw:
                 guard()
-                result = self.assets.generate_rendition(raw, payload["asset_sha256"], payload["recipe_id"], guard)
+                result = self.assets.generate_rendition(
+                    raw, payload["asset_sha256"], payload["recipe_id"], guard, frozen=payload["recipe"]
+                )
             guard()
             with self.store.write() as tx:
                 live = self.jobs.get(tx, job["job_id"])

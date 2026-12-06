@@ -1,6 +1,8 @@
 """Local user-visible audit and worker activity without request payload disclosure."""
 
 import json
+from collections import Counter
+from pathlib import PureWindowsPath
 from typing import Literal
 from uuid import UUID
 
@@ -8,6 +10,7 @@ from fastapi import Query, Request
 from sqlalchemy import text
 
 from pvi_core.jobs.adapters.repository import QUEUE_PRIORITY
+from pvi_core.assets.raster import EXTENSIONS
 from pvi_core.jobs.ingest_failures import FailureGroup
 from pvi_core.jobs.public import COLLECTION_FOLLOWUP
 from pvi_core.kernel.tag_types import require
@@ -20,7 +23,7 @@ from services.api.collection_failures import (
 
 REASONS = {
     "PIXEL_LIMIT_EXCEEDED": "图片像素超过本项目的入库上限，请检查图像尺寸或项目限额。",
-    "IMAGE_DECODE_FAILED": "图片无法解码，请确认原图能正常打开，再重试失败项。",
+    "IMAGE_DECODE_FAILED": "入库器未能完整解码图片。查看器可能容忍截断或编码异常；可从可靠来源恢复文件后重试。",
     "ASSET_FILE_MISSING": "找不到原文件，请确认磁盘已连接且路径有效。",
     "CHANGED_DURING_READ": "文件在读取过程中发生变化，请等写入结束后重试。",
     "ASSET_CONTENT_CHANGED": "原文件内容有变动，请重新扫描该合集。",
@@ -229,7 +232,7 @@ def _work_summary(action, state, data, *, source_batches=None, people_total=None
               if not (automatic_index and key == "chunks")
               if not (action == "assets.scope_prepare" and key == "reused")
               if (value := _count(data.get(key))) is not None and (value or key not in {"failed", "skipped"})]
-    if action == "workflows.scoped_ingest":
+    if action in {"workflows.scoped_ingest", "workflows.library_ingest"}:
         classified = 0
         for key, label in (("thumb_digikam", "复用 digiKam 缩略图"), ("thumb_cached", "复用 PVI 缓存"),
                            ("thumb_generated", "本次新生成缩略图")):
@@ -237,7 +240,7 @@ def _work_summary(action, state, data, *, source_batches=None, people_total=None
                 counts.append({"label": label, "value": value})
                 classified += value
         unclassified = (_count(data.get("succeeded")) or 0) - classified
-        if unclassified > 0:
+        if unclassified > 0 or (action == "workflows.library_ingest" and "thumb_cached" in data):
             counts.append({"label": "此前成功项（无本次缩略图分类）", "value": unclassified})
     if action == "assets.scope_prepare":
         checked, skipped = _count(data.get("hashed")), _count(data.get("excluded"))
@@ -288,6 +291,8 @@ def _work_summary(action, state, data, *, source_batches=None, people_total=None
                    else "预测记录已处理，搜索结果以已发布的标签索引为准。")
         if "publication_target_revision" in data:
             outcome = "本批预测已保存。搜索进度见标签索引状态。"
+    if action == "workflows.library_ingest" and data.get("succeeded") and "thumb_cached" not in data:
+        outcome = "此次历史任务未记录复用 digiKam、复用 PVI 和新生成缩略图的数量。"
     if cleanup_index:
         outcome = ("已发布清理后的搜索索引。模型推理任务为 0。"
                    if state == "SUCCEEDED" else "仅更新搜索索引。模型推理任务为 0。")
@@ -302,13 +307,31 @@ def register_system_logs(app, container, mutate):
                 "INGEST_FAILURES_UNAVAILABLE", "此任务没有可查看的入库失败明细。", 404)
         return job
 
+    @app.get("/api/system/logs/jobs/{identity}/formats")
+    def ingest_formats(identity: UUID):
+        with container.store.read() as tx:
+            job = container.jobs.get(tx, str(identity))
+            require(job["kind"] == "workflows.library_ingest", "INGEST_FORMATS_UNAVAILABLE", status=404)
+            counts = Counter()
+            for key, path in tx.connection.execute(text("""
+                SELECT item_key,json_extract(details_json,'$.path') FROM job_items
+                WHERE job_id=:job AND state='SKIPPED' AND error_code='UNSUPPORTED_FORMAT'
+            """), {"job": str(identity)}):
+                name = key[9:] if key.startswith("SCANPATH:") else path
+                suffix = (PureWindowsPath(name).suffix.lower() or "无扩展名") if name else "历史路径未记录"
+                counts[suffix] += 1
+        return {"skipped": dict(counts.most_common()), "supported": sorted(EXTENSIONS)}
+
     @app.get("/api/system/logs/jobs/{identity}/failures")
     def ingest_failures(identity: UUID, group: FailureGroup, after: str = Query("", max_length=32768),
                         limit: int = Query(50, ge=1, le=100)):
         with container.store.read() as tx:
             job = failed_ingest(tx, identity)
             root = container.assets.library(tx, job["library_id"])["root"]
-            return list_failures(container, tx, job, root, group, after, limit)
+            page = list_failures(container, tx, job, root, group, after, limit)
+            for item in page["items"]:
+                item["message"] = REASONS.get(item["code"], "请查看错误码。")
+            return page
 
     @app.get("/api/system/logs/jobs/{identity}/failure-file")
     def ingest_failure_file(identity: UUID, key: str = Query(..., min_length=1, max_length=32768)):
@@ -480,7 +503,7 @@ def register_system_logs(app, container, mutate):
                 SELECT * FROM resolution
                 WHERE (:module='all' OR module=:module)
                   AND (:level='all' OR (:level='RESOLVED' AND resolved)
-                       OR CASE WHEN resolved THEN 'INFO' ELSE severity END=:level)
+                       OR severity=:level)
                   AND (:before IS NULL OR cursor<:before)
                   AND (:keyword='' OR instr(lower(coalesce(action,'')),:keyword)>0
                        OR instr(lower(coalesce(entity_id,'')),:keyword)>0
@@ -524,21 +547,20 @@ def register_system_logs(app, container, mutate):
             for r in rows[:limit]:
                 errors = []
                 ingress = {}
-                if r["status"] in {"FAILED", "PARTIAL"} and not r["resolved"]:
-                    current_only = (" AND " + UNRESOLVED_IMPORT_ITEM
-                                    if r["action"] == "workflows.library_ingest" else "")
+                if r["status"] in {"FAILED", "PARTIAL"}:
+                    ingest = r["action"] == "workflows.library_ingest"
+                    unresolved = ("0" if r["resolved"] else
+                                  "CASE WHEN " + UNRESOLVED_IMPORT_ITEM + " THEN 1 ELSE 0 END" if ingest else "1")
                     failures = tx.connection.execute(text(
-                        "SELECT coalesce(error_code,'TASK_FAILED'),count(*) FROM job_items i "
-                        "WHERE job_id=:id AND state='FAILED'" + current_only +
-                        " GROUP BY error_code ORDER BY count(*) DESC"
+                        "SELECT coalesce(error_code,'TASK_FAILED'),count(*),sum(" + unresolved + ") "
+                        "FROM job_items i WHERE job_id=:id AND state='FAILED' "
+                        "GROUP BY error_code ORDER BY 3 DESC, 2 DESC"
                     ), {"id": r["entity_id"]}).all()
-                    errors = [{"code": code, "count": count, "message": REASONS.get(code, "请查看关联任务和错误码。")}
-                              for code, count in failures[:8]]
-                    if failures and r["action"] == "workflows.library_ingest":
-                        ingress["ingest_failures"] = {
-                            "total": sum(count for _, count in failures),
-                            "groups": failure_groups(dict(failures)),
-                        }
+                    errors = [{"code": code, "count": active, "message": REASONS.get(code, "请查看关联任务和错误码。")}
+                              for code, _, active in failures[:8] if active]
+                    if failures and ingest:
+                        original = {code: count for code, count, _ in failures}
+                        ingress["ingest_failures"] = {"total": sum(original.values()), "groups": failure_groups(original)}
                 if not errors and r["error_code"] and not r["resolved"]:
                     code = r["error_code"]
                     errors = [{"code": code, "message": REASONS.get(code, "请查看关联任务和错误码。")}]
@@ -579,17 +601,21 @@ def register_system_logs(app, container, mutate):
                 if r["action"] == "workflows.library_ingest" and r["status"] in {"FAILED", "PARTIAL"}:
                     remaining = import_issue_counts(tx, r["entity_id"])
                     if r["resolved"]:
-                        work = {"outcome": "后来已入库，原失败和跳过事项已解决。"}
+                        work["outcome"] = " ".join(filter(None, (work.get("outcome"), "原异常项已解决。")))
                     if work or remaining["resolved"]:
                         counts = [value for value in work.get("counts", [])
                                   if value["label"] not in {"失败", "跳过"}]
+                        if remaining["resolved"] and "ingest_failures" in ingress:
+                            counts.append({"label": "原扫描失败", "value": ingress["ingest_failures"]["total"]})
                         for key, label in (("failed", "未解决失败"), ("skipped", "未解决跳过"),
-                                           ("resolved", "已解决"), ("ignored", "非导入格式")):
+                                           ("resolved", "已解决"), ("ignored", "已跳过（非导入格式）")):
                             if remaining[key]:
                                 counts.append({"label": label, "value": remaining[key]})
                         retry_scope = (container.jobs.retry_scope(tx, container.jobs.get(tx, r["entity_id"]))
-                                       if keyword and r["entity_id"].startswith(keyword) else None)
-                        if retry_scope is not None:
+                                       if not r["resolved"] and keyword and r["entity_id"].startswith(keyword) else None)
+                        if r["resolved"]:
+                            counts.append({"label": "当前可重试", "value": 0})
+                        elif retry_scope is not None:
                             counts.append({"label": "当前可重试", "value": len(retry_scope["keys"])})
                             counts.extend({"label": label, "value": n} for label,n in retry_scope["blocked"].items())
                         work["counts"] = counts
@@ -623,7 +649,7 @@ def register_system_logs(app, container, mutate):
                         "released_bytes": result["released_bytes"],
                     }
                 items.append({"key": r["key"], "at": r["at"], "module": r["module"],
-                              "level": "INFO" if r["resolved"] else r["severity"], "title": title,
+                              "level": r["severity"], "title": title,
                               "action": r["action"], "id": r["entity_id"], "errors": errors,
                               "collection": collection, **work, **ingress})
         return {"items": items, "modules": MODULES, "next": rows[limit-1]["cursor"] if len(rows)>limit else None}
