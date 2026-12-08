@@ -9,6 +9,7 @@ from pathlib import Path
 
 from sqlalchemy import bindparam, text
 
+from pvi_core.jobs import paused_permit
 from pvi_core.jobs.ingest_failures import failure_query
 from pvi_core.jobs.public import (
     COLLECTION_FOLLOWUP,
@@ -27,7 +28,7 @@ QUEUE_PRIORITY = f"""CASE
     WHEN kind='workflows.tags.source_set_build'
       AND json_extract(payload_json,'$.purpose')='collection_tag_publication' THEN -1
     WHEN kind='{DIGIKAM_THUMBNAIL_REUSE}' THEN 1
-    WHEN kind IN ('workflows.collection_remove','workflows.collection_missing_cleanup') THEN 1
+    WHEN kind IN ('workflows.collection_remove','workflows.collection_missing_cleanup','workflows.tags.collection_complete') THEN 1
     WHEN kind='{THUMBNAIL_COMPACTION}' THEN 2 ELSE 0 END"""
 
 
@@ -91,9 +92,12 @@ class SQLJobs:
         self.yield_claim(tx, identity, token, expected_kind=THUMBNAIL_COMPACTION)
 
     def yield_claim(self, tx, identity, token, *, expected_kind=None):
-        job = self.guard(tx, identity, token)
+        job = self.get(tx, identity)
+        self._validate_lease(tx, job, token, release=True)
         if expected_kind is not None and job["kind"] != expected_kind:
             raise PVIError("HANDLER_UNAVAILABLE", "Unexpected job kind for yielding a lease", 409)
+        if job["kind"]==paused_permit.OP and job["checkpoint"].get("phase") in {"AWAITING_REVIEW","REVIEW_FAILED"}:
+            paused_permit.clear_root(tx,identity)
         if job["cancel_requested"]:
             self.finish(tx, identity, token, "CANCELLED")
             return
@@ -101,6 +105,16 @@ class SQLJobs:
             UPDATE jobs SET state='QUEUED',attempts=MAX(attempts-1,0),lease_token=NULL,updated_at=:t
             WHERE job_id=:id
         """), {"id": identity, "t": now()})
+
+    def submit_collection_tags(self, tx, payload):
+        return self._submit_kind(tx, "workflows.tags.collection_complete", payload)
+
+    def cancel_tag_children(self, tx, identity):
+        tx.connection.exec_driver_sql("""
+            UPDATE jobs SET cancel_requested=1, state=CASE WHEN state='QUEUED' THEN 'CANCELLED' ELSE state END,
+                updated_at=? WHERE state IN ('RUNNING','QUEUED') AND job_id IN
+                (SELECT substr(item_key,7) FROM job_items WHERE job_id=? AND item_key BETWEEN 'child:' AND 'child;')
+        """,(now(),identity))
 
     def submit_people(self, tx, payload):
         return self._submit_kind(tx, "people.scan", payload)
@@ -451,6 +465,7 @@ class SQLJobs:
             "retry": {
                 "allowed": d["kind"] not in SCOPE_RETRY_ERRORS
                 and d["kind"] not in {
+                    "workflows.tags.collection_complete",
                     "assets.selection_prepare",
                     "assets.organization_batch",
                     "assets.member_selection_prepare",
@@ -660,6 +675,8 @@ class SQLJobs:
     def cancel(self, tx, job_id):
         job = self.get(tx, job_id)
         if job["state"] not in TERMINAL:
+            if job["kind"]=="workflows.tags.collection_complete":
+                self.cancel_tag_children(tx,job_id)
             tx.connection.execute(
                 text(
                     "UPDATE jobs SET cancel_requested=1,state=CASE WHEN state='QUEUED' THEN 'CANCELLED' ELSE state END,"
@@ -667,23 +684,27 @@ class SQLJobs:
                 ),
                 {"j": job_id, "t": now()},
             )
+        paused_permit.clear_root(tx,job_id)
         return self.get(tx, job_id)
 
     def background_paused(self, tx):
         return bool(tx.connection.execute(text("SELECT 1 FROM app_state WHERE name='background-paused'")).scalar())
 
     def set_background_paused(self, tx, paused):
+        paused_permit.clear(tx)
         if paused:
             tx.connection.execute(text("INSERT OR IGNORE INTO app_state(name,value) VALUES('background-paused','1')"))
         else:
             tx.connection.execute(text("DELETE FROM app_state WHERE name='background-paused'"))
 
-    def next_ready(self, tx, *, people_job=None):
-        if self.background_paused(tx):
+    def next_ready(self, tx, *, people_job=None, _allowed=None):
+        if self.background_paused(tx) and not _allowed:
             return None
         ready = """FROM jobs WHERE state='QUEUED' AND NOT EXISTS
                    (SELECT 1 FROM app_state WHERE name='tag-scan-held:'||jobs.job_id)
-                   AND (kind!='workflows.collection_remove' OR NOT EXISTS (
+                   AND (kind!='workflows.tags.collection_complete' OR
+                        coalesce(json_extract(checkpoint_json,'$.phase'),'') NOT IN ('AWAITING_REVIEW','REVIEW_FAILED'))
+                   AND (kind NOT IN ('workflows.collection_remove','workflows.tags.collection_complete') OR NOT EXISTS (
                        SELECT 1 FROM json_each(jobs.checkpoint_json,'$.waiting_job_ids') dep
                        JOIN jobs pending ON pending.job_id=dep.value
                        WHERE pending.state IN ('QUEUED','RUNNING')))"""
@@ -691,11 +712,14 @@ class SQLJobs:
         if people_job is not None:
             ready += " AND kind='people.scan' AND job_id=:people"
         params = {"people": people_job}
+        if _allowed is not None:
+            ready += " AND job_id IN (SELECT value FROM json_each(:allowed)) AND cancel_requested=0"
+            params["allowed"] = json.dumps(_allowed)
         oldest = tx.connection.execute(text("SELECT job_id,created_at " + ready + order), params).first()
         if oldest is None:
             return None
         identity = oldest.job_id
-        if self.interactive_aging_seconds and people_job is None:
+        if self.interactive_aging_seconds and people_job is None and _allowed is None:
             cutoff = datetime.fromisoformat(now()) - timedelta(seconds=self.interactive_aging_seconds)
             if oldest.created_at > cutoff.isoformat(timespec="microseconds"):
                 interactive = """ AND (kind='assets.member_selection_prepare' OR (
@@ -709,18 +733,32 @@ class SQLJobs:
                 identity = preferred or identity
         return identity
 
-    def recover_claims(self, tx):
+    def recover_claims(self, tx, *, only=None):
+        scope = "" if only is None else " AND job_id IN (SELECT value FROM json_each(:only))"
         tx.connection.execute(
             text("""UPDATE jobs SET state=CASE WHEN cancel_requested=1 THEN 'CANCELLED'
             WHEN attempts>=:max THEN 'FAILED' ELSE 'QUEUED' END,lease_token=NULL,updated_at=:t
-            WHERE state='RUNNING' AND (lease_until<:clock OR boot_epoch IS NOT :epoch)"""),
-            {"max": self.max_attempts, "clock": time.time(), "t": now(), "epoch": self.store.epoch(tx)},
+            WHERE state='RUNNING' AND (lease_until<:clock OR boot_epoch IS NOT :epoch)""" + scope),
+            {"max": self.max_attempts, "clock": time.time(), "t": now(), "epoch": self.store.epoch(tx), "only":json.dumps(only)},
         )
 
-    def claim(self, owner, *, prefer_gpu_pair=False, people_job=None):
+    def claim(self, owner, *, prefer_gpu_pair=False, people_job=None, selective=False):
         with self.store.write() as tx:
-            self.recover_claims(tx)
-            identity = self.next_ready(tx, people_job=people_job)
+            permit=None
+            allowed=None
+            if selective:
+                permit=paused_permit.current(tx,self.store.epoch(tx))
+                if not permit or permit["worker"]!=owner:
+                    return None
+                allowed=paused_permit.eligible(self,tx,permit)
+                if not allowed:
+                    paused_permit.clear(tx)
+                    return None
+                self.recover_claims(tx,only=allowed)
+                prefer_gpu_pair=False
+            else:
+                self.recover_claims(tx)
+            identity = self.next_ready(tx, people_job=people_job, _allowed=allowed)
             if identity is None:
                 return None
             paired = None
@@ -728,7 +766,7 @@ class SQLJobs:
                 paired = self.queued_gpu_for_people(tx, identity)
                 if paired:
                     identity, paired = paired, identity
-            token = uid()
+            token = (f"permit-{permit['id']}-" if permit else "") + uid()
             tx.connection.execute(
                 text("""UPDATE jobs SET state='RUNNING',attempts=attempts+1,lease_token=:token,
                 lease_until=:until,lease_owner=:owner,boot_epoch=:epoch,updated_at=:t WHERE job_id=:id"""),
@@ -742,8 +780,12 @@ class SQLJobs:
                 },
             )
             job = self.get(tx, identity)
-            if job["kind"] not in {DIGIKAM_THUMBNAIL_REUSE, THUMBNAIL_COMPACTION} or not job["checkpoint"]:
+            if job["kind"] not in {DIGIKAM_THUMBNAIL_REUSE, THUMBNAIL_COMPACTION,"workflows.tags.collection_complete"} or not job["checkpoint"]:
                 self.store.audit(tx, "worker.state", identity, {"kind": job["kind"], "state": "RUNNING"})
+            if permit:
+                job["paused_permit"]=permit["id"]
+                if not job["checkpoint"] or job["kind"]!=paused_permit.OP:
+                    self.store.audit(tx,"jobs.paused_claim",identity,{"root":permit["root"],"stage":permit["stage"]})
             if paired:
                 job["paired_people_job"] = paired
             return job
@@ -774,14 +816,14 @@ class SQLJobs:
 
     def cancellation_requested(self, tx, identity, token):
         row = tx.connection.execute(text(
-            "SELECT state,lease_token,lease_until,boot_epoch,cancel_requested FROM jobs WHERE job_id=:id"
+            "SELECT job_id,state,lease_token,lease_until,boot_epoch,cancel_requested FROM jobs WHERE job_id=:id"
         ), {"id": identity}).mappings().first()
         if row is None:
             raise PVIError("JOB_NOT_FOUND", "Task not found", 404)
         self._validate_lease(tx, row, token)
         return bool(row["cancel_requested"])
 
-    def _validate_lease(self, tx, row, token):
+    def _validate_lease(self, tx, row, token, *, release=False):
         if (
             row["state"] != "RUNNING"
             or row["lease_token"] != token
@@ -789,6 +831,14 @@ class SQLJobs:
             or row["boot_epoch"] != self.store.epoch(tx)
         ):
             raise PVIError("LEASE_LOST", "Task lease is no longer valid", 409)
+
+        if not release and token.startswith("permit-") and not self.permitted_lease(tx,row["job_id"],token):
+            raise PVIError("LEASE_LOST","指定任务放行已失效",409)
+
+    def permitted_lease(self,tx,identity,token):
+        permit=paused_permit.current(tx,self.store.epoch(tx))
+        return bool(permit and token.startswith("permit-"+permit["id"]+"-")
+                    and identity in paused_permit.eligible(self,tx,permit))
 
     def renew_lease(self, tx, identity, token):
         self.guard(tx, identity, token)
@@ -831,11 +881,13 @@ class SQLJobs:
         )
 
     def finish(self, tx, identity, token, state, error=None):
-        job = self.guard(tx, identity, token)
+        job = self.get(tx, identity)
+        self._validate_lease(tx,job,token,release=(state=="CANCELLED" and job["cancel_requested"]))
         tx.connection.execute(
             text("UPDATE jobs SET state=:s,error_json=:e,lease_token=NULL,updated_at=:t WHERE job_id=:id"),
             {"s": state, "e": json.dumps(error) if error else None, "t": now(), "id": identity},
         )
+        paused_permit.clear_root(tx,identity)
         self.store.audit(tx, "worker.state", identity,
                          {"kind": job["kind"], "state": state, "code": error.get("code") if error else None})
 

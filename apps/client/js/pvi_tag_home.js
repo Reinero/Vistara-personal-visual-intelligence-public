@@ -480,7 +480,7 @@ function setting(){
                     row.append(line);
                     if(enabled&&total)row.append(element("progress","",{max:total,value:done,"aria-label":label+"完成度"}));
                     for(const detail of details)row.append(element("small",detail));
-                    if(enabled && library.enabled && done<total)row.append(safe(kind==="faces"?"补扫人脸":"补扫标签",
+                    if(kind==="faces" && enabled && library.enabled && done<total)row.append(safe("补扫人脸",
                         ()=>startScan(library,kind,actionStatus),actionStatus));
                     return row;
                 };
@@ -501,15 +501,10 @@ function setting(){
         if(kind==="faces"){
             await call("people_scan",null,{library:library.library_id});
         }else{
-            const {source_context}=await call("options");
-            if(!source_context||source_context.mode!=="SOURCE_SET")throw new Error("请先在标签页启用模型来源集合。");
-            const review_sources=source_context.members.map(m=>m.source_id).sort();
-            await call("scan_request",null,{
-                scopes:[{library_id:library.library_id,expected_library_revision:library.revision,
-                    selection:{include:[{kind:"DIRECTORY",relative_path:"",recursive:true}]}}],
-                expected_source_context:Object.assign({},source_context,{review_sources}),
-            });
-            window.dispatchEvent(new Event("pvi-collection-scan"));
+            const r=await call("precise_start",library.library_id);
+            status.textContent="精准补扫已受理。";
+            require("./pvi_tag_operation.js").showTagOperation(r.operation_id);
+            return;
         }
         status.textContent="任务已受理，可在系统日志查看进度。";
     }
@@ -571,6 +566,12 @@ function setting(){
             if(!l.enabled)controls.append(safe("重新启用",()=>showPreview({action:"add",root:l.root}),status));
             else controls.append(safe("重新扫描",()=>showPreview({action:"rescan",library_id:l.library_id}),status));
             if(l.enabled){
+                controls.append(safe("补扫标签",()=>startScan(l,"tags",rowStatus),rowStatus));
+                controls.append(safe("查看补扫记录",async()=>{
+                    const r=await call("precise_latest",l.library_id);
+                    if(r.operation_id)require("./pvi_tag_operation.js").showTagOperation(r.operation_id);
+                    else rowStatus.textContent="此合集暂无精准补扫记录。";
+                },rowStatus));
                 const useCatalog=Object.prototype.hasOwnProperty.call(catalogModes.libraries,l.library_id);
                 const imported=(catalogModes.imported||[]).includes(l.library_id);
                 l.digikamImported=imported;

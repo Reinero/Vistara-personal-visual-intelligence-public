@@ -28,7 +28,12 @@ class ScopedIngest:
 
     def guard_auto_enable(self, tx):
         require(
-            not self.scopes.active_batch(tx)
+            not tx.connection.execute(text("""
+                SELECT 1 FROM jobs WHERE state IN ('QUEUED','RUNNING') AND
+                (kind='workflows.tags.collection_complete' OR (kind='workflows.tags.predict' AND json_extract(payload_json,'$.payload_version')=3)
+                OR (kind='workflows.tags.source_set_build' AND json_extract(payload_json,'$.purpose')='manual_tag_review')) LIMIT 1
+            """)).scalar()
+            and not self.scopes.active_batch(tx)
             and not self.scopes.active_tag_intent(tx)
             and not (getattr(self, "scope_tags", None) and self.scope_tags.any_live(tx)),
             "SCOPE_BATCH_BUSY",

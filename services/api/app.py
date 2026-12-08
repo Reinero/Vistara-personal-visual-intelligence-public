@@ -300,6 +300,8 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
     from services.api.people import register_people
 
     register_collection_lifecycle(app, c, mutate, token)
+    from services.api.collection_tag_operations import register_tag_operations
+    register_tag_operations(app,c,mutate)
     from services.api.digikam import register_digikam
     register_digikam(app, c, mutate)
 
@@ -841,6 +843,8 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
     def retry(job_id: str, request: Request):
         def action(tx):
             previous = c.jobs.get(tx, job_id)
+            if previous["kind"] == "workflows.tags.collection_complete":
+                raise PVIError("MANUAL_CONTROL_REQUIRED","请从合集补扫回执重新审核或重新受理",409)
             epoch = request.state.payload.get("desktop_epoch")
             if "desktop_epoch" in request.state.payload:
                 if not epoch or request.headers.get("origin") or epoch != c.store.epoch(tx) or stopping():

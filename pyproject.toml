@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pvi"
-version = "0.2.21"
+version = "0.2.22"
 description = "Local-first Personal Visual Intelligence"
 requires-python = ">=3.11,<3.12"
 dependencies = [

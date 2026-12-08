@@ -287,6 +287,8 @@ def build(settings: Settings, initialize=False, allow_old=False, encoder_factory
     tag_projection.scope_publication_mode = ingest_tagging.publication_mode
     tag_governance.scope_build_guard = ingest_tagging.build_guard
     source_sets.pub.scope_build_guard = ingest_tagging.build_guard
+    from pvi_core.workflows.manual_tag_completion import guard_publication
+    source_sets.pub.manual_review_guard = lambda tx, frozen: guard_publication(ingest_tagging, tx, frozen)
     scopes.enqueue_batch = scoped_ingest.queue
     tag_projection.scope_guard = scoped_ingest.guard_auto_enable
     source_sets.scope_guard = scoped_ingest.guard_auto_enable

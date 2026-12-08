@@ -6,6 +6,7 @@ import time
 import psutil
 from filelock import FileLock
 
+from pvi_core.jobs import paused_permit
 from pvi_core.jobs.public import (
     COLLECTION_FOLLOWUP,
     DIGIKAM_THUMBNAIL_REUSE,
@@ -69,9 +70,10 @@ def stop_people_on_pressure(stopping, people_stopping, done):
 
 class BackgroundStop:
     """Expose a durable pause request at existing recoverable worker boundaries."""
-    def __init__(self, container, stopping):
+    def __init__(self, container, stopping, job=None):
         self.container = container
         self.stopping = stopping
+        self.job=job
         self.next_poll = 0
         self.held = False
 
@@ -80,7 +82,10 @@ class BackgroundStop:
             return True
         if time.monotonic() >= self.next_poll:
             with self.container.store.read() as tx:
-                self.held = self.container.jobs.background_paused(tx)
+                if self.job and self.job.get("paused_permit"):
+                    self.held = not self.container.jobs.permitted_lease(tx,self.job["job_id"],self.job["lease_token"])
+                else:
+                    self.held = self.container.jobs.background_paused(tx)
             self.next_poll = time.monotonic() + 0.35
         return self.held
 
@@ -100,7 +105,7 @@ def execute_job(container, job, stopping):
     try:
         kind = job["kind"]
         resumable = kind in {
-            "people.scan", SCOPE_PREPARE, "workflows.library_ingest", THUMBNAIL_COMPACTION,
+            "people.scan", SCOPE_PREPARE, "workflows.tags.collection_complete", "workflows.library_ingest", THUMBNAIL_COMPACTION,
             DIGIKAM_THUMBNAIL_REUSE, "workflows.tags.source_set_build", SCOPED_INGEST,
             "workflows.tags.predict", "workflows.tags.legacy_import", "workflows.tags.project",
             "workflows.digikam_import", "workflows.collection_remove", "workflows.collection_missing_cleanup", COLLECTION_FOLLOWUP,
@@ -115,15 +120,21 @@ def execute_job(container, job, stopping):
         versions = {1}
         if kind == SCOPE_PREPARE:
             versions = {1, TAGGED_SCOPE_VERSION}
+        elif kind == "workflows.tags.source_set_build" and job["payload"].get("purpose") == "manual_tag_review":
+            versions = {2}
         elif kind == "workflows.tags.predict":
-            versions = {1, 2}
+            versions = {1, 2, 3}
         if not supported or job["payload"].get("payload_version") not in versions:
             raise PVIError("HANDLER_UNAVAILABLE", "Unsupported task kind or payload", 409)
         if resumable:
             job["resume_on_stop"] = True
-            stopping = BackgroundStop(container, stopping)
+            stopping = BackgroundStop(container, stopping, job)
         if kind == "people.scan":
             from services.worker.people_scan import run
+
+            run(container, job, stopping)
+        elif kind == "workflows.tags.collection_complete":
+            from pvi_core.workflows.collection_tag_operation import run
 
             run(container, job, stopping)
         elif kind == COLLECTION_FOLLOWUP:
@@ -239,7 +250,7 @@ def execute_job(container, job, stopping):
             pass
     finally:
         try:
-            if isinstance(stopping, BackgroundStop) and stopping.is_set():
+            if isinstance(stopping, BackgroundStop) and (job.get("paused_permit") or stopping.is_set()):
                 with container.store.write() as tx:
                     latest = container.jobs.get(tx, job["job_id"])
                     if latest["state"] == "RUNNING" and latest["lease_token"] == job["lease_token"]:
@@ -249,9 +260,9 @@ def execute_job(container, job, stopping):
             heartbeat.join(timeout=2)
 
 
-def run_worker(container, stopping=None, once=False, on_acquired=None):
+def run_worker(container, stopping=None, once=False, on_acquired=None, *, worker_instance=None):
     stopping = stopping or threading.Event()
-    owner = uid()
+    owner = worker_instance or uid()
     epoch = container.store.epoch()
     last_tag_reconcile = 0.0
     # OS-held lock prevents recovery while a stalled worker still owns CPU/GPU resources.
@@ -259,28 +270,53 @@ def run_worker(container, stopping=None, once=False, on_acquired=None):
         FileLock(str(container.settings.data_dir / "runtime" / "worker.lock"), timeout=0),
         watch_collections(container, stopping, epoch, once),
     ):
+        with container.store.write() as tx:
+            paused_permit.clear(tx)  # A worker incarnation never inherits a grant.
         if on_acquired is not None:
             on_acquired()
         from pvi_core.workflows.digikam_thumbnail_reuse import ensure
 
         with container.store.write() as tx:
             container.jobs.recover_claims(tx)
-            ensure(container, tx)
+            needs_ensure = container.jobs.background_paused(tx)
+            if not needs_ensure:
+                ensure(container, tx)
         from services.worker.people_scan import clean_terminal_workspaces
         last_cleanup = 0.0
         while not stopping.is_set():
-            if time.monotonic() - last_cleanup >= 10:
-                clean_terminal_workspaces(container)
-                last_cleanup = time.monotonic()
             if container.store.epoch() != epoch:
                 return
             with container.store.read() as tx:
                 held = container.jobs.background_paused(tx)
             if held:
+                # No global reconciliation or paired jobs in the selective lane.
+                with container.store.read() as tx:
+                    present=tx.connection.exec_driver_sql("SELECT 1 FROM app_state WHERE name=?",(paused_permit.KEY,)).scalar()
+                    permit=paused_permit.current(tx,epoch) if present and worker_instance else None
+                if present and not permit:
+                    with container.store.write() as tx:
+                        if not paused_permit.current(tx,epoch):
+                            paused_permit.clear(tx)
+                try:
+                    job = container.jobs.claim(owner, selective=True) if permit else None
+                except PVIError as exc:
+                    if exc.code != "DATABASE_BUSY" or once:
+                        raise
+                    job = None
+                if job:
+                    execute_job(container,job,stopping)
                 if once:
                     return
-                stopping.wait(0.5)
+                if not job:
+                    stopping.wait(0.5)
                 continue
+            if needs_ensure:
+                with container.store.write() as tx:
+                    ensure(container,tx)
+                needs_ensure=False
+            if time.monotonic() - last_cleanup >= 10:
+                clean_terminal_workspaces(container)
+                last_cleanup = time.monotonic()
             if time.monotonic() - last_tag_reconcile >= 5:
                 try:
                     reconcile_publication(container.source_sets)
@@ -345,6 +381,11 @@ def run_worker(container, stopping=None, once=False, on_acquired=None):
                     finally:
                         parallel_done.set()
                         monitor.join()
+            with container.store.read() as tx:
+                if container.jobs.background_paused(tx):
+                    if once:
+                        return
+                    continue
             try:
                 if not stopping.is_set():
                     reconcile_publication(container.source_sets)
