@@ -117,7 +117,7 @@ class PredictionPack:
             old.close()
         return stream
 
-    def read(self, digest, *, registered=None):
+    def read(self, digest, *, registered=None, admit=None, consumed=None):
         record = self.index.execute(
             "SELECT shard,position,compressed_bytes,raw_bytes,storage_sha256 FROM frames WHERE logical_sha256=?",
             (digest,),
@@ -138,11 +138,15 @@ class PredictionPack:
             raise ValueError("Invalid prediction frame bounds")
         if registered is not None and not registered(f"{shard:08d}.zst"):
             raise ValueError("Prediction shard is absent from the backup manifest")
+        if admit is not None:
+            admit(compressed_size, raw_size)
         stream = self._stream(shard)
         if offset + compressed_size > os.fstat(stream.fileno()).st_size:
             raise ValueError("Truncated prediction shard")
         stream.seek(offset)
         frame = stream.read(compressed_size)
+        if consumed is not None:
+            consumed(len(frame))
         if _sha(frame) != storage_digest:
             raise ValueError("Prediction frame checksum mismatch")
         raw = _decompress(frame, raw_size)
@@ -244,7 +248,7 @@ class PredictionPackReaders:
         self.files = files
         self.readers = OrderedDict()
 
-    def read(self, ref, digest):
+    def read(self, ref, digest, *, admit=None, consumed=None):
         reference = PACK_REF.fullmatch(ref)
         if not reference or reference[2] != digest:
             raise ValueError("Invalid prediction pack reference")
@@ -261,7 +265,7 @@ class PredictionPackReaders:
                 old.close()
         self.readers.move_to_end(relative)
         registered = None if self.files is None else lambda name: f"{relative}/{name}" in self.files
-        return self.readers[relative].read(digest, registered=registered)
+        return self.readers[relative].read(digest, registered=registered, admit=admit, consumed=consumed)
 
     def close(self):
         for reader in self.readers.values():

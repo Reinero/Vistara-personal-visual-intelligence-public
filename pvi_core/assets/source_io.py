@@ -9,6 +9,18 @@ from pvi_core.kernel.types import PVIError
 from pvi_core.platform.file_safety import has_link, path_key
 
 
+def source_binding_stamp(path):
+    from pvi_core.assets.adapters.scope_files import change_time_ns
+
+    if has_link(path):
+        raise PVIError("ROOT_POLICY_VIOLATION", "原图路径包含链接", 409)
+    info = path.stat()
+    changed = change_time_ns(path, info)
+    if changed is None:
+        raise PVIError("FILE_IDENTITY_UNAVAILABLE", "无法核实原图变更时间", 409)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed
+
+
 def stream_verified_source(path, root, maximum, *, expected=None, output=None, guard=lambda: None):
     from pvi_core.assets.adapters.scope_files import directory_guard, final_path
 

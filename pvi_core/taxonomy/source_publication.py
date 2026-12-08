@@ -238,11 +238,16 @@ class SourcePublications:
         metadata, sid = self._metadata(tx, row, data)
         return self._materialize(metadata, sid, self._scan(tx, data))
 
-    def paged_reader(self, tx, row):
+    def paged_reader(self, tx, row, *, sealed_only=False):
         """Open a transaction-local reader for a committed ordered directory."""
         try:
             key = (row["projection_id"], row["checksum"], self.repo.read_integrity(tx))
             cached = self._paged_certificate
+            if sealed_only and tx.connection.execute(
+                text("SELECT value FROM app_state WHERE name=:name"),
+                {"name": SOURCE_READ_SEAL + row["projection_id"]},
+            ).scalar() != f"{key[2]}:{row['checksum']}":
+                return None
             if cached is None or cached[0] != key:
                 if not self._certificate_validation.acquire(blocking=False):
                     raise PVIError("TAG_PROJECTION_VALIDATING", "正在核验已发布标签，请稍后重试。", 503)
@@ -265,6 +270,8 @@ class SourcePublications:
                 finally:
                     self._certificate_validation.release()
             _, data, metadata, sid, sealed = cached
+            if sealed_only and not sealed:
+                return None
             ends = data["chunk_ends"]
         except (KeyError, TypeError, ValueError) as exc:
             raise PVIError("TAG_ARTIFACT_INVALID", "来源集合投影目录损坏", 409) from exc
@@ -393,6 +400,10 @@ class SourcePublications:
         validate_input(frozen)
         guard = getattr(self, "initialization_commit_guard", None)
         if frozen["build_version"] == "source-publication-v2":
+            require(guard is not None, "HANDLER_UNAVAILABLE")
+            guard(tx, frozen)
+        if "manual_review" in frozen:
+            guard = getattr(self, "manual_review_guard", None)
             require(guard is not None, "HANDLER_UNAVAILABLE")
             guard(tx, frozen)
         if getattr(self, "scope_build_guard", None):

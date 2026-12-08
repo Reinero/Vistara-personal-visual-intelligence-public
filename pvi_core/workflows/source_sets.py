@@ -369,10 +369,14 @@ class SourceSetWorkflows:
     def queue(self, tx, frozen, *, purpose=None):
         return self._queue(tx, frozen["source_set_id"], prepare_input(self.vision.root, frozen), purpose=purpose)
 
-    def _queue(self, tx, source_set_id, prepared, *, purpose=None):
+    def _queue(self, tx, source_set_id, prepared, *, purpose=None, review_token=None):
         payload, digest, pages, artifact = prepared
         bid = uid()
-        job = self.jobs.submit_tagging(tx, KIND, {"build_id": bid, **({"purpose": purpose} if purpose else {})})
+        payload_fields = {"build_id": bid, **({"purpose": purpose} if purpose else {})}
+        if purpose == "manual_tag_review":
+            require(review_token, "PUBLICATION_REVIEW_REQUIRED")
+            payload_fields.update(payload_version=2, review_token=review_token)
+        job = self.jobs.submit_tagging(tx, KIND, payload_fields)
         self.pub.add_build(
             tx,
             dict(
@@ -427,7 +431,8 @@ class SourceSetWorkflows:
             require(self.store.revision(tx, key) == frozen[key + "_revision"], "SELECTION_STALE")
         require(all(self.pub.repo.assignment_integrity(tx, profile) == revision
                     for profile, revision in revisions.items()), "SELECTION_STALE")
-        return self._queue(tx, frozen["source_set_id"], encoded, purpose=purpose)
+        return self._queue(tx, frozen["source_set_id"], encoded, purpose=purpose,
+                           review_token=frozen.get("manual_review", {}).get("token"))
 
     def _freeze_activation(self, tx, sid, data, deactivate):
         selection = self.selection(data["selection_id"])
@@ -918,6 +923,11 @@ class SourceSetWorkflows:
                 require(row["job_id"] == jid, "LEASE_LOST")
                 self._check_commit_headroom()
                 f = self.pub.frozen_input(tx, row)
+            if "manual_review" in f or job["payload"].get("purpose") == "manual_tag_review":
+                require(job["payload"].get("purpose") == "manual_tag_review"
+                        and job["payload"].get("payload_version") == 2
+                        and job["payload"].get("review_token") == f.get("manual_review", {}).get("token")
+                        and bool(job["payload"].get("review_token")), "PUBLICATION_REVIEW_REQUIRED")
             require(f["build_version"] in {BUILD, INIT_VERSION}, "HANDLER_UNAVAILABLE")
             guard()
             automatic = job["payload"].get("purpose") == AUTO_PUBLICATION
@@ -1014,6 +1024,7 @@ class SourceSetWorkflows:
         )
         f = self.pub.frozen_input(tx, row)
         require(f["build_version"] != INIT_VERSION, "INIT_REPREPARE_REQUIRED", "请返回相册重新准备", 409)
+        require(not f.get("manual_review"), "PUBLICATION_REVIEW_REQUIRED")
         require(not f.get("scope_handoff_id"), "SCOPED_TAG_RETRY_REQUIRED")
         require(
             f["build_version"] == BUILD and job["payload"].get("payload_version") == 1, "HANDLER_UNAVAILABLE"

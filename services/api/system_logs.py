@@ -43,6 +43,9 @@ REASONS = {
     "LEASE_EXHAUSTED": "后台多次中断，任务已停止。重新打开图库并检查任务状态。",
 }
 ACTIONS = {
+    "jobs.paused_permit": "指定任务限时放行",
+    "jobs.paused_claim": "暂停中按授权执行",
+    "workflows.tags.collection_complete": "精准补扫标签",
     "workflows.library_ingest": "扫描入库",
     "assets.thumbnail_compaction": "压缩缩略图",
     "assets.digikam_thumbnail_reuse": "复用已有 digiKam 缩略图",
@@ -89,7 +92,16 @@ ACTIONS = {
 STATES = {
     "QUEUED": "已排队", "RUNNING": "运行中", "SUCCEEDED": "已完成",
     "PARTIAL": "部分成功", "FAILED": "失败", "CANCELLED": "已取消",
-    "PAUSED": "已暂停",
+    "PAUSED": "已暂停", "AWAITING_REVIEW": "待确认",
+}
+ACTIVITY_STATE = """CASE
+    WHEN j.state='QUEUED' AND j.kind='workflows.tags.collection_complete'
+        AND json_extract(j.checkpoint_json,'$.phase')='AWAITING_REVIEW' THEN 'AWAITING_REVIEW'
+    WHEN j.state='QUEUED' AND (:held OR h.name IS NOT NULL) THEN 'PAUSED'
+    ELSE j.state END"""
+THUMBNAIL_QUEUE_NOTES = {
+    "assets.digikam_thumbnail_reuse": "匹配已有缩略图后再压缩本地缓存",
+    "assets.thumbnail_compaction": "缩略图压缩在其他就绪任务之后执行",
 }
 STAGES = {
     "REMOVE": "复核移除范围并清理合集", "FOLLOWUP": "安排合集后续任务",
@@ -180,7 +192,9 @@ def _checkpoint(raw):
 
 def _work_summary(action, state, data, *, source_batches=None, people_total=None, cleanup_index=False):
     phase = None
-    if state == "PAUSED":
+    if state == "AWAITING_REVIEW":
+        phase = "等待发布审核"
+    elif state == "PAUSED":
         phase = "标签扫描已暂停，等待恢复"
     elif state == "QUEUED":
         phase = "等待后台调度"
@@ -355,8 +369,8 @@ def register_system_logs(app, container, mutate):
             db = tx.connection
             next_ready = container.jobs.next_ready(tx)
             held = container.jobs.background_paused(tx)
-            totals = {row.state: row.amount for row in db.execute(text("""
-                SELECT CASE WHEN j.state='QUEUED' AND (:held OR h.name IS NOT NULL) THEN 'PAUSED' ELSE j.state END AS state,
+            totals = {row.state: row.amount for row in db.execute(text(f"""
+                SELECT {ACTIVITY_STATE} AS state,
                        COUNT(*) AS amount
                 FROM jobs j LEFT JOIN app_state h ON h.name='tag-scan-held:'||j.job_id
                 WHERE j.state IN ('QUEUED','RUNNING') GROUP BY 1
@@ -364,7 +378,7 @@ def register_system_logs(app, container, mutate):
             rows = db.execute(text(f"""
                 WITH selected AS (
                     SELECT j.job_id,j.kind,{QUEUE_PRIORITY} AS priority,
-                           CASE WHEN j.state='QUEUED' AND (:held OR h.name IS NOT NULL) THEN 'PAUSED' ELSE j.state END AS live_state,
+                           {ACTIVITY_STATE} AS live_state,
                            j.created_at,j.updated_at,j.checkpoint_json,json_extract(j.payload_json,'$.batch_id') AS batch_id,
                            COALESCE(j.library_id,json_extract(j.payload_json,'$.library_id'),
                                     json_extract(j.payload_json,'$.auto_library_id')) AS library_id,
@@ -425,12 +439,13 @@ def register_system_logs(app, container, mutate):
             "status": STATES[row["live_state"]], "collection": row["collection"], "model": row["model"],
             "created_at": row["created_at"], "updated_at": row["updated_at"],
             "next_ready": row["job_id"] == next_ready,
-            "queue_reason": ("人物扫描正在运行，入库将在后台执行通道空出后领取"
-                             if people_scan is not None and row["live_state"] == "QUEUED"
-                             and row["kind"] in {"workflows.scoped_ingest", "workflows.library_ingest"}
-                             else {-1: "自动发布优先，让已保存的标签尽快可搜",
-                              1: "匹配已有缩略图后再压缩本地缓存", 2: "缩略图压缩在其他就绪任务之后执行"}
-                             .get(row["priority"]) if row["live_state"] == "QUEUED" else None),
+            "queue_reason": (
+                None if row["live_state"] != "QUEUED"
+                else "人物扫描正在运行，入库将在后台执行通道空出后领取"
+                if people_scan is not None and row["kind"] in {"workflows.scoped_ingest", "workflows.library_ingest"}
+                else "自动发布优先，让已保存的标签尽快可搜" if row["priority"] == -1
+                else THUMBNAIL_QUEUE_NOTES.get(row["kind"])
+            ),
             **_work_summary(row["kind"], row["live_state"], _checkpoint(row["checkpoint_json"]),
                             source_batches=row["source_batches"], people_total=row["people_total"],
                             cleanup_index=row["cleanup_index"]),
@@ -469,22 +484,27 @@ def register_system_logs(app, container, mutate):
                            CASE WHEN kind='worker.state' THEN json_extract(data_json,'$.kind') ELSE kind END AS action,
                            entity_id, json_extract(data_json,'$.state') AS status,
                            json_extract(data_json,'$.code') AS error_code,
-                           CASE WHEN kind IN (:cleanup,'tags.collection_cleanup') THEN data_json END AS cleanup,
+                           CASE WHEN kind IN (:cleanup,'tags.collection_cleanup','jobs.paused_permit','jobs.paused_claim') THEN data_json END AS cleanup,
                            CASE WHEN kind IN (:cleanup,'tags.collection_cleanup')
                                      AND json_extract(data_json,'$.state')='PARTIAL' THEN 'WARNING'
                                 WHEN kind='worker.state' AND json_extract(data_json,'$.state')='FAILED' THEN 'ERROR'
                                 WHEN kind='worker.state' AND json_extract(data_json,'$.code')='SUPERSEDED' THEN 'INFO'
                                 WHEN kind='worker.state' AND json_extract(data_json,'$.state') IN ('PARTIAL','CANCELLED') THEN 'WARNING'
                                 ELSE 'INFO' END AS severity
-                    FROM audit_events WHERE local_user_id=:user
+                    FROM audit_events WHERE local_user_id=:user AND NOT (kind='worker.state'
+                        AND coalesce(json_extract(data_json,'$.kind'),'')='workflows.tags.collection_complete')
                     UNION ALL
-                    SELECT created_at,'q:'||job_id,kind,job_id,'QUEUED',NULL,NULL,'INFO' FROM jobs
+                    SELECT created_at,'o:'||job_id,kind,job_id,state,json_extract(error_json,'$.code'),NULL,
+                        CASE WHEN state='FAILED' THEN 'ERROR' WHEN state IN ('PARTIAL','CANCELLED') THEN 'WARNING' ELSE 'INFO' END
+                        FROM jobs WHERE kind='workflows.tags.collection_complete'
+                    UNION ALL
+                    SELECT created_at,'q:'||job_id,kind,job_id,'QUEUED',NULL,NULL,'INFO' FROM jobs WHERE kind!='workflows.tags.collection_complete'
                     UNION ALL
                     SELECT updated_at,'j:'||j.job_id,kind,j.job_id,state,json_extract(error_json,'$.code'),NULL,
                            CASE WHEN state='FAILED' THEN 'ERROR'
                                 WHEN json_extract(error_json,'$.code')='SUPERSEDED' THEN 'INFO'
                                 WHEN state IN ('PARTIAL','CANCELLED') THEN 'WARNING' ELSE 'INFO' END
-                    FROM jobs j WHERE state!='QUEUED' AND NOT EXISTS(
+                    FROM jobs j WHERE state!='QUEUED' AND kind!='workflows.tags.collection_complete' AND NOT EXISTS(
                         SELECT 1 FROM audit_events a WHERE a.entity_id=j.job_id AND a.kind='worker.state'
                     )
                 ),
@@ -507,6 +527,9 @@ def register_system_logs(app, container, mutate):
                   AND (:before IS NULL OR cursor<:before)
                   AND (:keyword='' OR instr(lower(coalesce(action,'')),:keyword)>0
                        OR instr(lower(coalesce(entity_id,'')),:keyword)>0
+                       OR (action='workflows.tags.collection_complete' AND EXISTS (
+                           SELECT 1 FROM jobs op WHERE op.job_id=entity_id AND
+                           instr(lower(json_extract(op.payload_json,'$.name')||' · 精准补扫标签'),:keyword)>0))
                        OR instr(lower(coalesce(error_code,'')),:keyword)>0
                        OR action IN (SELECT value FROM json_each(:actions))
                        OR status IN (SELECT value FROM json_each(:statuses))
@@ -587,6 +610,8 @@ def register_system_logs(app, container, mutate):
                 status = ("后来已入库" if r["resolved"] else
                           "已被替代" if r["error_code"] == "SUPERSEDED" else STATES.get(r["status"]))
                 title = f"{action} · {status}" if status else action
+                if job and r["action"]=="workflows.tags.collection_complete":
+                    title=f"{job.collection} · 精准补扫标签"
                 live = (job and job.state == r["status"] == "RUNNING"
                         and r["key"] == (job.running_event or "j:" + job.job_id))
                 work = _work_summary(r["action"], r["status"], _checkpoint(job.checkpoint_json),
@@ -625,7 +650,11 @@ def register_system_logs(app, container, mutate):
                         )
                 cleanup = _checkpoint(r["cleanup"])
                 collection = job.collection if job else cleanup.get("collection")
-                if r["action"] == "tags.collection_cleanup":
+                if r["action"] in {"jobs.paused_permit","jobs.paused_claim"}:
+                    labels={"tags":"精准补标签","publish":"已确认的发布","prepare_files":"文件清单准备","import_only":"仅入库"}
+                    owner=cleanup.get("root",r["entity_id"])
+                    work={"outcome":f"限时放行：{labels.get(cleanup.get('stage'),'指定阶段')}，归属 {owner}。其他后台任务保持暂停。"}
+                elif r["action"] == "tags.collection_cleanup":
                     work = {
                         "counts": [
                             {"label": "清除当前预测的图片", "value": cleanup["tagged_assets"]},

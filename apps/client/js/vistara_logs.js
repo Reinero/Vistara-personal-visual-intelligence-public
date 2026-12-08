@@ -119,11 +119,13 @@ function currentActivity(openHistory, published) {
 
     function render(data) {
         const running = data.totals.RUNNING || 0, waiting = data.totals.QUEUED || 0, paused = data.totals.PAUSED || 0;
-        const total = running + waiting + paused;
+        const review = data.totals.AWAITING_REVIEW || 0;
+        const total = running + waiting + paused + review;
         summary.textContent = total ? [
             running && number.format(running) + " 项运行中",
             waiting && number.format(waiting) + " 项排队",
             paused && number.format(paused) + " 项暂停",
+            review && number.format(review) + " 项待确认",
             !data.worker_online && "后台执行器未就绪",
         ].filter(Boolean).join(" · ") :
             data.worker_online ? "当前没有后台任务。" : "当前没有排队任务，后台执行器未就绪。";
@@ -135,7 +137,8 @@ function currentActivity(openHistory, published) {
         toggle.title = action;
         toggle.setAttribute("aria-label", action);
         if (held) summary.textContent = (running ? "正在暂停，等待当前步骤完成" : "后台处理已暂停") +
-            (paused + waiting ? " · " + (paused + waiting) + " 项等待继续" : "");
+            (paused + waiting ? " · " + (paused + waiting) + " 项等待继续" : "") +
+            (review ? " · " + number.format(review) + " 项待确认" : "");
         section.dataset.queue=total?"active":data.worker_online?"idle":"offline";
         const stamp = data.tag_index.published_at;
         published.textContent = stamp ? "标签搜索正在使用 " + localTime(stamp) + " 发布的索引。"
@@ -314,6 +317,9 @@ function systemLogs() {
             element("span",levels[row.level]||row.level,{class:"pvi-system-level"}),
             element("span",modules[row.module]||row.module,{class:"log-module"}),body);
         body.append(heading);
+        if(row.action==="workflows.tags.collection_complete"){
+            body.append(button("查看补扫操作",()=>require("./pvi_tag_operation.js").showTagOperation(row.id)));
+        }
         if (row.collection) body.append(element("small",row.collection));
         if (row.phase) body.append(element("p",row.phase));
         const numbers = metrics(row);

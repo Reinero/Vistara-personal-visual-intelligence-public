@@ -260,6 +260,8 @@ class TagProjectionWorkflows:
         with self.store.read() as tx:
             run = self.vision.run_record(tx, job["payload"]["run_id"])
             inputs = checked(run["manifest_json"], run["checksum"])
+            if inputs.get("manual_missing"):
+                return
             use_source = self.source_sets.current_format3(tx)
             scope_mode = self.scope_publication_mode(tx, inputs) if inputs.get("scope_handoff_id") else None
             if scope_mode == "BLOCKED":

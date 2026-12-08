@@ -39,7 +39,7 @@ jobs:
           python -m pip install uv==0.8.14
           uv sync --locked --no-install-project --group dev --python 3.11.13
           uv run --no-sync ruff check --select E9,F63,F7,F82 scripts/ci scripts/public_delivery
-          uv run --no-sync python -m pytest -q -rs --junitxml=python-results.xml tests/test_api.py tests/test_people_home.py tests/test_job_queue_schedule.py tests/test_tag_query_pages.py
+          uv run --no-sync python -m pytest -q -rs --junitxml=python-results.xml tests/test_api.py tests/test_people_home.py tests/test_job_queue_schedule.py tests/test_tag_query_pages.py tests/test_collection_task_plan.py tests/test_system_logs.py::test_activity_distinguishes_publication_review_and_thumbnail_work
           python scripts/public_delivery/check_required.py python python-results.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: failure() && hashFiles('python-results.xml') != ''

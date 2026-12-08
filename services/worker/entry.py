@@ -54,7 +54,7 @@ def main():
 
     thread = threading.Thread(target=monitor, daemon=True)
     try:
-        run_worker(c, stop, on_acquired=thread.start)
+        run_worker(c, stop, on_acquired=thread.start, worker_instance=identity)
     finally:
         stop.set()
         if thread.ident is not None:

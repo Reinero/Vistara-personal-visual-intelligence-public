@@ -41,11 +41,14 @@ def _sections(frozen):
     return [
         *((frozen, key) for key in ("assets", "required", "corrections")),
         *((source, key) for source in frozen["sources"] for key in ("assignments", "outputs")),
+        *((frozen["manual_review"], key) for key in ("assets","targets","assignments")
+          if frozen.get("paged_manual_review")),
     ]
 
 
 def _copy(frozen):
-    return {**frozen, "sources": [dict(source) for source in frozen["sources"]]}
+    return {**frozen, "sources": [dict(source) for source in frozen["sources"]],
+            **({"manual_review":dict(frozen["manual_review"])} if frozen.get("paged_manual_review") else {})}
 
 
 def _pages(rows):
@@ -122,8 +125,14 @@ def read_input(header, stored_pages, *, expected=None, materialize=True):
                 require(entry[2] == digest, "TAG_ARTIFACT_INVALID")
             payload = decode_page(entry[1])
             page = checked(payload, digest, list)
+            if obj is frozen.get("manual_review") and key in {"assignments", "targets"}:
+                width = 3 if key == "assignments" else 2
+                valid_rows = all(isinstance(item, list) and len(item) == width
+                                 and all(isinstance(value, str) and value for value in item) for item in page)
+            else:
+                valid_rows = all(isinstance(item, dict) for item in page)
             require(
-                0 < len(page) <= PAGE_ROWS and all(isinstance(item, dict) for item in page),
+                0 < len(page) <= PAGE_ROWS and valid_rows,
                 "TAG_ARTIFACT_INVALID",
             )
             end = offset + len(page)

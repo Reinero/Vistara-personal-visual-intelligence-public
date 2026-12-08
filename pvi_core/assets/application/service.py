@@ -73,14 +73,17 @@ class Assets:
             yield source
 
     @contextmanager
-    def prediction_source(self, asset_id):
+    def prediction_source(self, asset_id, *, library_id=None):
         with self.store.read() as tx:
             data = self.repository.detail(tx, asset_id)
-        files = [entry for entry in data["files"] if entry["enabled"] and entry["status"] == "AVAILABLE"]
+        files = [
+            entry for entry in data["files"] if entry["enabled"] and entry["status"] == "AVAILABLE"
+            and (library_id is None or entry["library_id"] == library_id)
+        ]
         maximum = self.files.source_limit("tag")
         if files and files[0]["size"] > maximum:
             raise PVIError("PREDICTION_INPUT_UNSUPPORTED", "源文件超过标签读取限额。", 422)
-        if not files or files[0]["size"] <= INLINE_SOURCE_BYTES:
+        if library_id is None and (not files or files[0]["size"] <= INLINE_SOURCE_BYTES):
             raw, _ = self.original(asset_id)
             yield raw
             return

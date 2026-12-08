@@ -358,21 +358,25 @@ class TaggerRegistry:
     def output(self, row, packs=None):
         try:
             raw, _verified = self._read_output(row, packs)
-            output = checked(raw.decode("utf-8"), row["checksum"])
-            require(
-                output.get("asset_sha256") == row["asset_sha256"]
-                and output.get("fingerprint") == row["fingerprint"]
-                and output.get("label_manifest_hash") == row["label_manifest_hash"]
-                and output.get("execution_recipe_id") == row.get("execution_recipe_id")
-                and isinstance(output.get("scores"), list)
-                and all(
-                    type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 1 for v in output["scores"]
-                ),
-                "TAG_ARTIFACT_INVALID",
-            )
-            return output
+            return self.decode_output(raw, row)
         except (OSError, ValueError, KeyError, ImportError, sqlite3.DatabaseError) as e:
             raise PVIError("TAG_ARTIFACT_INVALID", "预测工件不可用", 409) from e
+
+    @staticmethod
+    def decode_output(raw, row):
+        output = checked(raw.decode("utf-8"), row["checksum"])
+        require(
+            output.get("asset_sha256") == row["asset_sha256"]
+            and output.get("fingerprint") == row["fingerprint"]
+            and output.get("label_manifest_hash") == row["label_manifest_hash"]
+            and output.get("execution_recipe_id") == row.get("execution_recipe_id")
+            and isinstance(output.get("scores"), list)
+            and all(
+                type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 1 for v in output["scores"]
+            ),
+            "TAG_ARTIFACT_INVALID",
+        )
+        return output
 
     def verify_reused_output(self, row, asset, fp, *, packs, validate):
         # The stable chunk fingerprint binds the same validated references and
@@ -415,6 +419,15 @@ class TaggerRegistry:
 
     def _validated_output(self, tx, row, asset, fp, manifest, recipes, packs=None):
         output = self.output(row) if packs is None else self.output(row, packs)
+        self.validate_payload(output, row, asset, fp, manifest)
+        recipe_id = row.get("execution_recipe_id")
+        if recipe_id is not None and recipe_id not in recipes:
+            self.execution_recipe(tx, recipe_id, fp)
+            recipes.add(recipe_id)
+        return output
+
+    @staticmethod
+    def validate_payload(output, row, asset, fp, manifest):
         require(
             type(output.get("format_version")) is int
             and output["format_version"] in (1, 2, 3)
@@ -424,9 +437,6 @@ class TaggerRegistry:
         )
         recipe_id = row.get("execution_recipe_id")
         require((output["format_version"] == 3) == (recipe_id is not None), "TAG_ARTIFACT_INVALID")
-        if recipe_id is not None and recipe_id not in recipes:
-            self.execution_recipe(tx, recipe_id, fp)
-            recipes.add(recipe_id)
         if output["format_version"] == 1:
             require(not ({"input_provenance", "execution_recipe_id"} & output.keys()), "TAG_ARTIFACT_INVALID")
         else:
@@ -539,6 +549,29 @@ class TaggerRegistry:
         return [row for row in self.repo.rows(tx, "tag_prediction_artifacts", fingerprint=fp,
                                              execution_recipe_id=None) if row["asset_id"] not in retired]
 
+    def verify_publication_recipe(self, tx, profile, selected):
+        aid, fp = selected["asset_id"], profile["fingerprint"]
+        ri = selected.get("execution_recipe_id")
+        if ri is not None:
+            self.execution_recipe(tx, ri, fp)
+            for ref in self.repo.rows(
+                tx, "tag_run_prediction_refs", prediction_id=selected["prediction_id"]
+            ):
+                run = self.run_record(tx, ref["run_id"])
+                plan = checked(run["manifest_json"], run["checksum"]).get("device_execution", {})
+                if (
+                    ref["asset_id"] == aid
+                    and run["profile_id"] == profile["profile_id"]
+                    and ri in plan.get("recipes", {}).values()
+                ):
+                    break
+            else:
+                raise PVIError(
+                    "TAG_ARTIFACT_INVALID",
+                    "Prediction recipe has no matching completed run reference",
+                    409,
+                )
+
     def publication_outputs(self, tx, profile, assignments):
         fp = profile["fingerprint"]
         # Preserve the legacy default, but a READY assignment selects an exact
@@ -558,25 +591,6 @@ class TaggerRegistry:
                 continue
             selected = self.prediction(tx, assignment["prediction_id"])
             require(selected["fingerprint"] == fp and selected["asset_id"] == aid, "TAG_ARTIFACT_INVALID")
-            ri = selected.get("execution_recipe_id")
-            if ri is not None:
-                self.execution_recipe(tx, ri, fp)
-                for ref in self.repo.rows(
-                    tx, "tag_run_prediction_refs", prediction_id=selected["prediction_id"]
-                ):
-                    run = self.run_record(tx, ref["run_id"])
-                    plan = checked(run["manifest_json"], run["checksum"]).get("device_execution", {})
-                    if (
-                        ref["asset_id"] == aid
-                        and run["profile_id"] == profile["profile_id"]
-                        and ri in plan.get("recipes", {}).values()
-                    ):
-                        break
-                else:
-                    raise PVIError(
-                        "TAG_ARTIFACT_INVALID",
-                        "Prediction recipe has no matching completed run reference",
-                        409,
-                    )
+            self.verify_publication_recipe(tx, profile, selected)
             outputs[aid] = selected
         return list(outputs.values())

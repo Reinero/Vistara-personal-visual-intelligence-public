@@ -15,3 +15,6 @@ tests/test_job_queue_schedule.py::test_persisted_scope_dispatch[workflows.scoped
 tests/test_job_queue_schedule.py::test_persisted_scope_dispatch[unknown.scope-payload8-HANDLER_UNAVAILABLE]
 tests/test_people_home.py::test_people_groups_order_medoid_and_undo
 tests/test_tag_query_pages.py::test_streamed_three_value_query_pages_across_legacy_candidate_limit
+tests/test_collection_task_plan.py::test_isolated_plan
+tests/test_collection_task_plan.py::test_migrated_catalog_context
+tests/test_system_logs.py::test_activity_distinguishes_publication_review_and_thumbnail_work

@@ -183,7 +183,19 @@ class IngestTagging:
         require(intent and h["pool"]["context_checksum"] == intent["checksum"], "HANDOFF_CORRUPT")
         return h, intent
 
-    def asset_guard(self, tx, frozen, asset):
+    def asset_guard(self, tx, frozen, asset, *, completed=False):
+        if "manual_missing" in frozen:
+            from pvi_core.workflows.manual_tag_prediction import asset_reason, check_context
+
+            manual = frozen["manual_missing"]
+            check_context(self, tx, manual)
+            require(asset in frozen["assets"] and manual["profile_id"] == frozen["profile_id"]
+                    and frozen["library_ids"] == [manual["library_id"]]
+                    and manual["target"]["fingerprint"] == frozen["fingerprint"], "SELECTION_STALE")
+            require(asset["asset_id"] not in self.protection.blocked(tx, [asset]), "PROTECTED_EVALUATION_ASSET")
+            reason = asset_reason(tx, manual, asset, pending=None if completed else True)
+            require(not reason, reason or "ASSET_NOT_AVAILABLE")
+            return
         hid = frozen.get("scope_handoff_id")
         if not hid:
             return

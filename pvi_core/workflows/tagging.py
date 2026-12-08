@@ -282,14 +282,25 @@ class TaggingWorkflows:
                 "initial_device": device_plan["selected_device"],
                 "initial_reason": device_plan["reason_code"],
             }
+        if "manual_missing" in frozen:
+            from pvi_core.workflows.manual_tag_prediction import recipe_target
+
+            manual = frozen["manual_missing"]
+            require(
+                not source_group and kind == PREDICT
+                and recipe_target(device_plan, fingerprint) == manual["target"],
+                "MODEL_EXECUTION_RECIPE_REQUIRED",
+            )
+            inputs.update(manual_missing=manual, format_version=3)
         digest = checksum(inputs)
         owner = self.owner(kind)
         old = owner.find_run(tx, digest)
         if old:
+            require("manual_missing" not in inputs, "MANUAL_RUN_EXISTS")
             return self.summary(tx, kind, old)
         rid = uid()
         job = self.jobs.submit_tagging(
-            tx, kind, {"run_id": rid, **({"payload_version": 2} if source_group else {})}
+            tx, kind, {"run_id": rid, "payload_version": inputs.get("format_version", 1)}
         )
         row = {
             "run_id": rid,
@@ -329,7 +340,7 @@ class TaggingWorkflows:
             "created_at": row["created_at"],
             "asset_count": len(data["assets"]),
             "search_updated": bool(job["checkpoint"].get("search_updated", False)),
-            "publication": "PENDING_M2_B",
+            "publication": "NOT_REQUESTED" if data.get("manual_missing") else "PENDING_M2_B",
         }
         target = job["checkpoint"].get("publication_target_revision")
         if target is not None:
@@ -424,6 +435,10 @@ class TaggingWorkflows:
                 self.taxonomy.sources.get(tx, p["model_source_id"])["state"] == "AVAILABLE",
                 "SOURCE_SCOPE_UNAVAILABLE",
             )
+        if frozen_input.get("manual_missing"):
+            for asset in frozen_input["assets"]:
+                completed = self.jobs.item_state(tx, job["job_id"], asset["asset_id"]) == "SUCCEEDED"
+                self.scope_asset_guard(tx, frozen_input, asset, completed=completed)
         new = self.jobs.submit_tagging(
             tx,
             kind,
@@ -524,7 +539,7 @@ class TaggingWorkflows:
             if execution:
                 with self.store.read() as tx:
                     guard(tx)
-                    if frozen.get("scope_handoff_id"):
+                    if guarded_assets:
                         self.scope_asset_guard(tx, frozen, asset)
             try:
                 resolved_recipe = recipe or m
@@ -537,10 +552,10 @@ class TaggingWorkflows:
                         self.runtime_check(m)
                     self.vision.verify(m)
                     predictor = self.factory(m, execution_recipe=recipe) if execution else self.factory(m)
-                if execution or frozen.get("scope_handoff_id"):
+                if execution or guarded_assets:
                     with self.store.read() as tx:
                         guard(tx)
-                        if frozen.get("scope_handoff_id"):
+                        if guarded_assets:
                             self.scope_asset_guard(tx, frozen, asset)
                 stage = "INFERENCE"
                 if budget is not None and loaded:
@@ -560,6 +575,7 @@ class TaggingWorkflows:
                 if callable(getattr(predictor, "close", None)):
                     predictor.close()
                 predictor = None
+                require(not manual, "MANUAL_REPLAN_REQUIRED")
                 cpu_id = execution["recipes"]["cpu"]
                 with self.store.write() as tx:
                     guard(tx)
@@ -611,9 +627,13 @@ class TaggingWorkflows:
                 guard(tx)
                 row = owner.run_record(tx, rid)
                 frozen = checked(row["manifest_json"], row["checksum"])
+                manual = frozen.get("manual_missing")
+                guarded_assets = bool(manual or frozen.get("scope_handoff_id"))
                 require(frozen["build_id"] == BUILD, "HANDLER_UNAVAILABLE")
                 require(
-                    (job["payload"].get("payload_version", 1) == 2) == (frozen.get("format_version", 1) == 2),
+                    job["payload"].get("payload_version", 1) == frozen.get("format_version", 1)
+                    and frozen.get("format_version", 1) in (1, 2, 3)
+                    and bool(manual) == (frozen.get("format_version") == 3),
                     "HANDLER_UNAVAILABLE",
                 )
                 if frozen.get("format_version") == 2:
@@ -629,6 +649,12 @@ class TaggingWorkflows:
                     validate_device_state(frozen, state)
                     recipe_id = state["active_recipe_id"]
                     recipe = self.vision.execution_recipe(tx, recipe_id, frozen["fingerprint"])
+                if manual:
+                    require(
+                        recipe_id == manual["target"]["recipe_id"]
+                        and not frozen.get("publish_after_batch") and "publication_context" not in frozen,
+                        "MODEL_EXECUTION_STATE_INVALID",
+                    )
             failed = 0
             reused = 0
             last_publish = time.monotonic()
@@ -663,7 +689,7 @@ class TaggingWorkflows:
                             "search_updated": bool(prior_progress.get("search_updated")),
                         })
             defer_interim = bool(
-                automatic
+                automatic or manual
                 or prior_progress.get("defer_interim_publication")
                 or prior_progress.get("stage") == "BUILD"
             )
@@ -679,10 +705,13 @@ class TaggingWorkflows:
                     guard(tx)
                     completed = self.jobs.item_state(tx, jid, aid) == "SUCCEEDED"
                 try:
-                    if frozen.get("scope_handoff_id"):
+                    if guarded_assets:
                         require(getattr(self, "scope_asset_guard", None), "HANDLER_UNAVAILABLE")
                         with self.store.read() as tx:
-                            self.scope_asset_guard(tx, frozen, asset)
+                            if manual:
+                                self.scope_asset_guard(tx, frozen, asset, completed=completed)
+                            else:
+                                self.scope_asset_guard(tx, frozen, asset)
                     if completed:
                         if m:
                             with self.store.read() as tx:
@@ -732,8 +761,12 @@ class TaggingWorkflows:
                             "PREDICTION_CACHE_MISS",
                             "所选配方没有完整预测，已跳过推理",
                         )
+                        source = (
+                            self.assets.prediction_source(aid, library_id=manual["library_id"])
+                            if manual else self.assets.prediction_source(aid)
+                        )
                         with (
-                            self.assets.prediction_source(aid) as raw,
+                            source as raw,
                             verified_prediction_digest(raw, asset["sha256"]),
                         ):
                             if cached:
@@ -749,7 +782,7 @@ class TaggingWorkflows:
                     with self.store.write() as tx:
                         guard(tx)
                         require(catalog == self.store.revision(tx), "PREDICTION_INPUT_CHANGED")
-                        if frozen.get("scope_handoff_id"):
+                        if guarded_assets:
                             self.scope_asset_guard(tx, frozen, asset)
                         if m:
                             output = self.vision.save(tx, output)
@@ -776,6 +809,7 @@ class TaggingWorkflows:
                         "TASK_CANCELLED",
                         "CAPABILITY_DISABLED",
                         "MODEL_CPU_FALLBACK_LIMIT",
+                        "MANUAL_REPLAN_REQUIRED",
                         "MODEL_GPU_PRESSURE",
                         "MODEL_EXECUTION_STATE_INVALID",
                     }:
@@ -801,7 +835,7 @@ class TaggingWorkflows:
                             current["state"] == "READY"
                             for current in self.taxonomy.assignment_view(tx, frozen["profile_id"], aid)
                         )
-                        if m and not keep_ready and not (
+                        if m and not manual and not keep_ready and not (
                             frozen.get("scope_handoff_id")
                             and code
                             in {"PROTECTED_EVALUATION_ASSET", "PROTECTION_UNAVAILABLE", "ASSET_NOT_AVAILABLE"}
@@ -864,7 +898,7 @@ class TaggingWorkflows:
                             **progress, "search_updated": published,
                             "defer_interim_publication": defer_interim,
                         })
-            if m and self.on_publish and not automatic:
+            if m and self.on_publish and not automatic and not manual:
                 published = bool(self.on_publish(job, frozen["profile_id"], stopping)) or published
             with self.store.write() as tx:
                 guard(tx)
