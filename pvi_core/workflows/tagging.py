@@ -69,12 +69,17 @@ class TaggingWorkflows:
         self.on_publish = None
         self.model_processes = None
 
+    def _isolate_model(self, manifest):
+        # Older process providers implement plan/run for every model.
+        applies = getattr(self.model_processes, "applies", None)
+        return applies is None or applies(manifest)
+
     def run_isolated(self, job, stopping):
         with self.store.read() as tx:
             record = self.vision.run_record(tx, job["payload"]["run_id"])
             frozen = checked(record["manifest_json"], record["checksum"])
             manifest = self.vision.manifest(tx, frozen["fingerprint"])
-            isolate = self.model_processes.applies(manifest)
+            isolate = self._isolate_model(manifest)
             wd_overlay = False
             if isolate and manifest["adapter_id"] == "onnx-tagger-v1" and frozen.get("device_execution"):
                 state = self.vision.device_state(tx, record["run_id"])
@@ -143,7 +148,7 @@ class TaggingWorkflows:
     def check_admission(self, manifest, *, stopping=None):
         if self.runtime_check:
             self.runtime_check(manifest)
-        if stopping is not None and self.model_processes is not None and self.model_processes.applies(manifest):
+        if stopping is not None and self.model_processes is not None and self._isolate_model(manifest):
             from pvi_core.vision.model_process import ModelProcesses, transient_model_error
 
             started = time.perf_counter()
