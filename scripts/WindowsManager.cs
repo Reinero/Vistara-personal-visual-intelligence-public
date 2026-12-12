@@ -51,6 +51,18 @@ internal static class WindowsManager
                     case "--web":
                         state.Launch(action == "--web");
                         break;
+                    case "--pixai":
+                        var active = state.Read()[0];
+                        if (!state.Ready(active)) throw new IOException("请先安装 Vistara-pvi。");
+                        var app = state.App(active);
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo {
+                            FileName = WindowsInstallState.Python(app, true),
+                            Arguments = "-m scripts.install_pixai",
+                            WorkingDirectory = app,
+                            UseShellExecute = false,
+                            CreateNoWindow = true
+                        });
+                        break;
                     case "--rollback":
                         var versions = state.Read();
                         if (!state.Ready(versions[1])) throw new IOException("没有可回退的已安装版本。");

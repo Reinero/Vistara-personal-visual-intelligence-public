@@ -85,7 +85,7 @@ internal static class WindowsSetup
             }
             progress("准备桌面与 Web 入口", null);
             InstallManager(state, app);
-            if (!quiet) state.Register(ReleaseIdentity.Version);
+            if (!quiet || state.IsRegistered()) state.Register(ReleaseIdentity.Version);
             var fallback = previous[0] == id ? previous[1] : previous[0];
             if (fallback == "")
             {

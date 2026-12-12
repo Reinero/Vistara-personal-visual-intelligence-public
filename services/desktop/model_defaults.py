@@ -6,6 +6,7 @@ from pathlib import Path
 
 from sqlalchemy import text
 
+from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.config import Settings
 
@@ -62,30 +63,7 @@ def activate_installed(c, tx, fps):
         job = c.jobs.get(tx, prior)
         if job["state"] in {"QUEUED", "RUNNING"}:
             return {"job_id": prior}
-    members = []
-    for fp in fps:
-        m = c.taggers.manifest(tx, fp)
-        version = "installed-" + fp[:20]
-        c.tags.register_vocabulary_data(
-            tx,
-            dict(
-                format_version=1,
-                version=version,
-                namespace="installed",
-                label_manifest_hash=m["labels"]["sha256"],
-                mappings={},
-            ),
-        )
-        policy = dict(
-            thresholds=m["default_thresholds"],
-            enabled_categories=sorted(set(m["default_thresholds"]) - {"artist", "meta", "provenance"}),
-            mutual_exclusions=[],
-            margin=0.05,
-        )
-        profile = c.tags.create_profile(
-            tx, dict(tagger_fingerprint=fp, vocabulary_pack_version=version, policy=policy), m
-        )
-        members.append(dict(source_id=profile["model_source_id"], profile_id=profile["profile_id"]))
+    members = [installed_member(c, tx, fp) for fp in fps]
     source = c.source_sets.create(
         tx, dict(format_version=1, aggregation_version=1, conflict_groups=[], members=members)
     )
@@ -96,3 +74,93 @@ def activate_installed(c, tx, fps):
         {"j": job["job_id"]},
     )
     return job
+
+
+def installed_member(c, tx, fp):
+    m = c.taggers.manifest(tx, fp)
+    version = "installed-" + fp[:20]
+    c.tags.register_vocabulary_data(
+        tx,
+        dict(
+            format_version=1,
+            version=version,
+            namespace="installed",
+            label_manifest_hash=m["labels"]["sha256"],
+            mappings={},
+        ),
+    )
+    policy = dict(
+        thresholds=m["default_thresholds"],
+        enabled_categories=sorted(set(m["default_thresholds"]) - {"artist", "meta", "provenance"}),
+        mutual_exclusions=[],
+        margin=0.05,
+    )
+    profile = c.tags.create_profile(
+        tx, dict(tagger_fingerprint=fp, vocabulary_pack_version=version, policy=policy), m
+    )
+    return dict(source_id=profile["model_source_id"], profile_id=profile["profile_id"])
+
+
+def pixai_activation_option(c, tx, fingerprint):
+    members = c.tags.sources.pointer(tx)["members"]
+    profiles = [c.tags.profile(tx, m["profile_id"]) for m in members]
+    models = [c.taggers.manifest(tx, p["fingerprint"]) for p in profiles]
+    wd = [i for i, model in enumerate(models) if model["adapter_id"] == "onnx-tagger-v1"]
+    if len(wd) != 1:
+        return None, None
+    if len(members) == 1:
+        return "add", None
+    index = 1 - wd[0]
+    old = models[index]
+    if (len(members) == 2 and old["adapter_id"] == "pixai-local-v1"
+            and old["tagger_id"] == "pixai-tagger-v1.0"
+            and old["runtime_versions"].get("Pillow") == "12.3.0"
+            and profiles[index]["fingerprint"] != fingerprint):
+        return "replace", profiles[index]
+    return None, None
+
+
+def pixai_activation_members(c, tx, fingerprint, expected_projection=None, replace_legacy=False):
+    pointer = c.tags.sources.pointer(tx)
+    if expected_projection is not None:
+        require(pointer["projection_id"] == expected_projection, "SOURCE_SET_CONFLICT")
+    members = pointer["members"]
+    action, old = pixai_activation_option(c, tx, fingerprint)
+    require(
+        action == ("replace" if replace_legacy else "add"),
+        "SOURCE_SET_ACTIVE", "当前模型来源已变化或需要单独确认。已保留原配置。"
+    )
+    require(
+        not tx.connection.exec_driver_sql("""
+            SELECT 1 FROM jobs WHERE state IN ('QUEUED','RUNNING')
+            AND (kind IN ('workflows.tags.collection_complete','workflows.tags.predict',
+                          'workflows.tags.source_set_build','workflows.tags.project')
+                 OR kind LIKE 'workflows.%.ingest%' OR kind IN ('workflows.library_ingest',
+                          'workflows.scoped_ingest','workflows.collection_followup')) LIMIT 1
+        """).first(),
+        "SOURCE_ACTIVATION_BUSY", "请在当前标签或入库任务结束后再切换搜索来源。"
+    )
+    if old is None:
+        return members + [installed_member(c, tx, fingerprint)]
+    new = c.taggers.manifest(tx, fingerprint)
+    previous = c.taggers.manifest(tx, old["fingerprint"])
+    require(all(new[key]["sha256"] == previous[key]["sha256"] for key in ("weights", "labels", "architecture")),
+            "MODEL_MANIFEST_CHANGED", "新旧权重、架构或词表不同，需单独迁移。")
+    profile = c.tags.create_profile(tx, dict(
+        tagger_fingerprint=fingerprint, model_source_id=old["model_source_id"],
+        vocabulary_pack_version=old["vocabulary_version"], policy=old["policy"],
+    ), new)
+    return [m if m["profile_id"] != old["profile_id"] else
+            dict(source_id=m["source_id"], profile_id=profile["profile_id"]) for m in members]
+
+
+def activate_managed_pixai(c, tx, fingerprint, expected_projection=None, replace_legacy=False):
+    members = pixai_activation_members(c, tx, fingerprint, expected_projection, replace_legacy)
+    pointer = c.tags.sources.pointer(tx)
+    definition = c.tags.sources.definition(tx, pointer["source_set_id"])
+    source = c.source_sets.create(tx, definition | {"members": members})
+    # Explicit source activation preserves the published WD index membership.
+    # Pending predictions from either source remain outside the rebuilt index.
+    frozen = c.source_sets.freeze(tx, source["source_set_id"], activate=True,
+                                 required=[], automatic=True, omit_unprocessed=True)
+    return c.source_sets.queue(tx, frozen)

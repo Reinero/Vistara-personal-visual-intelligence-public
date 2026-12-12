@@ -811,6 +811,19 @@ function attach(layout,panel,state,go){
             const short=/pixai/i.test(name)?"PixAI":/wd[-_]/i.test(name)?"WD":name;
             const label=element("label","",{title:name});label.append(ck,short);modelBox.append(label);
         });
+        if(opts.installed_pixai_action && opts.installed_pixai_projection){
+            const replacing=opts.installed_pixai_action==="replace";
+            modelBox.append(safe(replacing?"切换到新版 PixAI":"启用已安装的 PixAI",async()=>{
+                const prompt=replacing?
+                    "保留旧 PixAI 预测记录。切换后旧 PixAI 标签不再参与当前搜索，直到你按需生成新版预测。WD 已发布成果保留。确认切换？":
+                    "将 PixAI 加为第二个搜索来源，并保留 WD 已发布成果。此操作不会开始重新打标。继续？";
+                if(!window.confirm(prompt))return;
+                await call("installed_pixai",null,{expected_projection:opts.installed_pixai_projection,replace_legacy:replacing});
+                status.textContent="已排队建立 PixAI 来源。后台完成后请刷新模型列表。";
+            },status));
+        }
+        else if(opts.installed_pixai_ready && !Object.values(opts.source_names||{}).some(name=>/pixai/i.test(name)))
+            modelBox.append(element("p","PixAI 已安装。若刚安装完成，请从托盘安全退出后重新打开 PVI。"));
         if(!models.size){
             modelBox.append(element("p",opts.installed_models_available?"暂无活动模型":"当前配置未启用本机模型资源。"));
             if(opts.installed_models_available)modelBox.append(safe("启用本机已安装模型",async()=>{

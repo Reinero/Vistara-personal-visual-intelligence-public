@@ -93,6 +93,7 @@ ROUTES = {
     "personal_album_batch": ("WRITE", "/api/manual-member-batches"),
     "personal_album_batch_state": ("GET", "/api/manual-member-batches/{id}"),
     "options": ("GET", "/api/ingest/options"),
+    "installed_pixai": ("WRITE", "/api/ingest/installed-pixai"),
     "installed_models": ("WRITE", "/api/ingest/installed-models"),
     "register": ("WRITE", "/api/libraries"),
     "browse": ("POST", "/api/libraries/{id}/browse"),
@@ -276,7 +277,7 @@ def register_workstation(app, pvi, host, error):
             None if method == "GET" else command.body,
             operation=key,
             timeout=660 if long_merge else 180 if command.action in {
-                "estimate", "queue", "review", "publish", "retry", "installed_models", "people_move_confirm", "data_footprint",
+                "estimate", "queue", "review", "publish", "retry", "installed_models", "installed_pixai", "people_move_confirm", "data_footprint",
                 "collection_cleanup_preview", "collection_cleanup_confirm",
                 "collection_cleanup_all_preview", "collection_cleanup_all_confirm",
             } else 30,

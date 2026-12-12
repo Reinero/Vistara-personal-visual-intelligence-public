@@ -29,7 +29,7 @@ $bootstrapper = Join-Path $temporary 'MicrosoftEdgeWebView2Setup.exe'
 try {
     git -C $repo archive --format=zip "--output=$payload" $revision -- `
         .python-version LICENSE README.md PVI.pyw Vistara-pvi.pyw __main__.py pyproject.toml uv.lock `
-        configs migrations pvi_core services scripts/install_windows.ps1 scripts/initialize_windows_models.py
+        configs migrations pvi_core services scripts/install_windows.ps1 scripts/initialize_windows_models.py scripts/install_pixai.py
     if ($LASTEXITCODE -ne 0) { throw 'Could not archive the application.' }
     git -C $repo archive --format=zip "--output=$sourceZip" $revision -- `
         prototype/tauri scripts/WindowsSetup.cs scripts/WindowsSetupProgress.cs scripts/WindowsManager.cs scripts/WindowsInstallState.cs
