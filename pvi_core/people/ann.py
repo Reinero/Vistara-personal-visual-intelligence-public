@@ -9,7 +9,7 @@ import struct
 import tempfile
 from contextlib import closing
 from hashlib import sha256
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
@@ -148,8 +148,8 @@ def _read_budget(bytes_needed, *, building=False):
         raise PVIError("PEOPLE_ANN_CAPACITY_EXCEEDED", "人物候选索引超出当前内存预算。", 409)
 
 
-def build_candidates(store, data_dir):
-    """Build on an offline snapshot; publish its file checksums in a short transaction."""
+def stage_candidates(store, data_dir, additions=(), *, stop=lambda: False):
+    """Build immutable files; the caller owns the final pointer transaction."""
     faiss, np = _dependencies()
     generation = uuid4().hex
     root = data_dir / ROOT
@@ -162,24 +162,35 @@ def build_candidates(store, data_dir):
         staged = Path(work) / generation
         staged.mkdir()
         with store.read() as tx:
-            pointer = _build_snapshot(tx, staged, generation, faiss, np)
+            pointer = _build_snapshot(tx, staged, generation, faiss, np, additions, stop)
+        require(not stop(), "TASK_CANCELLED")
         staged.replace(root / generation)
-        with store.write() as tx:
-            tx.connection.execute(
-                text(
-                    "INSERT INTO app_state(name,value) VALUES('people_ann_active',:value) "
-                    "ON CONFLICT(name) DO UPDATE SET value=excluded.value"
-                ),
-                {"value": canonical(pointer)},
-            )
+        PeopleCandidates(data_dir)._open(pointer, faiss, np)
     return pointer
 
 
-def _build_snapshot(tx, staged, generation, faiss, np):
+def publish_candidates(tx, pointer):
+    tx.connection.execute(text(
+        "INSERT INTO app_state(name,value) VALUES('people_ann_active',:value) "
+        "ON CONFLICT(name) DO UPDATE SET value=excluded.value"
+    ), {"value": canonical(pointer)})
+
+
+def build_candidates(store, data_dir):
+    pointer = stage_candidates(store, data_dir)
+    with store.write() as tx:
+        require(tx.connection.exec_driver_sql("SELECT coalesce(max(seq),0) FROM people_face_changes").scalar_one()
+                == pointer["watermark"], "GENERATION_CHANGED")
+        publish_candidates(tx, pointer)
+    return pointer
+
+
+def _build_snapshot(tx, staged, generation, faiss, np, additions=(), stopping=lambda: False):
     sql = tx.connection
     count, first, last = sql.execute(
         text("SELECT count(*),min(position),max(position) FROM people_faces")
     ).one()
+    count += len(additions)
     require(0 < count <= 10_000_000, "PEOPLE_INDEX_INVALID", "人物观测数量超出索引格式范围。")
     watermark = sql.execute(text("SELECT COALESCE(max(seq),0) FROM people_face_changes")).scalar_one()
     _read_budget(2 * min(count, SHARD_ROWS) * (VECTOR_BYTES + 8) + 600 * 1024**2, building=True)
@@ -188,7 +199,7 @@ def _build_snapshot(tx, staged, generation, faiss, np):
         "PEOPLE_ANN_CAPACITY_EXCEEDED",
         "候选索引磁盘余量不足。",
     )
-    if count < 4096:
+    if count < 4096 or additions:
         index = faiss.IndexFlatIP(DIM)
     else:
         nlist = min(256, count // 64)
@@ -216,7 +227,7 @@ def _build_snapshot(tx, staged, generation, faiss, np):
         index.train(_units(np, sample))
         del sample
     segments = []
-    rows = iter(sql.execute(text("SELECT id,asset_id,feature FROM people_faces ORDER BY position")))
+    rows = chain(sql.execute(text("SELECT id,asset_id,feature FROM people_faces ORDER BY position")), additions)
     with closing(sqlite3.connect(staged / MEMBERS)) as members, members:
         members.execute(
             "CREATE TABLE mapping(ordinal INTEGER PRIMARY KEY,face_id TEXT UNIQUE NOT NULL,"
@@ -226,6 +237,7 @@ def _build_snapshot(tx, staged, generation, faiss, np):
             stop = min(count, start + SHARD_ROWS)
             shard = faiss.clone_index(index)
             for offset in range(start, stop, 1024):
+                require(not stopping(), "TASK_CANCELLED")
                 batch = list(islice(rows, min(1024, stop - offset)))
                 shard.add(_units(np, [row.feature for row in batch]))
                 members.executemany(

@@ -10,7 +10,7 @@ from sqlalchemy import bindparam, text
 from pvi_core.kernel.types import PVIError
 from pvi_core.people.ann import active_pointer
 from pvi_core.people.catalog import current, restrict_state
-from pvi_core.people.distances import layout, load_square, observation_layout, replace_square
+from pvi_core.people.distances import graph_metadata, layout, load_square, observation_layout, replace_square
 
 
 def cluster_python():
@@ -23,7 +23,7 @@ def cluster_python():
 def remove_observations(tx, assets):
     c = tx.connection
     observed, count = observation_layout(c.connection.driver_connection)
-    if not layout(tx)[2] == observed == count and active_pointer(tx) is not None:
+    if (graph_metadata(tx) or not layout(tx)[2] == observed == count) and active_pointer(tx) is not None:
         _remove_indexed_observations(tx, assets)
         return
     rows = c.execute(text("SELECT position,id,asset_id FROM people_faces ORDER BY position")).all()
@@ -80,6 +80,9 @@ def remove_observations(tx, assets):
 
 def _remove_indexed_observations(tx, assets):
     c = tx.connection
+    graph = graph_metadata(tx)
+    if graph:
+        ordered = list(c.exec_driver_sql("SELECT id FROM people_faces ORDER BY position").scalars())
     ids = sorted(assets)
     delete_faces = text("DELETE FROM people_faces WHERE asset_id IN :ids RETURNING id").bindparams(
         bindparam("ids", expanding=True)
@@ -94,6 +97,26 @@ def _remove_indexed_observations(tx, assets):
         c.execute(delete_scans, params)
     if not removed:
         return
+    if graph:
+        tree, density = c.exec_driver_sql("SELECT tree,density FROM people_index").one()
+        keep = [i for i, face in enumerate(ordered) if face not in removed]
+        labels = json.loads(density)
+        remap = {old: new for new, old in enumerate(keep)}
+        sizes = {i: 1 for i in remap.values()}
+        pruned = []
+        for i, (a, b, distance, _) in enumerate(json.loads(tree), len(ordered)):
+            left, right = remap.get(int(a)), remap.get(int(b))
+            if left is None or right is None:
+                remap[i] = left if right is None else right
+                continue
+            remap[i] = len(keep) + len(pruned)
+            sizes[remap[i]] = sizes[left] + sizes[right]
+            pruned.append([left, right, distance, sizes[remap[i]]])
+        retained_labels = {label: i for i, label in enumerate(sorted({labels[k] for k in keep} - {-1}))}
+        c.exec_driver_sql("UPDATE people_index SET tree=?,density=?",
+                          (json.dumps(pruned), json.dumps([retained_labels.get(labels[i], -1) for i in keep])))
+        c.exec_driver_sql("UPDATE app_state SET value=? WHERE name='people_graph_v1'",
+                          (json.dumps(dict(count=len(keep))),))
     c.execute(text("UPDATE people_index SET revision=revision+1"))
     rev, state, previous = current(tx)
     retained = {member for group in state["groups"].values() for member in group["items"]}

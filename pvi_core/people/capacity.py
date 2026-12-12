@@ -1,4 +1,4 @@
-"""Admission control for the legacy exact CCIP index."""
+"""Admission control for exact and tiled CCIP indexes."""
 
 import shutil
 
@@ -10,6 +10,19 @@ RAM_RESERVE = 4 * GIB
 WORKING_LIMIT = 12 * GIB
 ROW_OVERHEAD = 1024 * 1024
 VECTOR_BYTES = 768 * 4
+MAX_EDGES = 4_000_000
+TILE = 192
+
+
+def check_graph_index(count, available_ram, free_disk):
+    # Bound Python adjacency / heap, old and new vector buffers, normalized
+    # features and simultaneous FP32 tile temporaries. Never truncate a cut.
+    links = min(MAX_EDGES, count * (count - 1) // 2)
+    working = 512 * 1024**2 + 768 * links + count * (5 * VECTOR_BYTES + 16 * TILE)
+    temporary = 24 * (links + count) + count * (3 * VECTOR_BYTES + 512)
+    if (count > 100_000 or working > min(WORKING_LIMIT, available_ram - RAM_RESERVE)
+            or temporary > free_disk - DISK_RESERVE):
+        raise PVIError("PEOPLE_CAPACITY_EXCEEDED", "有界聚类资源不足，检测回执已保留。", 409)
 
 
 def check_exact_index(old_count, count, *, sqlite_limit, available_ram, free_disk):

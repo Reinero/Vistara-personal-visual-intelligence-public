@@ -555,7 +555,7 @@ class TagGovernance:
                     else:
                         removed.update(candidates)
                         conflicts.update(candidates)
-            for lid in conflicts:
+            for lid in sorted(conflicts):
                 label = eligible[lid]
                 row["conflict_raw"].append(unicodedata.normalize("NFC", label["name"]))
                 if lid in mapping:

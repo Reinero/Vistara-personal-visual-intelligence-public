@@ -9,6 +9,15 @@ from uuid import uuid4
 from sqlalchemy import text
 
 from pvi_core.kernel.tag_types import require
+from pvi_core.kernel.types import PVIError
+
+
+class HomeViewChanged(PVIError):
+    def __init__(self, expected, old, current):
+        super().__init__("HOME_VIEW_STALE" if expected else "QUERY_CONTEXT_CHANGED",
+                         "自动标签输入或状态不符合要求", 409)
+        changed = {key for key in old.keys() | current.keys() if old.get(key) != current.get(key)}
+        self.retry_first_page = bool(changed) and changed <= {"catalog", "taxonomy"}
 
 
 @dataclass
@@ -112,8 +121,9 @@ class HomeReadView:
             require(not expected or expected == label, "HOME_VIEW_STALE")
             yield live, {"version": label, "catalog_revision": catalog, "updating": False}
         with self.store.read() as current:
-            require(self._watermarks(current)[1] == guard,
-                    "HOME_VIEW_STALE" if expected else "QUERY_CONTEXT_CHANGED")
+            current_guard = self._watermarks(current)[1]
+        if current_guard != guard:
+            raise HomeViewChanged(expected, guard, current_guard)
 
     @contextmanager
     def _pinned(self, expected, guard, warming, library):
@@ -149,7 +159,7 @@ class HomeReadView:
             _, current_guard = self._watermarks(current)
         if current_guard != snapshot.guard or snapshot.expires_at <= monotonic():
             self._release()
-            require(False, "HOME_VIEW_STALE" if expected else "QUERY_CONTEXT_CHANGED")
+            raise HomeViewChanged(expected, snapshot.guard, current_guard)
 
 
 class HomeReadViews:

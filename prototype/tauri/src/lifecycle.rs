@@ -1,24 +1,70 @@
 use crate::{bridge::Project, local_page};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{sync::Mutex, time::Duration};
 use tauri::{AppHandle, Manager, Webview};
 
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+enum Phase {
+    #[default]
+    Idle,
+    PanelStop,
+    TrayExit,
+    Stopped,
+    Exiting,
+}
+
+impl Phase {
+    fn watching(self) -> bool {
+        matches!(self, Self::PanelStop | Self::TrayExit | Self::Exiting)
+    }
+
+    // Return true only to the caller responsible for starting the bridge.
+    fn begin(&mut self, tray: bool) -> bool {
+        let start = !self.watching();
+        if start || (*self == Self::PanelStop && tray) {
+            *self = if tray {
+                Self::TrayExit
+            } else {
+                Self::PanelStop
+            };
+        }
+        start
+    }
+
+    fn finish(&mut self, stopped: bool) -> bool {
+        *self = match (*self, stopped) {
+            (Self::TrayExit, true) => Self::Exiting,
+            (_, true) => Self::Stopped,
+            (_, false) => Self::Idle,
+        };
+        *self == Self::Exiting
+    }
+}
+
 #[derive(Default)]
-pub struct Lifecycle {
-    stopping: AtomicBool,
-    stopped: AtomicBool,
+pub struct Lifecycle(Mutex<Phase>);
+
+impl Lifecycle {
+    fn phase(&self) -> Phase {
+        *self.0.lock().unwrap()
+    }
 }
 
 pub fn exit_in_progress(app: &AppHandle) -> bool {
-    let state = app.state::<Lifecycle>();
-    state.stopping.load(Ordering::Acquire) || state.stopped.load(Ordering::Acquire)
+    app.state::<Lifecycle>().phase() != Phase::Idle
 }
 
-pub fn show(app: &AppHandle, confirm: bool) {
+pub fn show(app: &AppHandle) {
+    if matches!(
+        app.state::<Lifecycle>().phase(),
+        Phase::TrayExit | Phase::Exiting
+    ) {
+        return;
+    }
     if let Some(panel) = app.get_webview_window("runtime") {
         let _ = panel.show();
         let _ = panel.set_focus();
-        let _ = panel.eval(format!("window.openRuntime?.({confirm})"));
+        let _ = panel.eval("window.openRuntime?.(false)");
     }
 }
 
@@ -40,10 +86,110 @@ fn update(app: &AppHandle, event: Value) {
     });
 }
 
-fn update_stopped(lifecycle: &Lifecycle, event: &Value) {
-    lifecycle
-        .stopped
-        .store(event["state"] == "STOPPED", Ordering::Release);
+pub fn safe_exit(app: &AppHandle) {
+    background(app);
+    start_stop(app, true);
+}
+
+fn start_stop(app: &AppHandle, tray: bool) {
+    if !app.state::<Lifecycle>().0.lock().unwrap().begin(tray) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let lifecycle = app.state::<Lifecycle>();
+        let project = app.state::<Project>();
+        let mut last = Value::Null;
+        let result = project.events("watch-stop", None, |event| {
+            if event["state"] == "STOP_REQUESTED" {
+                update(&app, event.clone());
+            }
+            last = event;
+        });
+        if let Err(message) = result {
+            last = json!({"state":"ERROR","message":message});
+        }
+        // A long drain can outlive the bridge's 45s watch. Only poll the original
+        // epoch from here on; never resend stop or rely on a hidden WebView timer.
+        loop {
+            let mut phase = lifecycle.0.lock().unwrap();
+            let silent = *phase == Phase::TrayExit;
+            if silent && still_draining(&last) {
+                drop(phase);
+                std::thread::sleep(Duration::from_secs(1));
+                last = project
+                    .activity("activity", None)
+                    .unwrap_or_else(|message| json!({"state":"ERROR","message":message}));
+                continue;
+            }
+            let exit = phase.finish(last["state"] == "STOPPED");
+            drop(phase);
+            if exit {
+                app.exit(0);
+            } else {
+                if silent {
+                    crate::bridge::show_error(
+                        last["message"]
+                            .as_str()
+                            .unwrap_or("未能确认后台已停止，应用仍在托盘运行。请查看后台状态。"),
+                    );
+                }
+                update(&app, last);
+            }
+            break;
+        }
+    });
+}
+
+fn still_draining(event: &Value) -> bool {
+    matches!(event["state"].as_str(), Some("STOP_PENDING" | "STOPPING"))
+        || matches!(
+            event["code"].as_str(),
+            Some("RUNTIME_BUSY" | "RUNTIME_REQUEST_FAILED")
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_joins_panel_stop_and_exits_only_once() {
+        let mut phase = Phase::Idle;
+        assert!(phase.begin(false));
+        assert!(!phase.begin(true));
+        assert!(!phase.begin(true));
+        assert!(!phase.begin(false));
+        assert!(phase.finish(true));
+        assert!(!phase.begin(true));
+        assert_eq!(phase, Phase::Exiting);
+    }
+
+    #[test]
+    fn failed_exit_can_retry_and_manual_stop_remains_manual() {
+        let mut phase = Phase::Idle;
+        assert!(phase.begin(true));
+        assert!(!phase.finish(false));
+        assert_eq!(phase, Phase::Idle);
+        assert!(phase.begin(false));
+        assert!(!phase.finish(true));
+        assert_eq!(phase, Phase::Stopped);
+        assert!(phase.begin(true));
+        assert!(phase.finish(true));
+    }
+
+    #[test]
+    fn slow_shutdown_keeps_waiting_but_never_follows_a_new_instance() {
+        assert!(still_draining(&json!({"state":"STOP_PENDING"})));
+        assert!(still_draining(&json!({"state":"STOPPING"})));
+        assert!(still_draining(
+            &json!({"state":"BUSY","code":"RUNTIME_BUSY"})
+        ));
+        assert!(!still_draining(
+            &json!({"state":"ERROR","code":"RUNTIME_CHANGED"})
+        ));
+        assert!(!still_draining(&json!({"state":"STOPPED"})));
+    }
 }
 
 #[tauri::command]
@@ -67,36 +213,22 @@ pub async fn runtime_action(
             background(&app);
             Ok(Value::Null)
         }
-        "exit" if lifecycle.stopped.load(Ordering::Acquire) => {
+        "exit" if lifecycle.phase() == Phase::Stopped => {
             app.exit(0);
             Ok(Value::Null)
         }
         "stop" => {
-            if lifecycle.stopping.swap(true, Ordering::AcqRel) {
-                return Ok(json!({"state":"STOPPING"}));
-            }
-            lifecycle.stopped.store(false, Ordering::Release);
-            let app_handle = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let lifecycle = app_handle.state::<Lifecycle>();
-                let final_event = project.events("watch-stop", None, |event| {
-                    update_stopped(&lifecycle, &event);
-                    update(&app_handle, event);
-                });
-                if let Err(message) = final_event {
-                    update(&app_handle, json!({"state":"ERROR","message":message}));
-                }
-                lifecycle.stopping.store(false, Ordering::Release);
-            });
+            start_stop(&app, false);
             Ok(Value::Null)
         }
         "mcp-status" | "mcp-enable" | "mcp-disable" | "mcp-rotate" | "mcp-revoke"
-            if !exit_in_progress(&app) => {
+            if !exit_in_progress(&app) =>
+        {
             tauri::async_runtime::spawn_blocking(move || project.activity(&action, None))
                 .await
                 .map_err(|_| "MCP 控制未完成。".to_owned())?
         }
-        "activity" | "retry" if !lifecycle.stopping.load(Ordering::Acquire) => {
+        "activity" | "retry" if !lifecycle.phase().watching() => {
             let app_handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 if action == "retry" {
@@ -110,10 +242,11 @@ pub async fn runtime_action(
                 } else {
                     let result = project.activity("activity", None)?;
                     let lifecycle = app_handle.state::<Lifecycle>();
-                    if lifecycle.stopping.load(Ordering::Acquire) {
+                    let mut phase = lifecycle.0.lock().unwrap();
+                    if phase.watching() {
                         return Ok(json!({"state":"STOPPING"}));
                     }
-                    update_stopped(&lifecycle, &result);
+                    phase.finish(result["state"] == "STOPPED");
                     Ok(result)
                 }
             })

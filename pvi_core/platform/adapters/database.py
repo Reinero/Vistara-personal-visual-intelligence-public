@@ -16,7 +16,7 @@ from sqlalchemy.exc import OperationalError
 from pvi_core.kernel.time_bounds import iso_utc_nanoseconds
 from pvi_core.kernel.types import PVIError, now, uid
 
-SCHEMA_HEAD = "0046_people_distance_rows"
+SCHEMA_HEAD = "0047_prediction_run_lookup"
 
 
 def file_birth_ns(path):
@@ -148,6 +148,7 @@ class Database:
                 "0043_digikam_import",
                 "0044_digikam_ratings",
                 "0045_digikam_comments",
+                "0046_people_distance_rows",
             }
         ):
             raise PVIError("SCHEMA_MISMATCH", "Unsupported database revision", 503)
@@ -245,7 +246,15 @@ class Database:
             raise PVIError("REVISION_STATE_INVALID", "持久水位缺失或类型无效，请恢复有效备份", 409)
         return value
 
-    def bump(self, tx, name="catalog", *, catalog_append=False):
+    def bump(self, tx, name="catalog", *, catalog_append=False, file_library=None):
+        if file_library is not None:
+            if name != "catalog":
+                raise ValueError("Only catalog changes may be scoped to library files")
+            tx.connection.exec_driver_sql(
+                """INSERT INTO app_state(name,value) VALUES(?,1)
+                   ON CONFLICT(name) DO UPDATE SET value=CAST(value AS INTEGER)+1""",
+                [("catalog-files:all",), ("catalog-files:" + file_library,)],
+            )
         if catalog_append:
             if name != "catalog":
                 raise ValueError("Only catalog revisions can be append-only")
@@ -377,6 +386,12 @@ class Database:
             ).scalar()
             if active != epoch:
                 raise PVIError("RUNTIME_MISMATCH", "Runtime epoch changed", 503)
+            if role == "worker":
+                prior = tx.connection.exec_driver_sql(
+                    "SELECT instance_id,heartbeat_at FROM runtime_instances WHERE role='worker'"
+                ).first()
+                if not prior or prior[0] != identity or time.time() - prior[1] >= 60:
+                    tx.connection.exec_driver_sql("INSERT OR REPLACE INTO app_state VALUES('tag-worker-active-since',?)", (now(),))
             tx.connection.execute(
                 text("""INSERT INTO runtime_instances VALUES(:r,:i,:e,:t,'0.1.0',:h)
               ON CONFLICT(role) DO UPDATE SET instance_id=:i,boot_epoch=:e,heartbeat_at=:t,config_hash=:h,build_id='0.1.0'"""),

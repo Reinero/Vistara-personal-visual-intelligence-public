@@ -248,7 +248,7 @@ class PredictionPackReaders:
         self.files = files
         self.readers = OrderedDict()
 
-    def read(self, ref, digest, *, admit=None, consumed=None):
+    def _reader(self, ref, digest):
         reference = PACK_REF.fullmatch(ref)
         if not reference or reference[2] != digest:
             raise ValueError("Invalid prediction pack reference")
@@ -264,8 +264,36 @@ class PredictionPackReaders:
                 _, old = self.readers.popitem(last=False)
                 old.close()
         self.readers.move_to_end(relative)
+        return relative, self.readers[relative]
+
+    def read_order(self, selected):
+        """Use physical shard order within a bounded publication chunk, never across jobs."""
+        if len(selected) < 2:
+            return selected
+
+        def position(pair):
+            ref = pair[1]
+            path, digest = ref["output_ref"], ref["checksum"]
+            if not path.startswith(PACK_ROOT + "/"):
+                return ("", 0, ref["created_at"])
+            relative, reader = self._reader(path, digest)
+            row = reader.index.execute(
+                "SELECT shard,position FROM frames WHERE logical_sha256=?", (digest,)
+            ).fetchone()
+            if not row or not all(type(n) is int for n in row):
+                raise ValueError("Invalid prediction frame location")
+            return (relative, *row)
+
+        try:
+            return sorted(selected, key=position)
+        except (KeyError, ValueError, OSError, sqlite3.DatabaseError):
+            # Ordering is only a hint. Normal reads still validate every referenced frame.
+            return selected
+
+    def read(self, ref, digest, *, admit=None, consumed=None):
+        relative, reader = self._reader(ref, digest)
         registered = None if self.files is None else lambda name: f"{relative}/{name}" in self.files
-        return self.readers[relative].read(digest, registered=registered, admit=admit, consumed=consumed)
+        return reader.read(digest, registered=registered, admit=admit, consumed=consumed)
 
     def close(self):
         for reader in self.readers.values():

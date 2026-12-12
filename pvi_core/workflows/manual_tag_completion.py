@@ -25,6 +25,7 @@ def _guard(plan, library_id, source_id):
         context=snap["context"],
         library_revision=snap["library_revision"],
         catalog_revision=snap["revisions"]["catalog"],
+        **({"catalog_scope": plan["catalog_scope"]} if "catalog_scope" in plan else {}),
         taxonomy_revision=snap["revisions"]["taxonomy"],
         projection_id=snap["projection"]["projection_id"],
         exact_missing=[],
@@ -129,6 +130,11 @@ def link_reusable(c, library_id, source_id, plan, *, on_link=None):
         except SQLAlchemyError:
             failed[aid] = "DATABASE_ERROR"
         except (OSError, PVIError) as exc:
+            if on_link and (
+                isinstance(exc, InterruptedError)
+                or getattr(exc, "code", None) in {"DATABASE_BUSY", "LEASE_LOST"}
+            ):
+                raise
             failed[aid] = getattr(exc, "code", "ASSET_NOT_AVAILABLE")
         else:
             (linked if changed else already).append(aid)
@@ -137,6 +143,17 @@ def link_reusable(c, library_id, source_id, plan, *, on_link=None):
 
 def guard_publication(owner, tx, frozen):
     review = frozen["manual_review"]
+    stage = review.get("stage")
+    if stage:
+        active = tx.connection.exec_driver_sql(
+            """SELECT json_extract(checkpoint_json,'$.stage_id'),json_extract(checkpoint_json,'$.phase'),
+                      json_extract(checkpoint_json,'$.approval') FROM jobs
+               WHERE job_id=? AND cancel_requested=0 AND state IN ('QUEUED','RUNNING')""",
+            (stage["operation"],),
+        ).first()
+        require(active and active[0] == stage["id"], "SELECTION_STALE")
+        if active[1] in {"SUBMIT","PUBLISHING"}:
+            require(active[2] == review["token"], "SELECTION_STALE")
     check_context(owner, tx, review["guard"], compute=False)
     require(owner.store.revision(tx, "prediction") == frozen["prediction_revision"], "SELECTION_STALE")
     # A source-set build may expose saved outputs outside the requested page.
@@ -170,10 +187,10 @@ def guard_publication(owner, tx, frozen):
             FROM wanted LEFT JOIN assets a ON a.asset_id=aid LEFT JOIN asset_visibility v ON v.asset_id=aid
             LEFT JOIN app_state clean ON clean.name='tag-cleanup:'||aid
             WHERE clean.name IS NOT NULL OR a.sha256 IS NOT sha OR v.hidden IS NOT 0 OR a.retired_at IS NOT NULL
-            OR NOT EXISTS (SELECT 1 FROM asset_files f WHERE f.asset_id=aid AND f.library_id=? AND f.status='AVAILABLE')
+            OR NOT EXISTS (SELECT 1 FROM asset_files f WHERE f.asset_id=aid AND (? OR f.library_id=?) AND f.status='AVAILABLE')
             LIMIT 1
         """,
-            (json.dumps(rows), review["guard"]["library_id"]),
+            (json.dumps(rows), bool(stage), review["guard"]["library_id"]),
         ).scalar()
         require(not reason, reason or "ASSET_NOT_AVAILABLE")
 
@@ -230,21 +247,167 @@ def review_tags(c, library_id, sources, *, recipes=None, approval=None, limit=8,
     return review_gaps(c, library_id, sources, plan, gaps, recipes, approval, result)
 
 
-def review_gaps(c, library_id, sources, plan, gaps, recipes, approval, result, *, on_queue=None):
+def _stage_scope(owner, tx, frozen, guard, stage):
+    # Compare prediction identities with the exact input of the active generation.
+    prior_id = tx.connection.exec_driver_sql(
+        "SELECT build_id FROM tag_source_builds WHERE projection_id=? AND state!='RETIRED'",
+        (guard["projection_id"],),
+    ).scalar()
+    require(prior_id or not guard["projection_id"], "STAGE_BASELINE_UNAVAILABLE")
+    prior = owner.pub.frozen_input(tx, owner.pub.build(tx, prior_id)) if prior_id else {"sources": []}
+
+    def outputs(snapshot):
+        return {
+            (s["member"]["source_id"], r["asset_id"]): r for s in snapshot["sources"] for r in s["outputs"]
+        }
+
+    before, after = outputs(prior), outputs(frozen)
+    current = set(
+        tx.connection.exec_driver_sql(
+            """
+        SELECT x.prediction_id FROM job_items i JOIN tag_run_prediction_refs x
+        ON x.run_id=json_extract(i.details_json,'$.run_id')
+        JOIN tag_prediction_runs r ON r.run_id=x.run_id JOIN tag_prediction_artifacts t USING(prediction_id)
+        WHERE i.job_id=? AND i.item_key BETWEEN 'child:' AND 'child;' AND t.created_at>=r.created_at
+    """,
+            (stage["operation"],),
+        ).scalars()
+    )
+    changed = {
+        key
+        for key in before.keys() | after.keys()
+        if before.get(key, {}).get("prediction_id") != after.get(key, {}).get("prediction_id")
+    }
+    affected = {aid for _, aid in changed}
+    if prior_id:
+        old_events = {checksum(e): e["asset_id"] for e in prior.get("corrections", [])}
+        new_events = {checksum(e): e["asset_id"] for e in frozen["corrections"]}
+        affected.update(old_events[k] for k in old_events.keys() - new_events.keys())
+        affected.update(new_events[k] for k in new_events.keys() - old_events.keys())
+        if prior.get("definition") != frozen.get("definition") or prior.get("concepts") != frozen.get(
+            "concepts"
+        ):
+            affected.update(aid for _, aid in before.keys() | after.keys())
+    if prior_id:
+
+        def states(snapshot):
+            return {
+                (source["member"]["source_id"], row["asset_id"]): row["state"]
+                for source in snapshot["sources"]
+                for row in source["assignments"]
+            }
+
+        previous_states, target_states = states(prior), states(frozen)
+        affected.update(
+            aid
+            for sid, aid in previous_states.keys() | target_states.keys()
+            if previous_states.get((sid, aid)) != target_states.get((sid, aid))
+        )
+    memberships, libraries = {}, Counter()
+    available = set()
+    ordered = sorted(affected)
+    for start in range(0, len(ordered), 256):
+        for aid, lib, has_file in tx.connection.exec_driver_sql(
+            """SELECT asset_id,library_id,max(status='AVAILABLE') FROM asset_files
+               WHERE asset_id IN (SELECT value FROM json_each(?)) GROUP BY asset_id,library_id""",
+            (json.dumps(ordered[start : start + 256]),),
+        ):
+            memberships.setdefault(aid, set()).add(lib)
+            libraries[lib] += 1
+            if has_file:
+                available.add(aid)
+    gaps, counts = [], Counter()
+    for sid, aid in sorted(changed):
+        row = after.get((sid, aid))
+        if row is None:
+            counts["removed"] += 1
+            continue
+        libs = memberships.get(aid, set())
+        if row["prediction_id"] in current:
+            bucket = "this_run"
+        elif guard["library_id"] in libs:
+            bucket = "backlog"
+        else:
+            bucket = "external" if libs else "unassigned"
+        counts[bucket] += 1
+        gaps.append(dict(asset_id=aid, source_id=sid, sha256=row["asset_sha256"]))
+    summary = dict(
+        counts,
+        affected_assets=len(affected),
+        effective_pairs=len(gaps),
+        previous_ready=len({aid for _, aid in before}),
+        target_ready=len({aid for _, aid in after}),
+        libraries=dict(libraries),
+        shared_assets=sum(len(v) > 1 for v in memberships.values()),
+        unassigned_assets=len(affected) - len(memberships),
+        unavailable_assets=len({r["asset_id"] for r in gaps} - available),
+        included_run_pairs=sum(row["prediction_id"] in current for row in after.values()),
+    )
+    summary["library_names"] = {
+        lib: name
+        for lib, name in tx.connection.exec_driver_sql("SELECT library_id,display_name FROM libraries")
+        if lib in libraries
+    }
+    return gaps, summary
+
+
+def review_gaps(c, library_id, sources, plan, gaps, recipes, approval, result, *, on_queue=None, stage=None):
     """Confirm only server-verified gaps from one consistent coverage sweep."""
     owner = c.source_sets
-    guard = _guard(plan, library_id, gaps[0]["source_id"])
-    assets = list({r["asset_id"]: {"asset_id": r["asset_id"], "sha256": r["sha256"]} for r in gaps}.values())
-    targets = sorted((r["asset_id"], r["source_id"]) for r in gaps)
+    guard = _guard(plan, library_id, sources[0] if stage else gaps[0]["source_id"])
     with c.store.read() as tx:
         check_context(c.ingest_tagging, tx, guard, compute=False)
         require(
             c.store.revision(tx, "prediction") == plan["snapshot"]["revisions"]["prediction"],
             "SELECTION_STALE",
         )
-        frozen = owner.freeze(tx, guard["context"]["source_set_id"])
+        frozen = owner.freeze(tx, guard["context"]["source_set_id"], omit_unprocessed=True)
+        if stage:
+            gaps, summary = _stage_scope(owner, tx, frozen, guard, stage)
+            result["stage_scope"] = summary
+            parent_job = c.jobs.get(tx, stage["operation"])
+            original_projection = parent_job["checkpoint"]["scan_checkpoint"].get(
+                "projection", parent_job["payload"]["projection"]
+            )
+            if summary["unavailable_assets"] and approval is None:
+                return result | {"state":"STAGE_UNVERIFIED", "reason":"ASSET_NOT_AVAILABLE"}
+
+        assets = sorted(
+            {r["asset_id"]: {"asset_id": r["asset_id"], "sha256": r["sha256"]} for r in gaps}.values(),
+            key=lambda a: a["asset_id"],
+        )
+        targets = sorted((r["asset_id"], r["source_id"]) for r in gaps)
         revisions = owner._assignment_revisions(tx, frozen)
-        coverage = owner.coverage(frozen, assets, tx=tx)
+        coverage = owner.coverage(frozen, frozen["assets"] if stage else assets, tx=tx)
+        if stage:
+            parent = parent_job["checkpoint"]
+            grouped = {}
+            for source in frozen["sources"]:
+                for output in source["outputs"]:
+                    grouped[output["asset_id"]] = grouped.get(output["asset_id"], 0) + 1
+            complete = {aid for aid, n in grouped.items() if n == len(sources)}
+            library_assets = set(
+                tx.connection.exec_driver_sql(
+                    """SELECT DISTINCT f.asset_id FROM asset_files f JOIN assets a USING(asset_id)
+                   WHERE f.library_id=? AND a.retired_at IS NULL""",
+                    (library_id,),
+                ).scalars()
+            )
+            summary["target_ready"] = coverage["any_source_ready"]
+            if guard["projection_id"]:
+                previous_coverage = tx.connection.exec_driver_sql(
+                    "SELECT json_extract(data_json,'$.coverage.any_source_ready') FROM tag_projections WHERE projection_id=?",
+                    (guard["projection_id"],),
+                ).scalar()
+                if previous_coverage is not None:
+                    summary["previous_ready"] = previous_coverage
+            summary.update(
+                remaining_images=len(library_assets - complete),
+                excluded_pairs=sum(t.get("excluded", 0) for t in parent["totals"].values()),
+                unknown_pairs=sum(t.get("unknown", 0) for t in parent["totals"].values()),
+                implicit_unprocessed=frozen.get("implicit_unprocessed", 0),
+            )
+
         bindings = []
         wanted = set(targets)
         for source in frozen["sources"]:
@@ -266,7 +429,10 @@ def review_gaps(c, library_id, sources, plan, gaps, recipes, approval, result, *
                 )
                 bindings.append([aid, profile["profile_id"], artifact["prediction_id"]])
         require(len(bindings) == len(targets), "ASSIGNMENT_CHANGED")
-        token = checksum([guard, targets, assets, frozen, revisions, bindings])
+        token = checksum(
+            [guard, targets, assets, frozen, revisions, bindings]
+            + ([stage, summary, coverage] if stage else [])
+        )
         frozen["manual_review"] = dict(
             guard=guard,
             assets=assets,
@@ -275,9 +441,17 @@ def review_gaps(c, library_id, sources, plan, gaps, recipes, approval, result, *
             assignment_revisions=revisions,
             token=token,
         )
+        if stage:
+            frozen["manual_review"].update(stage=stage, stage_scope=summary)
         if len(targets) > 1024:
             frozen["paged_manual_review"] = True
         guard_publication(c.ingest_tagging, tx, frozen)
+        if stage and (
+                not summary["affected_assets"]
+                and not approval
+                and original_projection == guard["projection_id"]
+            ):
+            return result | {"state":"STAGE_COVERED"}
         busy = _building(c, tx, token)
         if busy:
             return result | busy
@@ -289,7 +463,7 @@ def review_gaps(c, library_id, sources, plan, gaps, recipes, approval, result, *
         coverage=coverage,
         previous_projection=guard["projection_id"],
         target_watermark=frozen["prediction_revision"],
-        projection_assets=len(frozen["assets"]),
+        projection_assets=len(frozen["assets"]) + frozen.get("implicit_unprocessed", 0),
     )
     if approval is None:
         return result | {"state": "AWAITING_REVIEW"}
@@ -359,12 +533,14 @@ def complete_tags(c, library_id, sources, *, recipes=None, limit=8, after="", ex
     )
 
 
-def execute_page(c, library_id, sources, plan, *, on_link=None, on_queue=None, stopping=None):
+def execute_page(c, library_id, sources, plan, *, on_link=None, on_queue=None, stopping=None, blocked_sources=None):
     next_after = plan["next_after"]
     reports = {}
     partial = False
     running = False
     for sid in sources:
+        if stopping is not None and stopping.is_set():
+            break
         rows = [r for r in plan["pairs"] if r["source_id"] == sid]
         single = plan | {"pairs": rows, "snapshot": plan["snapshot"] | {"sources": [sid]}}
         counts = dict(Counter(r["state"] for r in rows))
@@ -395,12 +571,18 @@ def execute_page(c, library_id, sources, plan, *, on_link=None, on_queue=None, s
             report["skipped"].extend(
                 {"asset_id": aid, "reason": "ALREADY_READY"} for aid in link["already_ready"]
             )
-            if counts.get("MISSING"):
+            if counts.get("MISSING") and not (stopping is not None and stopping.is_set()):
+                if blocked_sources and sid in blocked_sources:
+                    report.update(source_error=blocked_sources[sid]["code"], preflight=blocked_sources[sid])
+                    partial = True
+                    continue
                 missing = single | {"pairs": [r for r in rows if r["state"] == "MISSING"]}
                 dispatch = dispatch_missing(
                     c, library_id, sid, plan=missing, on_queue=on_queue, stopping=stopping
                 )
                 report.update({k: dispatch[k] for k in ("job_id", "run_id", "dispatched")})
+                if dispatch.get("preflight"):
+                    report["preflight"] = dispatch["preflight"]
                 report["skipped"].extend(dispatch["skipped_items"])
                 partial |= bool(dispatch["skipped_items"])
                 if dispatch.get("remaining_asset_ids"):
@@ -410,7 +592,17 @@ def execute_page(c, library_id, sources, plan, *, on_link=None, on_queue=None, s
                     )
             running |= bool(report["dispatched"] or counts.get("IN_FLIGHT"))
         except (PVIError, OSError, SQLAlchemyError) as exc:
+            if on_queue and (
+                isinstance(exc, InterruptedError)
+                or getattr(exc, "code", None) in {"DATABASE_BUSY", "LEASE_LOST"}
+            ):
+                raise
             report["source_error"] = getattr(exc, "code", None) or type(exc).__name__
+            if isinstance(exc, PVIError) and exc.details.get("stage") == "MODEL_PREFLIGHT":
+                report["preflight"] = {"code": exc.code, **{
+                    k: exc.details[k] for k in ("reason_code", "probe_attempts", "probe_ms", "elapsed_ms")
+                    if k in exc.details
+                }}
         partial |= bool(
             report["failed"] or report.get("source_error") or counts.get("UNKNOWN") or counts.get("EXCLUDED")
         )

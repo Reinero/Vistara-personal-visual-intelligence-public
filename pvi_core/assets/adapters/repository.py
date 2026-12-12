@@ -340,7 +340,7 @@ class SQLAssets:
         ):
             # A previously unregistered path can only add a file to the
             # catalog. Replacing or restoring an existing path is conservative.
-            self.store.bump(tx, catalog_append=old is None)
+            self.store.bump(tx, catalog_append=old is None, file_library=library_id)
         return asset_id
 
     def attach_verified_original(self, tx, library_id, path, asset_id, stamp):
@@ -367,7 +367,7 @@ class SQLAssets:
             {"id": uid(), "lib": library_id, "p": path_key(path), "scan": scan_id, "err": code,
              "size": stamp[0], "mtime": stamp[1]},
         )
-        self.store.bump(tx)
+        self.store.bump(tx, file_library=library_id)
 
     def invalidate(self, tx, file_id, code):
         if file_reserved(tx, file_id):
@@ -389,7 +389,7 @@ class SQLAssets:
             {"lib": library_id, "scan": scan_id},
         )
         if result.rowcount:
-            self.store.bump(tx)
+            self.store.bump(tx, file_library=library_id)
 
     def seen(self, tx, library_id, path, scan_id):
         tx.connection.execute(

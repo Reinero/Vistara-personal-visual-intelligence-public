@@ -18,6 +18,19 @@ from pvi_core.platform.process_owner import WindowsOwner
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def transient_model_error(error):
+    return error.code in {"MODEL_CHECK_BUSY", "MODEL_GPU_PRESSURE"} or error.details.get("reason_code") in {
+        "MODEL_CHECK_TIMEOUT", "MODEL_START_TRANSIENT", "MODEL_CHILD_EXITED",
+    }
+
+
+def start_reason(error):
+    # A missing interpreter, broken command or access denial requires repair.
+    if getattr(error, "winerror", None) in {8, 32, 33, 1450, 1455} or error.errno in {11, 12, 16, 26}:
+        return "MODEL_START_TRANSIENT"
+    return "MODEL_START_FAILED"
+
+
 class ModelProcesses:
     def __init__(self, settings):
         self.settings = settings
@@ -41,7 +54,8 @@ class ModelProcesses:
                         raise ValueError("runtime paths")
                     executable, site = str(binary), str(packages)
                 except (KeyError, ValueError, OSError) as exc:
-                    raise PVIError("PREDICTOR_UNAVAILABLE","已登记的 PixAI 运行环境不可用。",503) from exc
+                    raise PVIError("PREDICTOR_UNAVAILABLE", "已登记的 PixAI 运行环境不可用。", 503,
+                                   reason_code="MODEL_RUNTIME_CONFIG_INVALID") from exc
         return [
             executable,
             "-I",
@@ -106,7 +120,9 @@ class ModelProcesses:
             cached = self.cache.get(key)
             if cached is not None and monotonic() - cached[0] < 15:
                 return cached[1]
+            reason = "MODEL_CHECK_PROTOCOL"
             try:
+                reason = "MODEL_START_FAILED"
                 process, owner, body = self.start(
                     {
                         "action": "plan",
@@ -117,9 +133,11 @@ class ModelProcesses:
                     },
                     subprocess.PIPE,
                 )
+                reason = "MODEL_CHECK_PROTOCOL"
                 try:
                     output = self.read_plan(process, body, stopping)
                     if process.returncode:
+                        reason = "MODEL_CHILD_EXITED"
                         raise OSError(f"isolated planner exited with {process.returncode}")
                     response = json.loads(output.splitlines()[-1])
                     if not isinstance(response, dict):
@@ -139,8 +157,10 @@ class ModelProcesses:
                 raise PVIError("MODEL_PROCESS_UNAVAILABLE", "模型环境检查超时，请重试。", 503,
                                reason_code="MODEL_CHECK_TIMEOUT") from exc
             except (OSError, ValueError, IndexError, KeyError, TypeError) as exc:
+                if reason == "MODEL_START_FAILED" and isinstance(exc, OSError):
+                    reason = start_reason(exc)
                 raise PVIError("MODEL_PROCESS_UNAVAILABLE", "无法启动或读取模型环境检查，请检查本机模型安装。", 503,
-                               reason_code="MODEL_CHECK_FAILED") from exc
+                               reason_code=reason) from exc
             if len(self.cache) >= 32:
                 self.cache.clear()
             self.cache[key] = (monotonic(), decision)
@@ -171,6 +191,7 @@ class ModelProcesses:
 
     def run(self, manifest, job, stopping, *, wd_overlay=False):
         stop_path = self.settings.data_dir / "runtime" / f"model-stop-{uuid4().hex}.request"
+        started = False
         try:
             process, owner, body = self.start(
                 {
@@ -184,6 +205,7 @@ class ModelProcesses:
                     } | {"parallel_people": job.get("parallel_people", False), "resume_on_stop": job.get("resume_on_stop", False)},
                 }
             )
+            started = True
             try:
                 # The child cannot import a native runtime until Windows owns its lifetime.
                 process.stdin.write(body)
@@ -205,4 +227,5 @@ class ModelProcesses:
                 process.stdin.close()
                 stop_path.unlink(missing_ok=True)
         except OSError as exc:
-            raise PVIError("MODEL_PROCESS_EXITED", "Isolated prediction process exited", 503) from exc
+            raise PVIError("MODEL_PROCESS_EXITED", "Isolated prediction process exited", 503,
+                           reason_code="MODEL_CHILD_EXITED" if started else start_reason(exc)) from exc

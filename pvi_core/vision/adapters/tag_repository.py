@@ -1,5 +1,7 @@
 """Small owner-scoped SQL adapter. Table access is explicitly allowlisted by each owner."""
 
+import json
+
 from sqlalchemy import text
 
 
@@ -27,6 +29,25 @@ class TagVisionRecords:
 
     def retired_assets(self, tx):
         return set(tx.connection.execute(text("SELECT asset_id FROM assets WHERE retired_at IS NOT NULL")).scalars())
+
+    def publication_records(self, tx, ids):
+        """Fetch selected artifacts and their provenance without repeating large run manifests."""
+        keys = (json.dumps(ids),)
+        outputs = {}
+        for row in tx.connection.exec_driver_sql("""
+            SELECT * FROM tag_prediction_artifacts WHERE prediction_id IN (SELECT value FROM json_each(?))
+        """, keys).mappings():
+            item = dict(row)
+            if item["execution_recipe_id"] is None:
+                del item["execution_recipe_id"]
+            outputs[item["prediction_id"]] = item
+        refs = {}
+        for pid, aid, rid in tx.connection.exec_driver_sql("""
+            SELECT prediction_id,asset_id,run_id FROM tag_run_prediction_refs
+            WHERE prediction_id IN (SELECT value FROM json_each(?))
+        """, keys):
+            refs.setdefault(pid, []).append((aid, rid))
+        return outputs, refs
 
     def rows(self, tx, table, **filters):
         assert table in self.tables

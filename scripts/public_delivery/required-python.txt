@@ -18,3 +18,4 @@ tests/test_tag_query_pages.py::test_streamed_three_value_query_pages_across_lega
 tests/test_collection_task_plan.py::test_isolated_plan
 tests/test_collection_task_plan.py::test_migrated_catalog_context
 tests/test_system_logs.py::test_activity_distinguishes_publication_review_and_thumbnail_work
+tests/test_collection_task_plan.py::test_page_lookups_are_indexed

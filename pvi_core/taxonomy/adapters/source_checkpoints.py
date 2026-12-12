@@ -55,6 +55,28 @@ def chunks(db, build, raw):
     return items
 
 
+def append_batch(db, build, items, start):
+    """Append a bounded suffix under one transaction without copying every previous prefix."""
+    require(0 <= start < len(items), "TAG_ARTIFACT_INVALID")
+    head = db.execute("SELECT count,digest FROM tag_source_progress WHERE build_id=?", (build,)).fetchone()
+    if head is None:
+        # First append converts an older inline checkpoint to row storage.
+        append(db, build, items[:start + 1])
+        start += 1
+        if start == len(items):
+            return
+        head = db.execute("SELECT count,digest FROM tag_source_progress WHERE build_id=?", (build,)).fetchone()
+    require(head[0] == start, "TAG_ARTIFACT_INVALID")
+    stamp = head[1]
+    for i in range(start, len(items)):
+        stamp = digest(stamp, items[i])
+    db.executemany(
+        "INSERT INTO tag_source_progress_parts VALUES (?,?,?)",
+        ((build, i, items[i]) for i in range(start, len(items))),
+    )
+    db.execute("UPDATE tag_source_progress SET count=?,digest=? WHERE build_id=?", (len(items), stamp, build))
+
+
 def append(db, build, items):
     ordinal, cid = len(items) - 1, items[-1]
     head = db.execute("SELECT count,digest FROM tag_source_progress WHERE build_id=?", (build,)).fetchone()

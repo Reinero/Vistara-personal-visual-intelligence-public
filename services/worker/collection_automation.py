@@ -289,7 +289,9 @@ def tag_candidates(c, tx, context, assets, after):
                    json_extract(value,'$.fingerprint') AS fingerprint FROM json_each(:members)
         )
         SELECT a.asset_id FROM tag_prediction_assignments a JOIN profiles p USING(profile_id)
+        JOIN assets source ON source.asset_id=a.asset_id
         JOIN tag_prediction_artifacts t ON t.prediction_id=a.prediction_id AND t.fingerprint=p.fingerprint
+            AND t.asset_sha256=source.sha256
         WHERE a.asset_id IN (SELECT value FROM json_each(:ids)) AND a.state='READY'
         GROUP BY a.asset_id HAVING count(*)=:models
     """), {"members": json.dumps(members), "ids": json.dumps(list(pending)), "models": len(members)}).scalars()
@@ -316,6 +318,8 @@ def run_followup(c, job, stopping):
     candidates = []
     offset = 0
     batch_size = 4096
+    source_errors = {}
+    admissions = {}
     if pool and policy["auto_tags"] and payload["auto_tags"]:
         try:
             with c.store.read() as tx:
@@ -323,12 +327,22 @@ def run_followup(c, job, stopping):
                 candidates = tag_candidates(c, tx, context, pool, counts.get("tag_after", payload.get("tag_after", "")))
             if candidates:
                 tag_stage = "preflight"
-                decisions = c.ingest_tagging.preflight(context, stopping=stopping)
+                decisions = c.ingest_tagging.preflight(
+                    context, stopping=stopping, source_errors=source_errors, admissions=admissions
+                )
+                counts["model_preflight"] = decisions
                 if any(d["policy"] == "AUTO" and d["selected_device"] == "cpu" for d in decisions):
                     batch_size = CPU_FALLBACK_MAX_IMAGES
         except PVIError as exc:
             context = None
             tag_error = exc
+    if source_errors:
+        tag_error = next(iter(source_errors.values()))
+        counts["model_preflight_errors"] = {
+            source: {"code": error.code, **error.details} for source, error in source_errors.items()
+        }
+        if not admissions:
+            context = None
     while not stopping.is_set():
         more = False
         with c.store.write() as tx:
@@ -355,11 +369,15 @@ def run_followup(c, job, stopping):
                         if not c.ingest_tagging.matches(tx, context, True):
                             raise PVIError("SOURCE_CONTEXT_STALE", "启用的标签模型已变化，请重新扫描。", 409)
                         batch = candidates[offset:offset + batch_size]
-                        c.source_sets.create_scoped_group(tx, None, context, batch, library_ids=[library_id])
+                        group = c.source_sets.create_scoped_group(
+                            tx, None, context, batch, library_ids=[library_id], followup_admissions=admissions
+                        )
                     offset += len(batch)
                     more = offset < len(candidates)
-                    counts["tag_after"] = batch[-1]["asset_id"]
-                    counts["tags_queued"] = counts.get("tags_queued", 0) + len(batch)
+                    if not source_errors:
+                        counts["tag_after"] = batch[-1]["asset_id"]
+                    if group:
+                        counts["tags_queued"] = counts.get("tags_queued", 0) + len(batch)
                 except PVIError as exc:
                     tag_error = exc
                     tag_stage = "queue"
@@ -372,6 +390,7 @@ def run_followup(c, job, stopping):
                     error = {"code": tag_error.code, "message": tag_error.message, "tag_stage": tag_stage}
                     if tag_stage == "preflight":
                         error.update({key: tag_error.details[key] for key in
-                                      ("reason_code", "model_fingerprint", "model_name") if key in tag_error.details})
+                                      ("reason_code", "model_fingerprint", "model_name", "probe_attempts", "probe_ms")
+                                      if key in tag_error.details})
                 c.jobs.finish(tx, identity, token, state, error)
                 return

@@ -38,6 +38,12 @@ class ExactGroupPortraits:
         if not missing:
             return
 
+        if catalog.graph:
+            for key, group in missing:
+                rep = catalog.rep(key)
+                self.remember(key, group, rep, [catalog.distance(rep, other) for other in key])
+            return
+
         table, base, width = layout(tx)
         if self.matrix is not None or width and sum(len(key) for key, _ in missing) >= max(1, width // 2):
             if self.matrix is not None:

@@ -11,10 +11,28 @@ function safe(label,fn,status){
     });
     return b;
 }
+
 function popup(title){
     const d=element("dialog","",{class:"pvi-tag-dialog"}),body=element("section"),status=element("p","",{role:"status"});
     d.append(element("h2",title),body,status,button("关闭",()=>d.close()));
     document.body.append(d);d.onclose=()=>d.remove();d.showModal();return {d,body,status};
+}
+function frame(dialog,title,body,actions){
+    dialog.className="collections-v2";
+    const header=element("div","",{class:"overlay-head"}),foot=element("div","",{class:"overlay-foot"});
+    header.append(element("h2",title));
+    body.classList.add("overlay-body");
+    foot.append(...actions);
+    dialog.replaceChildren(header,body,foot);
+    return foot;
+}
+function collectionPopup(title){
+    const d=element("dialog","",{"aria-label":title}),body=element("section"),status=element("p","",{role:"status"});
+    const close=button("关闭",()=>d.close());
+    const content=element("div");
+    content.append(body,status);
+    const foot=frame(d,title,content,[close]);
+    document.body.append(d);d.onclose=()=>d.remove();d.showModal();return {d,body,status,foot,close};
 }
 const number=new Intl.NumberFormat("zh-CN",{maximumFractionDigits:2});
 function format(bytes){
@@ -22,48 +40,6 @@ function format(bytes){
     let unit=0;
     while(bytes>=1024 && unit<units.length-1){bytes/=1024;unit++;}
     return number.format(bytes)+" "+units[unit];
-}
-function storageDetails(libraryId, openLoaders, readCoverage){
-    const details=element("details","",{class:"collection-storage"});
-    const status=element("p","",{role:"status"});
-    const values=element("dl");
-    const footprint=element("small","");
-    const summary=element("summary","空间占用");
-    summary.append(footprint);
-    const distribution=element("div","",{class:"collection-storage-bar","aria-hidden":"true"});
-    details.append(summary,status,distribution,values);
-    const fields=[
-        ["原图","original_bytes"],["缩略图","thumbnail_bytes"],
-        ["预览缓存","preview_bytes"],["标签结果","tag_result_bytes"],
-    ];
-    let loading=false;
-    async function load(){
-        if(loading)return;
-        loading=true;
-        values.replaceChildren();
-        status.textContent="正在统计…";
-        try{
-            const storage=await call("collection_storage",libraryId);
-            const total=fields.reduce((sum,[,key])=>sum+storage[key],0);
-            footprint.textContent="总计 "+format(total);
-            distribution.replaceChildren(...fields.filter(([,key])=>storage[key]>0).map(([label,key])=>{
-                const segment=element("span","",{class:key,title:label+" "+format(storage[key])});
-                segment.style.flexGrow=storage[key];
-                return segment;
-            }));
-            for(const [label,key] of fields){
-                const entry=element("div");
-                entry.append(element("dt",label),element("dd",format(storage[key])));
-                values.append(entry);
-            }
-            status.textContent="原图按最近入库记录统计。标签结果占用含保留的历史预测。共享产物可能出现在多个合集的明细中。收起后再展开可重新统计。";
-        }catch(e){status.textContent="无法获取空间占用。收起后再展开可重试。";}
-        finally{loading=false;}
-    }
-    details.append(cleanupActions(libraryId,status,()=>Promise.all([load(),readCoverage()])));
-    openLoaders.push(()=>details.open?load():undefined);
-    details.addEventListener("toggle",()=>{if(details.open)load();});
-    return details;
 }
 function cleanupActions(libraryId,status,onSuccess){
     const all=libraryId==="all";
@@ -74,7 +50,8 @@ function cleanupActions(libraryId,status,onSuccess){
         let selection;
         try{selection=await call(action+"preview",identity,{kind});}
         finally{status.textContent="";}
-        const {d,body,status:message}=popup(title);
+        if(!opener.isConnected){status.textContent="合集信息已更新，请重新核对。";return;}
+        const {d,body,status:message,foot,close}=collectionPopup(title);
         d.setAttribute("aria-label",title);
         body.append(element("strong",all?selection.library+" · "+selection.collection_count+" 个":selection.library));
         if(kind==="tags"){
@@ -111,8 +88,9 @@ function cleanupActions(libraryId,status,onSuccess){
         }[kind]||"没有可清理的独占扫描结果。";}
         else{
             const key=crypto.randomUUID();
-            const close=d.lastElementChild;
+            const word=kind==="tags"?"RESET-TAGS":kind==="people"?"RESET-FACES":"";
             const confirm=safe("确认"+title,async()=>{
+                if(word&&body.querySelector("input").value.trim()!==word)throw new Error("请重新输入确认词。");
                 close.disabled=true;
                 if(kind==="tags")message.textContent="正在清理标签预测和压缩旧文件…";
                 if(kind==="missing")message.textContent="正在提交后台清理…";
@@ -142,44 +120,35 @@ function cleanupActions(libraryId,status,onSuccess){
                 }finally{close.disabled=false;}
             },message);
             d.addEventListener("cancel",e=>{if(close.disabled)e.preventDefault();});
-            body.append(confirm);
+
+            if(word){
+                const warning=element("div","重置识别结果可能需要重新计算，并影响分组或索引。",{class:"notice-box red"});
+                body.prepend(warning);
+                const input=element("input","",{type:"text",placeholder:word,"aria-label":"确认词"});
+                const label=element("label","输入 "+word+" 确认意图 ");
+                label.append(input);body.append(label);
+                input.oninput=()=>{confirm.disabled=input.value.trim()!==word;};
+                input.oninput();
+            }
+            confirm.className="btn-danger-solid";
+            foot.append(confirm);
         }
         d.addEventListener("close",()=>{if(opener.isConnected)opener.focus();});
     }
-    const actions=element("div","",{class:all?"collection-maintenance-grid":"collection-actions"});
-    const groups={};
-    if(all)for(const [key,title] of [["routine","常规清理"],["reset","重置识别数据"]]){
-        const group=element("section","",{class:"collection-maintenance-group "+key});
-        group.append(element("h3",title));
-        groups[key]=group;
-        actions.append(group);
-    }
-    const explanations={
-        previews:"详情预览可在再次浏览时重建。",
-        missing:"移除磁盘上已不存在的图片登记。",
-        tags:"清除当前标签预测，后续可重新打标。",
-        people:"清除人脸扫描结果并更新相关分组。",
-    };
-    for(const [kind,title] of [["tags","清理标签预测"],["people","清理人脸数据"],["previews","清理预览缓存"],["missing","清理缺失图片"]]){
+    const actions=element("div","",{class:"collection-actions"});
+    for(const [kind,title] of [["previews","清理预览缓存"],["missing","清理缺失图片"],["tags","清理标签预测"],["people","清理人脸数据"]]){
         const label=all?title+"（所有合集）":title;
         const opener=safe(label,()=>confirmCleanup(kind,label,opener),status);
-        if(all){
-            opener.className="collection-maintenance-action";
-            opener.setAttribute("aria-label",label);
-            const copy=element("span");
-            copy.append(element("strong",title),element("small",explanations[kind]));
-            opener.replaceChildren(copy,element("span",["tags","people"].includes(kind)?"重置":"清理"));
-            groups[["tags","people"].includes(kind)?"reset":"routine"].append(opener);
-        }else actions.append(opener);
+        opener.dataset.cleanup=kind;
+        opener.setAttribute("aria-label",label);
+        actions.append(opener);
     }
     return actions;
 }
-function digikamSettings(){
+function digikamSettings(panel){
     const name="digiKam 缩略图";
-    const panel=element("section","",{class:"collection-row","aria-label":name});
-    const summary=element("p","正在读取…",{role:"status"});
-    const caption=element("div");
-    caption.append(element("strong",name),summary);
+    const summary=element("span","正在读取…",{role:"status",class:"tiny muted"});
+    panel.querySelector(".card-head").append(summary);
     function show(state){
         summary.textContent=!state.enabled?"未启用":
             !state.decoder_available?"已启用，解码器不可用":
@@ -198,7 +167,6 @@ function digikamSettings(){
         const enabledText=element("span","在当前图库复用 digiKam 缩略图");
         const enabledStatus=element("span","",{class:"digikam-reuse-state","aria-hidden":"true"});
         const status=element("p","",{role:"status"});
-        const actions=element("div","",{class:"collection-actions"});
         path.value=state.thumbnail_database;
         enabled.checked=state.enabled;
         pathLabel.append(path);
@@ -235,8 +203,10 @@ function digikamSettings(){
             }
         }
         if(!state.decoder_available)status.textContent="本机尚未找到 PGF 解码器。";
-        actions.append(detect,cancel,save);
-        dialog.append(element("h2",name),pathLabel,enabledLabel,status,actions);
+
+        const form=element("div","",{class:"field"});
+        form.append(pathLabel,enabledLabel,status);save.className="btn-primary";
+        frame(dialog,name,form,[detect,cancel,save]);
         dialog.addEventListener("cancel",event=>{if(running)event.preventDefault();});
         dialog.addEventListener("close",()=>{
             dialog.remove();
@@ -246,11 +216,17 @@ function digikamSettings(){
         dialog.showModal();
         if(!path.value)void run(find);
     }
-    const controls=element("div","",{class:"collection-actions"});
-    controls.append(safe("设置 digiKam",open,summary));
-    controls.append(safe("导入 digiKam 合集",async()=>{
+
+    const controls=panel.querySelector(".pad");
+    function tool(title,description,control){
+        const row=element("div","",{class:"tool-row"}),copy=element("div");
+        copy.append(element("strong",title,{class:"small"}),element("div",description,{class:"tiny muted"}));
+        control.className="btn-sm";row.append(copy,control);controls.append(row);
+    }
+    tool("缩略图复用配置","入库时优先复用 digiKam 已有缩略图",safe("设置 digiKam",open,summary));
+    tool("导入 digiKam 合集","预览相册、清单与标签的导入范围",safe("导入合集",async()=>{
         const result=await call("digikam_import_preview");
-        const view=popup("导入 digiKam 合集");
+        const view=collectionPopup("导入 digiKam 合集");
         if(result.unmapped.length) view.body.append(element("p","仅 PVI 中有的合集 · "+result.unmapped.join("、")));
         const labels={add:"新增合集",update:"覆盖配置",offline:"离线",conflict:"路径冲突"};
         for(const row of result.choices){
@@ -268,8 +244,8 @@ function digikamSettings(){
             view.body.append(group);
         }
     },summary));
-    controls.append(safe("查找 digiKam 标签",async()=>{
-        const view=popup("digiKam 标签");
+    tool("digiKam 标签关联","随清单合并至匹配资产，保留外部标签来源",safe("查找标签",async()=>{
+        const view=collectionPopup("digiKam 标签");
         const q=element("input","",{type:"search","aria-label":"筛选已导入标签"});
         const results=element("ul");
         async function search(){
@@ -286,13 +262,13 @@ function digikamSettings(){
         view.body.append(q,safe("查找",search,view.status),results);
         await search();
     },summary));
-    panel.append(caption,controls);
+
     call("digikam_settings").then(show).catch(error=>{summary.textContent=error.message;});
     return panel;
 }
 function browseDigikam(library){
     const title="合集图片 · "+library.display_name;
-    const {d,body,status}=popup(title);
+    const {d,body,status}=collectionPopup(title);
     d.classList.add("digikam-catalog");
     d.setAttribute("aria-label",title);
     const grid=element("div","",{class:"digikam-catalog-grid"});
@@ -325,22 +301,30 @@ function browseDigikam(library){
     next.hidden=true;
     load("").catch(error=>status.textContent=error.message);
 }
-function dataLocation(){
-    const panel=element("section","",{class:"collection-data-location","aria-label":"图库数据位置"});
-    const paths=element("dl");
-    const status=element("p","正在读取…",{role:"status"});
+
+function dataLocation(panel,showFootprint){
+    const paths=element("div");
+    const summary=element("span","",{class:"mono tiny truncate"});
+    const row=element("div","",{class:"row between",style:"margin-bottom:10px"});
+    const details=element("details");
+    details.append(element("summary","展开全部 5 个内部存储路径",{class:"small muted"}),paths);
+    const status=element("div","正在读取…",{role:"status",class:"small muted"});
     const open=button("迁移数据目录",show);
     open.disabled=true;
-    const estimateStatus=element("p","",{role:"status"});
+    const estimateStatus=element("div","",{role:"status",class:"small muted"});
     const estimate=safe("估算搬迁空间",async()=>{
         estimate.disabled=true;
         try{
             const data=await call("data_footprint");
+            showFootprint(format(data.total_bytes));
             estimateStatus.textContent="预计复制 "+format(data.migration_bytes)+"，当前数据共 "+format(data.total_bytes)+
                 (data.unverified_entries?"；含未核验条目，实际搬迁时将重新检查。":"。");
         }finally{estimate.disabled=false;}
     },estimateStatus);
-    panel.append(element("h2","图库数据位置"),paths,status,estimate,estimateStatus,open);
+
+    estimate.className=open.className="btn-sm";
+    row.append(summary,estimate,open);
+    panel.append(row,status,estimateStatus,details);
     function show(){
         const dialog=element("dialog","",{class:"pvi-tag-dialog","aria-label":"迁移图库数据目录"});
         const input=element("input","",{type:"text","aria-label":"新数据目录",placeholder:"新数据目录的绝对路径"});
@@ -361,16 +345,25 @@ function dataLocation(){
                 confirm.disabled=cancel.disabled=pick.disabled=input.disabled=false;
             }
         });
-        dialog.append(element("h2","迁移图库数据目录"),
-            element("p","数据库、缓存和暂存会一起复制到尚不存在的新目录。校验后切换配置并重启，原数据作为回退副本。若有任务，请先暂停后台并等待运行项停下。"),
-            input,pick,feedback,cancel,confirm);
+
+        const body=element("div","",{class:"field"});
+        body.append(element("div","仅迁移内部数据。数据库、缓存和暂存将复制到尚不存在的新目录。校验后切换配置并重启，原数据作为回退副本。请先暂停后台并等待运行项停下。",{class:"notice-box amber"}),
+            element("label","当前数据目录"),element("p",summary.textContent,{class:"mono"}),
+            element("label","目标数据目录"),input,pick,feedback);
+        confirm.className="btn-primary";
+        frame(dialog,"迁移图库数据目录",body,[cancel,confirm]);dialog.classList.add("side");
         dialog.addEventListener("cancel",event=>{if(confirm.disabled)event.preventDefault();});
         dialog.addEventListener("close",()=>{dialog.remove();open.focus();},{once:true});
         document.body.append(dialog);dialog.showModal();input.focus();
     }
     call("data_location").then(data=>{
         for(const [key,label] of [["root","数据目录"],["database","数据库"],["cache","缩略图缓存"],["previews","预览缓存"],["staging","暂存目录"]]){
-            paths.append(element("dt",label),element("dd",data[key]));
+            const line=element("div","",{class:"path-kv"});
+            const copy=safe("复制",()=>navigator.clipboard.writeText(data[key]),status);
+            copy.className="btn-quiet btn-sm";
+            line.append(element("span",label,{class:"muted"}),element("span",data[key],{class:"mono truncate",title:data[key]}),copy);
+            paths.append(line);
+            if(key==="root")summary.textContent=data[key];
         }
         open.disabled=!data.can_relocate;
         status.textContent=data.last_relocation && data.last_relocation.state==="FAILED"
@@ -390,113 +383,46 @@ function readStatistic(action){
 function setting(){
     require("./vistara_shell.js").activate("setting");
     nav.activate("tags");nav.setTitle("本地合集");
-    const page=element("main","",{class:"pvi-collections vistara-management"}),list=element("div"),status=element("p","",{role:"status"});
-    status.className="collection-status";
-    const history=element("details","",{class:"collection-history",role:"region","aria-label":"最近合集操作",open:""});
-    const historyBody=element("div","",{class:"collection-timeline"});
-    const historyCount=element("span","0",{class:"collection-badge"});
-    const historyTitle=element("summary","",{class:"collection-fold-title"});
-    historyTitle.append(element("h2","最近合集操作"),historyCount);
+
+    const status=element("p","",{role:"status"});
+    const history=element("section","",{role:"region","aria-label":"最近合集操作"});
+    const historyBody=element("div","",{class:"activity-list"});
+    const historyCount=element("span","—",{class:"chip"});
+    const historyTitle=element("div","",{class:"card-head"});
+    const caption=element("div","",{class:"row"});
+    caption.append(element("h3","最近合集操作"),historyCount);
+    const logs=button("前往系统日志查看技术诊断 ↗",()=>router.show("/system?module=library"));
+    logs.className="btn-quiet btn-sm";
+    historyTitle.append(caption,logs);
     const filters=element("div","",{class:"collection-history-filters",role:"group","aria-label":"操作类型"});
     let historyFilter="all";
-    for(const [value,label] of [["all","全部"],["add","添加合集"],["rescan","重新扫描"]]){
+    for(const [value,label] of [["all","全部"],["add","添加合集"],["rescan","重新扫描"],["remove","移除合集"],["warn","需关注"]]){
         const filter=button(label,()=>{
             historyFilter=value;
             for(const item of filters.children)item.setAttribute("aria-pressed",String(item===filter));
             void readReceipts().catch(error=>{status.textContent=error.message;});
         });
+        filter.className="filter-pill";
         filter.setAttribute("aria-pressed",String(value==="all"));
         filters.append(filter);
     }
-    history.append(historyTitle,filters,historyBody);
-    const bulk=element("section","",{"aria-labelledby":"pvi-all-cleanup"});
-    const bulkStatus=element("p","",{role:"status"});
-    const count=element("strong","—"), imageCount=element("strong","—");
-    const faceValue=element("small","人脸 —"), tagValue=element("small","标签 —");
-    const faceBar=element("progress","",{max:1,value:0,class:"faces","aria-label":"全库人脸覆盖率"});
-    const tagBar=element("progress","",{max:1,value:0,class:"tags","aria-label":"全库标签覆盖率"});
-    const faceOverview=element("div","",{class:"collection-overview-meter"});
-    faceOverview.append(faceValue,faceBar);
-    const tagOverview=element("div","",{class:"collection-overview-meter"});
-    tagOverview.append(tagValue,tagBar);
-    const storageValue=element("strong","—"), workerState=element("small","等待后台");
-    const totalBadge=element("span","0",{class:"collection-badge"});
-    const overviewCards=element("div","",{class:"collection-overview","aria-label":"图库概览"});
-    for(const [label,values] of [
-        ["已配置合集",[count,workerState]],["去重入库图片",[imageCount]],
-        ["扫描覆盖率",[faceOverview,tagOverview]],["缓存与索引占用",[storageValue,element("small","缩略图、预览和标签")]],
-    ]){
-        const card=element("section");
-        card.append(element("small",label),...values);
-        overviewCards.append(card);
-    }
-    let storageRequest=0;
-    async function updateStorage(cached=false){
-        const request=++storageRequest;
-        storageValue.textContent="统计中…";
-        try{
-            const data=cached?statistics.get("collection_storage_overview").data:await readStatistic("collection_storage_overview");
-            if(request===storageRequest)storageValue.textContent=format(data.thumbnail_bytes+data.preview_bytes+data.tag_result_bytes);
-        }catch(_){
-            if(request===storageRequest)storageValue.textContent="暂不可用";
-        }
-    }
-    const openLoaders=[];
-    const coverageCards=new Map(), syncRows=new Map();
-    let syncRevision="";
-    const coverageStatus=element("small","",{role:"status"}), coverageProgress=element("progress","",{
-        hidden:"","aria-label":"正在核对扫描完成度",
+
+    const toolbar=element("div","",{class:"list-toolbar"});
+    toolbar.append(filters);
+    const historyFoot=element("div","",{class:"pad history-foot"});
+    let expanded=false;
+    const more=button("展开全部",()=>{
+        expanded=!expanded;
+        limitHistory();
     });
-    const coverageRefresh=safe("检查扫描完成度",()=>Promise.all([readCoverage(),updateStorage()]),coverageStatus);
-    const coverageControls=element("div","",{class:"collection-actions"});
-    coverageControls.append(coverageRefresh,coverageProgress,coverageStatus);
-    let coverageRequest=0;
-    async function readCoverage(cached=false){
-        const request=++coverageRequest;
-        coverageProgress.hidden=false;
-        coverageStatus.textContent="正在核对已入库图片…";
-        try{
-            const {items,overview}=cached?statistics.get("collection_scan_coverage").data:await readStatistic("collection_scan_coverage");
-            if(request!==coverageRequest||!page.isConnected)return;
-            const rate=(complete,total)=>total?Math.round(100*complete/total)+"%":"—";
-            imageCount.textContent=number.format(overview.total);
-            faceValue.textContent="人脸 "+rate(overview.people_completed,overview.total);
-            tagValue.textContent="标签 "+(overview.tags_available?rate(overview.tags_completed,overview.total):"未启用模型");
-            faceBar.max=tagBar.max=overview.total||1;
-            faceBar.value=overview.people_completed;
-            tagBar.value=overview.tags_completed;
-            for(const entry of items){
-                const controls=coverageCards.get(entry.library_id);
-                if(!controls)continue;
-                const {card,badge,library,status:actionStatus}=controls;
-                badge.textContent=number.format(entry.total)+" 张";
-                const total=entry.total;
-                const status=(count)=>total===0?"暂无已入库图片":count===total?"已完成":count===0?"未完成":"部分完成";
-                const metric=(label,done,kind,enabled,details=[])=>{
-                    const row=element("section","",{class:"collection-metric "+kind});
-                    const line=element("div");
-                    line.append(element("strong",label),element("small",enabled?status(done):"未启用模型"));
-                    if(enabled)line.append(element("span",number.format(done)+" / "+number.format(total)));
-                    row.append(line);
-                    if(enabled&&total)row.append(element("progress","",{max:total,value:done,"aria-label":label+"完成度"}));
-                    for(const detail of details)row.append(element("small",detail));
-                    if(kind==="faces" && enabled && library.enabled && done<total)row.append(safe("补扫人脸",
-                        ()=>startScan(library,kind,actionStatus),actionStatus));
-                    return row;
-                };
-                card.replaceChildren(
-                    metric("人脸扫描",entry.people_completed,"faces",true),
-                    metric("标签预测",entry.tags_completed,"tags",Boolean(entry.models.length),
-                        entry.models.map(model=>model.name+" "+number.format(model.completed)+" / "+number.format(total))),
-                );
-            }
-            coverageStatus.textContent="上次统计 "+statistics.get("collection_scan_coverage").time+" · 按已入库去重图片统计。";
-        }catch(error){
-            if(request===coverageRequest&&page.isConnected)coverageStatus.textContent="无法核对扫描完成度："+error.message;
-        }finally{if(request===coverageRequest)coverageProgress.hidden=true;}
+    function limitHistory(){
+        historyFoot.hidden=historyBody.children.length<=5;
+        more.textContent=expanded?"收起历史记录":"展开全部 "+historyBody.children.length+" 条记录";
+        Array.from(historyBody.children).forEach((node,i)=>{node.hidden=!expanded&&i>=5;});
     }
-    bulk.append(element("h2","维护与清理",{id:"pvi-all-cleanup"}),
-        cleanupActions("all",bulkStatus,()=>Promise.all([readCoverage(),updateStorage(),...openLoaders.map(load=>load())])),bulkStatus);
+    more.className="btn-quiet btn-sm";
+    historyFoot.hidden=true;historyFoot.append(more);
+    history.append(historyTitle,toolbar,historyBody,historyFoot);
     async function startScan(library,kind,status){
         if(kind==="faces"){
             await call("people_scan",null,{library:library.library_id});
@@ -511,178 +437,73 @@ function setting(){
     function showSystem(filter, severity) {
         router.show("/system?" + new URLSearchParams({module: filter, level: severity}));
     }
-    const input=element("input","",{placeholder:"本机文件夹绝对路径","aria-label":"合集目录"});
     const pendingName="pvi-pending-collection";
     const titles={remove:"移除合集",takeover:"接管子合集",add:"添加合集",restore:"重新启用合集",
         inside:"属于现有合集",exists:"目录已登记",rescan:"重新扫描合集"};
-    const automationLabels=[["auto_tags","标签预测"],["auto_people","人脸扫描"]];
-    function automationFields(values){
-        const box=element("div","",{class:"collection-automation",role:"group","aria-label":"入库后自动处理"});
-        const inputs={};
-        for(const [key,title] of automationLabels){
-            const label=element("label");
-            const check=element("input","",{type:"checkbox"});
-            check.checked=Boolean(values[key]);
-            label.append(check,document.createTextNode(" "+title));
-            box.append(label);
-            inputs[key]=check;
-        }
-        return {
-            box,inputs,
-            read:()=>Object.fromEntries(automationLabels.map(([key])=>[key,inputs[key].checked])),
-        };
-    }
     const states={QUEUED:"排队中",RUNNING:"进行中",SUCCEEDED:"已完成",PARTIAL:"部分成功",FAILED:"失败",CANCELLED:"已取消"};
     let busy=false,lastReceipts="";
-    const completedRemovals=new Set();
 
-    async function refresh(){
-        const [libraryResult,catalogModes]=await Promise.all([call("libraries"),call("digikam_catalog_status")]);
-        const libs=libraryResult.items;
-        openLoaders.length=0;
-        coverageCards.clear();
-        syncRows.clear();
-        syncRevision="";
-        bulk.hidden=!libs.length;
-        totalBadge.textContent=count.textContent=number.format(libs.length);
-        list.replaceChildren(...libs.map(l=>{
-            const rowStatus=element("p","",{role:"status",class:"collection-status"});
-            const line=element("div","",{class:"collection-row collection-configured"});
-            const identity=element("div","",{class:"collection-identity"});
-            const badge=element("span","",{class:"collection-badge"});
-            const name=element("div","",{class:"collection-name"});
-            name.append(element("i","",{class:"fa fa-folder-open-o","aria-hidden":"true"}),
-                element("h3",l.display_name+(l.enabled?"":"（已停用）")),badge);
-            const path=element("div","",{class:"collection-path"});
-            const copy=safe("复制路径",async()=>{
-                await navigator.clipboard.writeText(l.root);
-                rowStatus.textContent="已复制路径。";
-            },rowStatus);
-            path.append(element("span",l.root,{title:l.root}),copy);
-            identity.append(name,path);
-            const sync=element("small","",{class:"collection-sync",role:"status"});
-            syncRows.set(l.library_id,sync);
-            const controls=element("div","",{class:"collection-actions"});
-            if(!l.enabled)controls.append(safe("重新启用",()=>showPreview({action:"add",root:l.root}),status));
-            else controls.append(safe("重新扫描",()=>showPreview({action:"rescan",library_id:l.library_id}),status));
-            if(l.enabled){
-                controls.append(safe("补扫标签",()=>startScan(l,"tags",rowStatus),rowStatus));
-                controls.append(safe("查看补扫记录",async()=>{
-                    const r=await call("precise_latest",l.library_id);
-                    if(r.operation_id)require("./pvi_tag_operation.js").showTagOperation(r.operation_id);
-                    else rowStatus.textContent="此合集暂无精准补扫记录。";
-                },rowStatus));
-                const useCatalog=Object.prototype.hasOwnProperty.call(catalogModes.libraries,l.library_id);
-                const imported=(catalogModes.imported||[]).includes(l.library_id);
-                l.digikamImported=imported;
-                if(useCatalog)controls.append(button("浏览合集图片",()=>browseDigikam(l)));
-                if(imported) controls.append(button("撤销 digiKam 导入",()=>{
-                    const view=popup("撤销 digiKam 导入");
-                    view.body.append(element("p","恢复导入前的清单设置，并移除该合集的 digiKam 标签关联。"));
-                    view.body.append(safe("确认撤销",async()=>{
-                        await call("digikam_import_remove",l.library_id);
-                        view.d.close();
-                        await refresh();
-                    },view.status));
-                }));
-                else controls.append(safe(useCatalog?"关闭清单复用并入库":"复用 digiKam 清单",async()=>{
-                    await call("digikam_catalog_mode",l.library_id,{enabled:!useCatalog});
+    const {page,refresh}=require("./vistara_collections.js").collections({
+        history,status,showPreview,cleanup:cleanupActions,digikam:digikamSettings,location:dataLocation,
+        scan:startScan,readStatistic,statistics,format,
+        async historyFor(l){
+            const r=await call("precise_latest",l.id);
+            if(r.operation_id)require("./pvi_tag_operation.js").showTagOperation(r.operation_id);
+            else status.textContent="此合集暂无精准补扫记录。";
+        },
+        async catalog(l,browse){
+            l.digikamImported=l.imported;
+            if(browse)return browseDigikam(l);
+            if(l.imported){
+                const view=collectionPopup("撤销 digiKam 导入");
+                view.body.append(element("p","恢复导入前的清单设置，并移除该合集的 digiKam 标签关联。"));
+                view.body.append(safe("确认撤销",async()=>{
+                    await call("digikam_import_remove",l.id);
+                    view.d.close();
                     await refresh();
-                    if(!useCatalog)browseDigikam(l);
-                },rowStatus));
+                },view.status));
+            }else{
+                await call("digikam_catalog_mode",l.id,{enabled:!l.catalog});
+                await refresh();
+                if(!l.catalog)browseDigikam(l);
             }
-            controls.append(safe("移除",()=>showPreview({action:"remove",library_id:l.library_id,background:true}),rowStatus));
-            const coverage=element("div","",{class:"pvi-collection-coverage","aria-label":"扫描完成度"});
-            coverageCards.set(l.library_id,{card:coverage,badge,library:l,status:rowStatus});
-            const {box,inputs,read}=automationFields(l);
-            let revision=l.revision;
-            box.addEventListener("change",async()=>{
-                for(const input of Object.values(inputs))input.disabled=true;
-                try{
-                    const saved=await call("collection_automation",l.library_id,Object.assign({expected_revision:revision},read()));
-                    revision=saved.revision;
-                    Object.assign(l,saved);
-                    rowStatus.textContent="已保存自动处理设置。";
-                }catch(error){
-                    for(const [key,input] of Object.entries(inputs))input.checked=Boolean(l[key]);
-                    rowStatus.textContent=error.message;
-                    if(error.status===409) await refresh().catch(()=>{});
-                }finally{
-                    for(const input of Object.values(inputs))input.disabled=false;
-                }
-            });
-            const tools=element("div","",{class:"collection-card-actions"});
-            tools.append(box,controls);
-            const heading=element("header","",{class:"collection-card-heading"});
-            heading.append(identity,tools);
-            const details=element("div","",{class:"collection-scan-details"});
-            details.append(coverage,sync,rowStatus);
-            line.append(heading,details,storageDetails(l.library_id,openLoaders,readCoverage));
-            return line;
-        }));
-        if(!libs.length){
-            list.append(element("p","尚未添加本地合集。",{class:"collection-empty"}));
         }
-        if((statistics.get("collection_scan_coverage")||{}).data)void readCoverage(true);
-        else coverageStatus.textContent="点击检查扫描完成度以统计。";
-        if((statistics.get("collection_storage_overview")||{}).data)void updateStorage(true);
-    }
-    async function readSync(){
-        const snapshot=await call("collection_sync_status");
-        if(!page.isConnected)return;
-        workerState.textContent=snapshot.worker_online?"自动同步运行中":"后台未运行";
-        workerState.dataset.online=String(snapshot.worker_online);
-        for(const row of snapshot.items){
-            const line=syncRows.get(row.library_id);
-            if(!line)continue;
-            let message;
-            if(!row.enabled)message="自动同步 · 已停用";
-            else if(!snapshot.worker_online)message="自动同步 · 等待后台启动";
-            else if(!row.state)message="自动同步 · 等待目录变化";
-            else if(["QUEUED","RUNNING"].includes(row.state))message="自动同步 · "+states[row.state];
-            else {
-                const when=new Date(row.updated_at).toLocaleString();
-                const counts=[];
-                if(row.succeeded)counts.push("入库 "+number.format(row.succeeded));
-                if(row.missing)counts.push("缺失 "+number.format(row.missing));
-                if(row.failed)counts.push("失败 "+number.format(row.failed));
-                message=["上次自动同步",states[row.state],when].concat(counts).join(" · ");
-            }
-            if(line.textContent!==message)line.textContent=message;
-        }
-        const revision=[snapshot.catalog_revision,snapshot.prediction_revision,snapshot.people_revision].join("/");
-        if(syncRevision&&revision!==syncRevision)coverageStatus.textContent="图库有更新，可重新检查扫描完成度。";
-        syncRevision=revision;
-    }
+    });
     async function readReceipts(){
         const {items}=await call("collection_receipts");
         if(!page.isConnected)return false;
         const active=items.some(r=>[r.scan,r.projection].some(job=>job&&["QUEUED","RUNNING"].includes(job.state)));
-        if(items.some(r=>{
-            if(r.kind!=="remove"||!r.scan||r.scan.state!=="SUCCEEDED"||completedRemovals.has(r.operation_id))return false;
-            completedRemovals.add(r.operation_id);
-            return coverageCards.has(r.library_id);
-        }))void refresh().catch(error=>{status.textContent=error.message;});
         const view=JSON.stringify([historyFilter,items]);
         if(view===lastReceipts)return active;
         lastReceipts=view;
+        const opened=new Set(Array.from(historyBody.querySelectorAll("details[open]"),e=>e.dataset.operation));
         historyBody.replaceChildren();
         const filtered=items.filter(r=>historyFilter==="all" || r.kind===historyFilter ||
+            historyFilter==="warn"&&[r.scan,r.projection].some(j=>["FAILED","PARTIAL","CANCELLED"].includes((j||{}).state)) ||
             historyFilter==="add" && ["takeover","restore"].includes(r.kind));
         historyCount.textContent=number.format(filtered.length);
-        if(!filtered.length)historyBody.append(element("p","暂无相关操作。",{class:"collection-empty"}));
+        if(!filtered.length)historyBody.append(element("p","暂无相关操作。",{class:"pad small muted"}));
         for(const r of filtered){
-            const line=element("article","",{class:"collection-timeline-entry"});
-            const detail=element("div");
-            const heading=element("div","",{class:"collection-timeline-heading"});
-            heading.append(element("strong",titles[r.kind]+"已提交"));
-            if(r.created_at)heading.append(element("time",new Date(r.created_at).toLocaleString(),{datetime:r.created_at}));
-            detail.append(heading,element("p",r.root));
+            const line=element("article","",{class:"activity-item"});
+            const detail=element("details","",{"data-operation":r.operation_id});
+            detail.open=opened.has(r.operation_id);
+            const heading=element("div","",{class:"row between"});
+            const job=r.scan||r.projection;
+            const label=(!r.scan&&r.projection?"索引":r.kind==="remove"?"移除":"入库")+(job?states[job.state]||"状态未知":"已提交");
+            const title=element("div","",{class:"row"});
+            title.append(element("strong",titles[r.kind]||"合集操作"),element("span",label,
+                {class:"chip "+(!job?"":job.state==="SUCCEEDED"?"green":["FAILED","PARTIAL"].includes(job.state)?"red":"blue")}));
+            heading.append(title);
+            if(r.created_at)heading.append(element("time",new Date(r.created_at).toLocaleString(),{datetime:r.created_at,class:"tiny muted"}));
+            const path=element("div","",{class:"row between"});
+            path.append(element("span",r.root,{class:"mono tiny muted truncate",title:r.root,style:"max-width:72%"}));
+            line.append(heading,path);
             if(r.scan){
-                const checkpoint=r.scan.checkpoint;
-                detail.append(element("p",r.kind==="remove"?"移除"+states[r.scan.state]:
-                    "入库"+states[r.scan.state]+" · 成功 "+(checkpoint.succeeded||0)+
-                    " · 跳过 "+(checkpoint.skipped||0)+" · 失败 "+(checkpoint.failed||0)));
+                const checkpoint=r.scan.checkpoint||{};
+                const count=n=>Number.isInteger(n)?number.format(n):"—";
+                detail.append(element("summary","成功 "+count(checkpoint.succeeded)+
+                    " · 跳过 "+count(checkpoint.skipped)+" · 失败 "+count(checkpoint.failed)+" · 展开结果明细"));
+                if(r.job_id)detail.append(button("查看任务日志",()=>router.show("/system?"+new URLSearchParams({q:r.job_id}))));
                 if (Number.isInteger(r.scan.retryable_count)) {
                     const reasons = Object.entries(r.scan.retry_blocked || {}).map(([label,n]) => label+" "+n);
                     detail.append(element("p", ["当前可重试 "+r.scan.retryable_count+" 项"].concat(reasons).join(" · ")));
@@ -714,16 +535,18 @@ function setting(){
                 }
             }
             if(r.projection){
-                detail.append(element("p","标签索引更新"+states[r.projection.state]));
+                path.append(element("span","标签索引更新"+(states[r.projection.state]||"状态未知"),{class:"tiny muted"}));
                 if(["FAILED","PARTIAL","CANCELLED"].includes(r.projection.state)){
-                    line.append(safe("重试标签索引更新",()=>call("collection_retry",r.operation_id,{job_id:r.projection_job}),status));
+                    path.append(safe("重试标签索引更新",()=>call("collection_retry",r.operation_id,{job_id:r.projection_job}),status));
                 }
             }
-            line.prepend(detail);historyBody.append(line);
+            if(detail.childElementCount)line.append(detail);
+            historyBody.append(line);
         }
+        limitHistory();
         return active;
     }
-    async function showPreview(selection){
+    async function showPreview(selection,addDialog){
         if(busy)return;
         busy=true;
         if(selection.action==="remove")status.textContent="正在核对移除范围…";
@@ -736,7 +559,7 @@ function setting(){
                 }
                 throw e;
             }
-            if(!page.isConnected)return;
+            if(!page.isConnected||addDialog&&!addDialog.open)return;
             const opener=document.activeElement;
             const d=element("dialog","",{class:"pvi-tag-dialog","aria-label":titles[p.kind]});
             const message=element("p","",{role:"status"});
@@ -785,7 +608,7 @@ function setting(){
                             await call("collection_receipt",key).catch(()=>{throw e;});
                         }
                         localStorage.removeItem(pendingName);
-                        d.close();input.value="";
+                        d.close();if(addDialog)addDialog.close();
                         status.textContent=titles[p.kind]+"已提交。";
                         window.dispatchEvent(new Event("pvi-collection-scan"));
                         await refresh();
@@ -806,44 +629,16 @@ function setting(){
                 });
                 actions.append(confirm);
             }
-            d.append(message,actions);
+            const body=element("div");
+            d.firstElementChild.remove();
+            body.append(...d.childNodes,message);
+            if(!p.blockers.length)actions.lastElementChild.className=p.kind==="remove"?"btn-danger-solid":"btn-primary";
+            frame(d,titles[p.kind],body,[...actions.children]);
             d.addEventListener("cancel",e=>{if(sending)e.preventDefault();});
-            d.addEventListener("close",()=>{d.remove();if(opener&&opener.isConnected)opener.focus();else input.focus();});
+            d.addEventListener("close",()=>{d.remove();if(opener&&opener.isConnected)opener.focus();});
             document.body.append(d);d.showModal();cancel.focus();
         }finally{busy=false;}
     }
-    const add=safe("添加合集",async()=>{
-        const root=input.value.trim()||(await call("pick_folder")).folder;
-        if(root)await showPreview(Object.assign({action:"add",root,digikam_catalog:reuseCatalog.checked},initialAutomation.read()));
-    },status);
-    const actions=element("div","",{class:"collection-actions"});
-    const initialAutomation=automationFields({});
-    const reuseCatalog=element("input","",{type:"checkbox"});
-    const reuseLabel=element("label","");
-    reuseLabel.append(reuseCatalog,document.createTextNode(" 复用 digiKam 扫描清单"));
-    const addPanel=element("section","",{class:"vistara-add-collection"});
-    const addBody=element("div","",{class:"collection-add-body"});
-    const pick=safe("选择文件夹",async()=>{
-        const {folder}=await call("pick_folder");
-        if(folder){input.value=folder;input.focus();}
-    },status);
-    const addHeading=element("header");
-    addHeading.append(element("h2","添加本地合集"),pick);
-    actions.append(input,add,status);
-    input.addEventListener("keydown",event=>{if(event.key==="Enter"&&!event.isComposing)add.click();});
-    addBody.append(addHeading,actions);
-    const initialOptions=element("div","",{class:"collection-options"});
-    initialOptions.append(reuseLabel,element("small","入库后自动处理"),initialAutomation.box);
-    addPanel.append(addBody,initialOptions);
-    const header=element("header","",{class:"collection-page-heading"});
-    const intro=element("div");
-    intro.append(element("h1","本地合集"),element("p","后台运行时自动同步目录变化。开启自动处理后，新入库图片将进入对应扫描队列。"));
-    header.append(intro,coverageControls);
-    const configured=element("details","",{class:"collection-configured",open:""});
-    const listHeading=element("summary","",{class:"collection-fold-title"});
-    listHeading.append(element("h2","已配置合集"),totalBadge);
-    configured.append(listHeading,list,bulk);
-    page.append(header,overviewCards,addPanel,digikamSettings(),dataLocation(),configured,history);
     document.getElementById("content-holder").replaceChildren(page);
     (async()=>{
         const pending=JSON.parse(localStorage.getItem(pendingName)||"null");
@@ -858,18 +653,18 @@ function setting(){
     })().catch(e=>{
         status.textContent=e.message;
         if(e.status&&e.status<500)localStorage.removeItem(pendingName);
-    }).finally(()=>refresh().catch(e=>status.textContent=e.message));
-    (async()=>{
+    }).finally(async()=>{
         while(page.isConnected){
             if(document.hidden){await wait(4000);continue;}
+            const reading=refresh();
             let active=false;
             try{
                 active=await readReceipts();
-                await readSync();
-            }catch(e){status.textContent=e.message;}
+            }catch(e){historyCount.textContent="记录读取失败";lastReceipts="";}
+            await reading;
             await wait(active?4000:10000);
         }
-    })();
+    });
 }
 async function editCandidates(raw,model,row,anchor){
     const d=element("dialog","",{class:"pvi-tag-dialog candidate-popover","aria-label":raw+" 候选词"});

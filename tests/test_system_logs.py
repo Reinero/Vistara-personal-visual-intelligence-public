@@ -209,6 +209,9 @@ def test_activity_distinguishes_publication_review_and_thumbnail_work(container,
     assert data["totals"] == {"AWAITING_REVIEW": 1, "QUEUED": 2}
     items = {item["id"]: item for item in data["items"]}
     card = items[review["job_id"]]
+    assert card["library_id"] == "review"
+    assert items[planning["job_id"]]["library_id"] == "planning"
+    assert items[thumbnails["job_id"]]["library_id"] is None
     assert (card["state"], card["status"], card["phase"]) == ("AWAITING_REVIEW", "待确认", "等待发布审核")
     assert card["queue_reason"] is None and not card["next_ready"]
     assert items[planning["job_id"]]["queue_reason"] is None
@@ -237,6 +240,18 @@ def test_automatic_index_card_shows_work_separately_from_coverage(container, cli
     assert {row["label"]: row["value"] for row in card["counts"]} == {
         "索引覆盖图片": 26209, "本轮构建块": 1, "本轮未重新读取的索引块": 685, "本轮核验预测工件": 28,
     }
+
+
+def test_index_progress_counts_checked_blocks_only_while_building():
+    from services.api.system_logs import _work_summary
+
+    data = dict(stage="BUILD", total_chunks=997, chunks=900, processed=7451, total=7939,
+                rebuilt_chunks_this_run=70, certified_reused_chunks=830, reused_source_rows=1888)
+    summary = _work_summary("workflows.tags.source_set_build", "RUNNING", data)
+    assert summary["progress"] == {"done": 900, "total": 997, "unit": "块"}
+    assert {"label": "重建块内复用的图片来源对", "value": 1888} in summary["counts"]
+    data.update(stage="VERIFY_INDEX", chunks=997)
+    assert _work_summary("workflows.tags.source_set_build", "RUNNING", data)["progress"] is None
 
 
 def test_people_progress_tracks_current_stage_and_fresh_images():
@@ -280,6 +295,7 @@ def test_ingest_progress_reports_pause_and_keeps_jobs_queued(container, client, 
 
 def test_global_pause_blocks_claims_and_keeps_existing_batch_pauses(container, client):
     from sqlalchemy import text
+
     from pvi_core.jobs.adapters.repository import SQLJobs
 
     with container.store.write() as tx:

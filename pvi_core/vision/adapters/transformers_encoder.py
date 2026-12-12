@@ -9,6 +9,36 @@ from pvi_core.kernel.types import PVIError
 PREPROCESS_VERSION = "exif-rgb-white-alpha-l2-chinese-cls-v2"
 
 
+# Model-local manifests are writable by the supplier of the model. Bind the
+# inputs used by from_pretrained to the two audited upstream revisions too.
+APPROVED_FILES = {
+    # OFA-Sys/chinese-clip-vit-base-patch16 @ 36e679e65c2a2fead755ae21162091293ad37834
+    "chinese-clip": {
+        "config.json": "97850313ab34f4fdeed3a7886b4db8b209a842a48d1cbda079abd071d12c7a2f",
+        "preprocessor_config.json": "0e00af244b402c34f92898e2ba68359762ad3788e087b2a0e4d575512f388ea9",
+        "pytorch_model.bin": "7b7b583c210c867410bc6bdb8a55fe14eec62999e0a9ea31ff222dc501f9cfbe",
+        "vocab.txt": "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c",
+    },
+    # google/siglip-base-patch16-224 @ 7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed
+    "siglip": {
+        "config.json": "cd85b3d28829722820bcb89a2cfbb4160e55fd359249a3044da724166a8d9688",
+        "model.safetensors": "2c63cb7d1f2e95ba501893cbb8faeb4ea9a3af295498d35097126228659c2af8",
+        "preprocessor_config.json": "d11ccb80f15d358a11bdb070e92e2d889005874b7db15823d5f10d9b2533b14a",
+        "special_tokens_map.json": "2b6a1ff67a27e0df9ac0c7d93250fc0d87431c7b366b3d5669217104f9088a26",
+        "spiece.model": "1e5036bed065526c3c212dfbe288752391797c4bb1a284aa18c9a0b23fcaf8ec",
+        "tokenizer.json": "c6e405cb7c670d56636a9402c81023a55bc6c3c53d89cf02b92f5c5005bfe920",
+        "tokenizer_config.json": "d6423dae508cc3a129d22ea443841c111832a1a73125b8f25ea8736951698bcb",
+    },
+}
+
+
+def approved_manifest(root):
+    manifest = validate_manifest(root)
+    if manifest["files"] != APPROVED_FILES[manifest["kind"]]:
+        raise PVIError("MODEL_ARTIFACT_INVALID", "Model inputs differ from the approved release", 503)
+    return manifest
+
+
 def validate_manifest(root: Path):
     required = {
         "chinese-clip": {"config.json", "preprocessor_config.json", "vocab.txt", "pytorch_model.bin"},
@@ -60,7 +90,7 @@ class TransformersEncoder:
             raise PVIError("ENCODER_NOT_READY", "Install the vision dependency extra", 503) from exc
 
         root = Path(model_path).resolve()
-        manifest = validate_manifest(root)
+        manifest = approved_manifest(root)
         kind = manifest.get("kind")
         if kind not in {"chinese-clip", "siglip"}:
             raise PVIError("ENCODER_UNSUPPORTED", "Unsupported encoder family", 503)

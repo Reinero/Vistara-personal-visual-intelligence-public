@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pvi"
-version = "0.2.22"
+version = "0.3.0"
 description = "Local-first Personal Visual Intelligence"
 requires-python = ">=3.11,<3.12"
 dependencies = [
   "fastapi>=0.115,<1", "uvicorn>=0.34,<1", "pydantic>=2.10,<3",
-  "sqlalchemy>=2.0,<2.1", "alembic>=1.14,<2", "pillow>=11,<13",
-  "typer>=0.15,<1", "filelock>=3.17,<4", "psutil>=6,<8", "zstandard==0.23.0",
+  "sqlalchemy>=2.0,<2.1", "alembic>=1.14,<2", "pillow>=13,<14",
+  "typer>=0.15,<1", "filelock>=4.3,<5", "psutil>=6,<8", "zstandard==0.23.0",
   "psd-tools[composite]>=1.27,<1.28",
 ]
 
@@ -26,6 +26,7 @@ agent = [
 ]
 
 [dependency-groups]
+people-test = ["scikit-learn==1.7.2", "threadpoolctl>=3.1"]
 dev = [
     "pytest>=8,<10",
     "httpx>=0.28,<1",

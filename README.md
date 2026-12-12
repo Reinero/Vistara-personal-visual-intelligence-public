@@ -7,8 +7,8 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机用 WD SwinV2 和 PixAI 预测标签，按动漫人脸聚类整理角色插画。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.2.22/PVI-0.2.22-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.2.22" title="v0.2.22 Early Access · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Early_Access-v0.2.22-8250DF" alt="v0.2.22 Early Access · 版本说明、源码与 SHA-256"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.3.0/PVI-0.3.0-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.3.0" title="v0.3.0 Early Access · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Early_Access-v0.3.0-8250DF" alt="v0.3.0 Early Access · 版本说明、源码与 SHA-256"></a>
   <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml" title="Public CI · main"><img src="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml/badge.svg?branch=main" alt="Public CI · main"></a>
   <a href="LICENSE" title="许可证 GPL-3.0-only"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0--only-0969DA" alt="许可证 GPL-3.0-only"></a>
 </p>
@@ -43,7 +43,9 @@ RTX 5080 上，64 张图库图片的连续处理吞吐中位数从 282 升至 47
 
 ### 人物索引与图库
 
-升级前请保留可恢复的图库备份。首次升级到 0046 会保留已有的人物距离方阵，后续精确扫描追加距离行。返回 0045 需要恢复升级前的备份。
+安装器包含 Faiss，并联网准备 WD 和人物模型。PixAI 为可选功能，需另行配置运行环境和权重。仍使用 Pillow 12.3.0 的 PixAI 环境仅限来源可信的图库。处理外部下载、共享目录等不可信图片时，请关闭该来源的自动和手动预测，直至使用经过兼容验证的安全版本。部分超大图需要在系统 PATH 中提供 ImageMagick 的 magick 命令。
+
+从 0.2.22 升级时，请按维护提示将图库从 0046 升级到 0047。升级前请保留可恢复的图库备份。旧程序无法直接读取 0047，回退程序时需要同时恢复兼容的图库副本。首次升级到 0046 会保留已有的人物距离方阵，后续精确扫描追加距离行。返回 0045 需要恢复升级前的备份。
 
 备份与恢复会检查人物距离数据的类型、长度和覆盖范围。图库返回时可定位回退图片，人物分组加载下一页失败后可保留已加载内容并重试。
 

@@ -28,7 +28,8 @@ def plan(request):
             else ("onnxruntime",)
         )
         if not all(find_spec(package) is not None for package in packages):
-            raise PVIError("PREDICTOR_UNAVAILABLE", "Isolated runtime dependencies unavailable", 503)
+            raise PVIError("PREDICTOR_UNAVAILABLE", "Isolated runtime dependencies unavailable", 503,
+                           reason_code="MODEL_DEPENDENCY_MISSING")
         with redirect_stdout(sys.stderr):
             decision = plan_execution(
                 request["policy"], request["manifest"], wd_allow_mixed_cuda=request["wd_allow_mixed_cuda"]

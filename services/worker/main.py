@@ -76,18 +76,30 @@ class BackgroundStop:
         self.job=job
         self.next_poll = 0
         self.held = False
+        self.cancelled = False
 
     def is_set(self):
-        if self.stopping.is_set() or self.held:
+        if self.stopping.is_set() or self.held or self.cancelled:
             return True
         if time.monotonic() >= self.next_poll:
             with self.container.store.read() as tx:
+                if self.job and self.job["kind"] in {
+                    "workflows.tags.collection_complete", "workflows.tags.predict", COLLECTION_FOLLOWUP,
+                }:
+                    try:
+                        self.cancelled = self.container.jobs.cancellation_requested(
+                            tx, self.job["job_id"], self.job["lease_token"]
+                        )
+                    except PVIError as exc:
+                        if exc.code != "LEASE_LOST":
+                            raise
+                        self.cancelled = True
                 if self.job and self.job.get("paused_permit"):
                     self.held = not self.container.jobs.permitted_lease(tx,self.job["job_id"],self.job["lease_token"])
                 else:
                     self.held = self.container.jobs.background_paused(tx)
             self.next_poll = time.monotonic() + 0.35
-        return self.held
+        return self.held or self.cancelled
 
     def wait(self, seconds):
         return self.is_set() or self.stopping.wait(seconds) or self.is_set()
@@ -231,9 +243,31 @@ def execute_job(container, job, stopping):
     except Exception as exc:
         if isinstance(exc, PVIError) and exc.code == "LEASE_LOST":
             return
+        if kind == "people.scan" and stopping.is_set():
+            return
         logger.error("Task %s failed (%s)", job["job_id"], type(exc).__name__)
         try:
             with container.store.write() as tx:
+                details = {}
+                if kind == "workflows.tags.predict" and isinstance(exc, PVIError):
+                    details.update({k: exc.details[k] for k in ("reason_code", "probe_attempts", "probe_ms")
+                                    if k in exc.details})
+                    details["message"] = exc.message
+                if kind == "people.scan":
+                    current = container.jobs.guard(tx, job["job_id"], job["lease_token"])
+                    if current["cancel_requested"]:
+                        container.jobs.finish(tx, job["job_id"], job["lease_token"], "CANCELLED")
+                        return
+                    details["stage"] = current["checkpoint"].get("stage", "PEOPLE_SELECT")
+                    details["exception"] = type(exc).__name__
+                    if isinstance(exc, OSError):
+                        details["errno"] = exc.errno
+                        details["winerror"] = getattr(exc, "winerror", None)
+                        details["code"] = "DISK_FULL" if exc.errno == errno.ENOSPC else "PEOPLE_IO_FAILED"
+                    details["message"] = "人物扫描未完成，已保留有效检测回执。"
+                    if isinstance(exc, PVIError):
+                        details["message"] = exc.message
+                        details.update({k: v for k, v in exc.details.items() if k in {"phase", "exit_code", "exception"}})
                 container.jobs.finish(
                     tx,
                     job["job_id"],
@@ -244,6 +278,7 @@ def execute_job(container, job, stopping):
                         if isinstance(exc, OSError) and exc.errno == errno.ENOSPC
                         else getattr(exc, "code", "TASK_FAILED"),
                         "message": "Task failed; inspect local diagnostics",
+                        **details,
                     },
                 )
         except PVIError:
@@ -254,6 +289,12 @@ def execute_job(container, job, stopping):
                 with container.store.write() as tx:
                     latest = container.jobs.get(tx, job["job_id"])
                     if latest["state"] == "RUNNING" and latest["lease_token"] == job["lease_token"]:
+                        if job["kind"] == "people.scan" and not latest["cancel_requested"]:
+                            cp = latest["checkpoint"]
+                            reason = "BACKGROUND_PAUSED" if stopping.held else "SERVICE_STOP"
+                            container.jobs.checkpoint(tx, job["job_id"], job["lease_token"], cp | {
+                                "last_interruption": reason, "interrupted_stage": cp.get("stage", "PEOPLE_SELECT")
+                            })
                         container.jobs.yield_claim(tx, job["job_id"], job["lease_token"])
         finally:
             finished.set()
