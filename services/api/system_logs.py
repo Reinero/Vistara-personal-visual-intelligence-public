@@ -9,19 +9,32 @@ from uuid import UUID
 from fastapi import Query, Request
 from sqlalchemy import text
 
-from pvi_core.jobs.adapters.repository import QUEUE_PRIORITY
 from pvi_core.assets.raster import EXTENSIONS
+from pvi_core.jobs import paused_permit
+from pvi_core.jobs.adapters.repository import QUEUE_PRIORITY
 from pvi_core.jobs.ingest_failures import FailureGroup
 from pvi_core.jobs.public import COLLECTION_FOLLOWUP
 from pvi_core.kernel.tag_types import require
 from pvi_core.workflows.collection_automation import retry_tag_followup, tag_preflight_failed
 from pvi_core.workflows.collection_missing_cleanup import ACTION as MISSING_CLEANUP
+from pvi_core.workflows.collection_tag_progress import collection_progress
 from pvi_core.workflows.tag_publication_pending import matches_pointer, pending_asset_count, read_pending
 from services.api.collection_failures import (
-    EXPECTED_IMPORT_SKIP, UNRESOLVED_IMPORT_ITEM, failure_file, failure_groups, import_issue_counts, list_failures,
+    EXPECTED_IMPORT_SKIP,
+    UNRESOLVED_IMPORT_ITEM,
+    failure_file,
+    failure_groups,
+    import_issue_counts,
+    list_failures,
 )
 
 REASONS = {
+    "SERVICE_RESTART": "服务重启后重新核对已保存的检测成果。",
+    "LEASE_EXPIRED": "人物扫描未及时续租，已保留有效回执。",
+    "PEOPLE_MODEL_FAILED": "人物检测或特征提取失败，请检查模型和图片。",
+    "PEOPLE_PROCESS_EXITED": "人物计算进程提前退出，请检查运行环境和资源。",
+    "PEOPLE_CLUSTER_FAILED": "人物聚类失败，已保留检测成果和上一版分组。",
+    "PEOPLE_CAPACITY_EXCEEDED": "人物扫描已到达资源上限，已保留检测成果。",
     "PIXEL_LIMIT_EXCEEDED": "图片像素超过本项目的入库上限，请检查图像尺寸或项目限额。",
     "IMAGE_DECODE_FAILED": "入库器未能完整解码图片。查看器可能容忍截断或编码异常；可从可靠来源恢复文件后重试。",
     "ASSET_FILE_MISSING": "找不到原文件，请确认磁盘已连接且路径有效。",
@@ -33,6 +46,10 @@ REASONS = {
     "DISK_FULL": "磁盘余量不足，请释放空间后继续。",
     "TASK_FAILED": "后台步骤未完成，请查看错误码和关联任务。",
     "MODEL_PROCESS_UNAVAILABLE": "本次打标的模型环境检查未通过。",
+    "MODEL_CHECK_BUSY": "模型环境检查正在运行，稍后可重试。",
+    "MODEL_CHECK_TIMEOUT": "模型环境检查超时，已保存其他来源的结果。",
+    "MODEL_PROCESS_EXITED": "模型进程异常退出，已保存的预测结果仍可复用。",
+    "PENDING_OWNERSHIP_UNKNOWN": "待处理指派缺少可核验的执行归属。",
     "SOURCE_SET_NOT_ACTIVE": "当前未启用标签预测模型，无法为入库图片自动打标。",
     "PEOPLE_RUNTIME_UNAVAILABLE": "本机人脸扫描运行环境不可用。",
     "SOURCE_PUBLICATION_CAPACITY_EXCEEDED": "标签索引更新所需资源不足，请释放资源后重试。",
@@ -97,8 +114,15 @@ STATES = {
 ACTIVITY_STATE = """CASE
     WHEN j.state='QUEUED' AND j.kind='workflows.tags.collection_complete'
         AND json_extract(j.checkpoint_json,'$.phase')='AWAITING_REVIEW' THEN 'AWAITING_REVIEW'
+    WHEN j.job_id IN (SELECT value FROM json_each(:executing)) THEN 'RUNNING'
     WHEN j.state='QUEUED' AND (:held OR h.name IS NOT NULL) THEN 'PAUSED'
+    WHEN j.state='QUEUED' AND j.kind='workflows.tags.collection_complete'
+        AND json_extract(j.checkpoint_json,'$.phase') IS NOT NULL THEN 'RUNNING'
     ELSE j.state END"""
+VISIBLE_ACTIVITY = """(j.kind NOT IN ('workflows.tags.predict','workflows.tags.source_set_build') OR NOT EXISTS (
+    SELECT 1 FROM jobs parent JOIN job_items link ON link.job_id=parent.job_id
+    AND link.item_key='child:'||j.job_id WHERE parent.state IN ('QUEUED','RUNNING')
+    AND parent.kind='workflows.tags.collection_complete'))"""
 THUMBNAIL_QUEUE_NOTES = {
     "assets.digikam_thumbnail_reuse": "匹配已有缩略图后再压缩本地缓存",
     "assets.thumbnail_compaction": "缩略图压缩在其他就绪任务之后执行",
@@ -121,6 +145,7 @@ STAGES = {
     "PEOPLE_SOURCE": "核对原图位置和检测断点",
     "PEOPLE_SELECT": "核对所选图片", "PEOPLE_PREPARE": "校验并准备原图",
     "PEOPLE_DETECT": "检测人脸并提取特征", "PEOPLE_CLUSTER": "计算人物聚类",
+    "PEOPLE_INDEX_BUILD": "正在构建和校验人物候选索引",
     "PEOPLE_COMMIT": "写入人物结果",
     "PEOPLE": "扫描和整理人脸",
     "RENDITION": "生成适屏预览",
@@ -241,6 +266,8 @@ def _work_summary(action, state, data, *, source_batches=None, people_total=None
         done, total = None, None
         if state == "RUNNING" and data.get("stage") in {"BUILD", "VERIFY_INDEX"}:
             phase = ("校验本轮索引变化" if data["stage"] == "VERIFY_INDEX" else "按块更新标签搜索索引")
+            if data["stage"] == "BUILD" and _count(data.get("total_chunks")):
+                done, total = _count(data.get("chunks")), _count(data["total_chunks"])
     counts = [{"label": label, "value": value}
               for key, label in COUNTS
               if not (automatic_index and key == "chunks")
@@ -273,12 +300,13 @@ def _work_summary(action, state, data, *, source_batches=None, people_total=None
             ("rebuilt_chunks_this_run", "本轮构建块"),
             ("certified_reused_chunks", "本轮复用已校验块"),
             ("directory_reused_chunks", "本轮未重新读取的索引块"),
+            ("reused_source_rows", "重建块内复用的图片来源对"),
         ):
             if (value := _count(data.get(key))) is not None:
                 counts.append({"label": label, "value": value})
     progress = None if done is None else {
         "done": done, "total": total if total and total >= done else None,
-        "unit": "张" if action in TAG_INDEX_KINDS | {
+        "unit": "块" if automatic_index else "张" if action in TAG_INDEX_KINDS | {
             "people.scan", "workflows.tags.predict", "workflows.tags.legacy_import",
             "assets.digikam_thumbnail_reuse", "assets.thumbnail_compaction",
         } else "个文件" if action in {"assets.scope_prepare", "workflows.scoped_ingest"} else "项",
@@ -369,12 +397,27 @@ def register_system_logs(app, container, mutate):
             db = tx.connection
             next_ready = container.jobs.next_ready(tx)
             held = container.jobs.background_paused(tx)
+            # Read all in-flight rows before hiding children or limiting the visible list.
+            running = set(db.exec_driver_sql("SELECT job_id FROM jobs WHERE state='RUNNING'").scalars())
+            child_updates = {}
+            if running:
+                child_updates = dict(db.exec_driver_sql("""
+                    SELECT parent.job_id,max(child.updated_at)
+                    FROM jobs parent JOIN json_each(parent.checkpoint_json,'$.waiting_job_ids') dependency
+                    JOIN jobs child ON child.job_id=dependency.value AND child.state='RUNNING'
+                    WHERE parent.kind='workflows.tags.collection_complete' AND parent.state IN ('QUEUED','RUNNING')
+                    GROUP BY parent.job_id
+                """).all())
+            inflight = running | child_updates.keys()
+            permit = paused_permit.current(tx, container.store.epoch(tx)) if held else None
+            permitted = set(paused_permit.eligible(container.jobs, tx, permit)) if permit else set()
+            params = {"held": held, "executing": json.dumps(sorted(inflight | permitted))}
             totals = {row.state: row.amount for row in db.execute(text(f"""
                 SELECT {ACTIVITY_STATE} AS state,
                        COUNT(*) AS amount
                 FROM jobs j LEFT JOIN app_state h ON h.name='tag-scan-held:'||j.job_id
-                WHERE j.state IN ('QUEUED','RUNNING') GROUP BY 1
-            """), {"held": held})}
+                WHERE j.state IN ('QUEUED','RUNNING') AND {VISIBLE_ACTIVITY} GROUP BY 1
+            """), params)}
             rows = db.execute(text(f"""
                 WITH selected AS (
                     SELECT j.job_id,j.kind,{QUEUE_PRIORITY} AS priority,
@@ -387,8 +430,8 @@ def register_system_logs(app, container, mutate):
                            CASE WHEN j.kind='people.scan' AND json_valid(j.payload_json)
                                 THEN json_array_length(j.payload_json,'$.assets') END AS people_total
                     FROM jobs j LEFT JOIN app_state h ON h.name='tag-scan-held:'||j.job_id
-                    WHERE j.state IN ('QUEUED','RUNNING')
-                    ORDER BY j.state='RUNNING' DESC, h.name IS NOT NULL,
+                    WHERE j.state IN ('QUEUED','RUNNING') AND {VISIBLE_ACTIVITY}
+                    ORDER BY j.job_id IN (SELECT value FROM json_each(:executing)) DESC, j.state='RUNNING' DESC, h.name IS NOT NULL,
                              j.job_id IS :next_ready DESC, priority, j.created_at,j.job_id LIMIT :limit
                 )
                 SELECT s.*, l.display_name AS collection, m.tagger_id AS model,
@@ -408,9 +451,9 @@ def register_system_logs(app, container, mutate):
                 LEFT JOIN tagger_manifests m USING(fingerprint)
                 ORDER BY s.live_state='RUNNING' DESC, s.live_state='PAUSED',
                          s.job_id IS :next_ready DESC, s.priority, s.created_at,s.job_id
-            """), {"limit": ACTIVE_LIMIT, "next_ready": next_ready, "held": held}).mappings().all()
+            """), {**params, "limit": ACTIVE_LIMIT, "next_ready": next_ready}).mappings().all()
             head = db.execute(text("""
-                SELECT p.created_at,p.prediction_revision,
+                SELECT p.projection_id,p.created_at,p.prediction_revision,
                        json_extract(p.data_json,'$.coverage.any_source_ready') AS searchable_assets
                 FROM tag_projections p
                 WHERE p.projection_id=COALESCE(
@@ -429,16 +472,23 @@ def register_system_logs(app, container, mutate):
                 }
                 if (asset_count := pending_asset_count(tx, pending)) is not None:
                     pending_index["assets"] = asset_count
+            progress_by_job = {
+                row["job_id"]: collection_progress(db, row["job_id"], _checkpoint(row["checkpoint_json"]),
+                                                   row["created_at"], row["live_state"]) for row in rows
+                if row["kind"] == "workflows.tags.collection_complete"
+            }
         people_scan = next((row for row in rows if row["live_state"] == "RUNNING"
                             and row["kind"] == "people.scan"), None)
         items = [{
             "id": row["job_id"], "action": row["kind"],
+            "in_flight": row["job_id"] in inflight, "permitted": row["job_id"] in permitted,
+            "operation_phase": _checkpoint(row["checkpoint_json"]).get("phase"),
             "title": ("清理标签后的索引更新" if row["cleanup_index"] else
                       "自动同步合集" if row["automatic_sync"] else ACTIONS.get(row["kind"], "后台任务")),
             "state": row["live_state"],
-            "status": STATES[row["live_state"]], "collection": row["collection"], "model": row["model"],
-            "created_at": row["created_at"], "updated_at": row["updated_at"],
-            "next_ready": row["job_id"] == next_ready,
+            "library_id": row["library_id"], "status": STATES[row["live_state"]], "collection": row["collection"], "model": row["model"],
+            "created_at": row["created_at"], "updated_at": max(row["updated_at"], child_updates.get(row["job_id"], "")),
+            "next_ready": row["live_state"] == "QUEUED" and row["job_id"] == next_ready,
             "queue_reason": (
                 None if row["live_state"] != "QUEUED"
                 else "人物扫描正在运行，入库将在后台执行通道空出后领取"
@@ -451,14 +501,26 @@ def register_system_logs(app, container, mutate):
                             cleanup_index=row["cleanup_index"]),
         } for row in rows]
         for item, row in zip(items, rows):
+            if row["kind"] == "workflows.tags.collection_complete":
+                summary = progress_by_job[row["job_id"]]
+                item["counts"] = summary["counts"]
+                item["throughput"] = summary["phase"]
+                item["overview"] = summary["overview"]
+                if row["live_state"] == "RUNNING" and summary["overview"]["stage"]:
+                    item["phase"] = summary["overview"]["stage"]
+                if summary["overview"].get("preparing"):
+                    item["phase"] = "正在准备阶段审核，等待在途预测结算"
             if row["kind"] == "workflows.scoped_ingest":
                 item["source_root"] = row["source_root"]
                 item["scope_selection"] = _checkpoint(row["source_selection"]).get("include", [])
                 if item["progress"] is None and row["scope_total"] is not None:
                     item["progress"] = {"done": 0, "total": row["scope_total"], "unit": "个文件"}
-        return {"background_paused": held, "items": items, "totals": totals, "worker_online": container.store.worker_online(),
+        return {"background_paused": held, "in_flight": len(running), "selective": bool(permitted),
+                "items": items, "totals": totals, "worker_online": container.store.worker_online(),
                 "tag_index": {
                     "published_at": head.created_at if head else None,
+                    "projection_id": head.projection_id if head else None,
+                    "prediction_revision": head.prediction_revision if head else None,
                     "searchable_assets": _count(head.searchable_assets) if head else None,
                     "pending": pending_index,
                 }}
@@ -678,7 +740,7 @@ def register_system_logs(app, container, mutate):
                         "released_bytes": result["released_bytes"],
                     }
                 items.append({"key": r["key"], "at": r["at"], "module": r["module"],
-                              "level": r["severity"], "title": title,
+                              "level": r["severity"], "title": title, "status": r["status"],
                               "action": r["action"], "id": r["entity_id"], "errors": errors,
                               "collection": collection, **work, **ingress})
         return {"items": items, "modules": MODULES, "next": rows[limit-1]["cursor"] if len(rows)>limit else None}

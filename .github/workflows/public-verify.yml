@@ -37,7 +37,10 @@ jobs:
           key: uv-linux-py31113-0.8.14-${{ hashFiles('uv.lock') }}
       - run: |
           python -m pip install uv==0.8.14
-          uv sync --locked --no-install-project --group dev --python 3.11.13
+          uv sync --locked --no-install-project --group dev --group people-test --extra people-ann --extra tagger --python 3.11.13
+          uv run --no-sync python -c "import faiss, onnxruntime; from services.api.app import create_app; from services.webui.delivery import ready; from services.api.collection_tag_operations import register_tag_operations; assert ready()"
+          uv run --no-sync python -m pytest -q --junitxml=people.xml tests/test_people_ann.py tests/test_people_capacity.py tests/test_people_recovery.py
+          python -c "import xml.etree.ElementTree as ET; assert not ET.parse('people.xml').findall('.//skipped')"
           uv run --no-sync ruff check --select E9,F63,F7,F82 scripts/ci scripts/public_delivery
           uv run --no-sync python -m pytest -q -rs --junitxml=python-results.xml tests/test_api.py tests/test_people_home.py tests/test_job_queue_schedule.py tests/test_tag_query_pages.py tests/test_collection_task_plan.py tests/test_system_logs.py::test_activity_distinguishes_publication_review_and_thumbnail_work
           python scripts/public_delivery/check_required.py python python-results.xml

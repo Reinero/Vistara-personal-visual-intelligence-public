@@ -10,7 +10,7 @@ from pvi_core.workflows.collection_tag_operation import KIND, accept, command, d
 
 
 class Command(StrictModel):
-    action: Literal["approve", "cancel", "review"]
+    action: Literal["approve", "cancel", "review", "stage_review", "return_to_scan"]
     approval: str | None = Field(None, max_length=64)
 
 

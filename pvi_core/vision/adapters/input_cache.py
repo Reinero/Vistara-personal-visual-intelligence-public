@@ -45,7 +45,15 @@ def implementation_hash(adapter):
 
         source = inspect.getsource(preprocess_image) + inspect.getsource(_preprocess_image)
     source += inspect.getsource(raster) + inspect.getsource(jpeg_preview)
-    return hashlib.sha256(source.encode()).hexdigest()
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    # T01 changes the converter heap budget only. Pin compatibility to the
+    # exact sources tested for pixel and tensor equality.
+    return {
+        "f5f4acb73440c67f48754cce4b9483ecf1843761bb42cbe16f3e604dbf7df2e8":
+            "813b8e249d66257b12ea531cfd4c00965f6ff265a1fffa19a8140704c03359a8",
+        "2d10af2faa181fb4529c967688728912cb322ec54a93767d5f07ba5b6b03a55d":
+            "6a52c4eca872d876ceb1ddccb803767e8598220515341532c110d2ef473b6ad8",
+    }.get(digest, digest)
 
 
 @lru_cache(maxsize=8)
@@ -58,7 +66,7 @@ def _package_versions(names, package_version, ort_version):
 def input_identity(raw, manifest):
     import numpy as np
 
-    from pvi_core.vision.wd_execution import runtime_version
+    from pvi_core.vision.wd_execution import input_runtime_versions, runtime_version
 
     require(
         isinstance(raw, raster.DiskRaster) or len(raw) <= raster.INLINE_SOURCE_BYTES,
@@ -73,7 +81,7 @@ def input_identity(raw, manifest):
     require(layout in {"NHWC", "NCHW"}, "MODEL_MANIFEST_INVALID")
     names = tuple(sorted(set(manifest["runtime_versions"]) | {"numpy", "Pillow"}))
     runtime = dict(_package_versions(names, version, runtime_version))
-    require(all(runtime[k] == v for k, v in manifest["runtime_versions"].items()), "MODEL_RUNTIME_MISMATCH")
+    require(all(runtime[k] == v for k, v in input_runtime_versions(manifest).items()), "MODEL_RUNTIME_MISMATCH")
     runtime.update(
         python=platform.python_version(),
         machine=platform.machine(),
@@ -337,7 +345,7 @@ class ModelInputCache:
         return array, proof
 
     def get_or_prepare(self, raw, manifest, producer):
-        with model_decode_cache(self.root.parent):
+        with model_decode_cache(self.root.parent, tagger=True):
             return self._prepare(raw, manifest, producer)
 
     def _prepare(self, raw, manifest, producer):

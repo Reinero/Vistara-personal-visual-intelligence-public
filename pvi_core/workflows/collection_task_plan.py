@@ -20,16 +20,29 @@ from pvi_core.vision.prediction_storage import (
     decompress_prediction_frame,
 )
 from pvi_core.vision.tagging import TaggerRegistry
+from pvi_core.workflows.cancelled_tag_runs import cancelled_owners
 from pvi_core.workflows.tag_publication_pending import matches_pointer, read_pending
 
-PAGE = """
+_PAGE_ROWS = """
 SELECT f.asset_id,a.sha256,count(*) paths,max(f.status='AVAILABLE') available,
        v.hidden,s.job_id face_job
 FROM asset_files f INDEXED BY asset_files_asset JOIN assets a USING(asset_id)
 LEFT JOIN asset_visibility v USING(asset_id) LEFT JOIN people_scans s USING(asset_id)
 WHERE f.library_id=? AND f.asset_id>? AND a.retired_at IS NULL
-GROUP BY f.asset_id ORDER BY f.asset_id LIMIT ?
 """
+_PAGE_ORDER = " GROUP BY f.asset_id ORDER BY f.asset_id LIMIT ?"
+PAGE = _PAGE_ROWS + _PAGE_ORDER
+PENDING_PAGE = (
+    _PAGE_ROWS
+    + """
+AND f.asset_id<=? AND f.asset_id IN (
+    SELECT asset_id FROM tag_prediction_assignments
+    WHERE profile_id IN (SELECT value FROM json_each(?))
+      AND state='PENDING' AND prediction_id IS NULL AND asset_id>? AND asset_id<=?
+)
+"""
+    + _PAGE_ORDER
+)
 PAIRS = """
 WITH ids AS MATERIALIZED (SELECT value aid FROM json_each(?)),
 page_artifacts AS MATERIALIZED (
@@ -45,6 +58,13 @@ LEFT JOIN page_artifacts t ON t.asset_id=i.aid
 ORDER BY i.aid, (t.prediction_id=x.prediction_id) DESC,t.prediction_id LIMIT ?
 """
 
+# Drive the join from jobs_queue even when historical runs contain large manifests.
+ACTIVE_RUNS = """
+SELECT CASE WHEN length(CAST(manifest_json AS blob))<=131072 THEN manifest_json END manifest_json,
+       checksum FROM jobs CROSS JOIN tag_prediction_runs USING(job_id)
+WHERE profile_id=? AND state IN ('QUEUED','RUNNING') LIMIT 5
+"""
+
 
 NEXT_STEP = {
     "READY": "SKIP_COMPUTE",
@@ -58,6 +78,8 @@ NEXT_STEP = {
     "IDENTITY_OR_CLEANUP": "RECHECK_IDENTITY",
     "ARTIFACT_UNAVAILABLE": "RESTORE_ACCESS",
     "FORMAT_NOT_VERIFIED": "VERIFY_WITH_OWNER",
+    "PENDING_OWNERSHIP_UNKNOWN": "VERIFY_WITH_OWNER",
+    "PERMANENT_ITEM_FAILURE": "REPAIR_INPUT",
 }
 
 MAX_PREVIEW_DECODED_BYTES = 2 * 1024 * 1024
@@ -76,7 +98,9 @@ def _verify(root, row, manifest, fp, usage, end, count, byte_limit):
     remaining = byte_limit - usage["bytes"]
 
     def admit(size, decoded):
-        if size > remaining or decoded > MAX_PREVIEW_DECODED_BYTES or monotonic() >= end:
+        if monotonic() >= end:
+            raise TimeoutError
+        if size > remaining or decoded > MAX_PREVIEW_DECODED_BYTES:
             raise OverflowError
 
     def consumed(size):
@@ -108,6 +132,8 @@ def _verify(root, row, manifest, fp, usage, end, count, byte_limit):
         record = dict(row, fingerprint=fp)
         output = TaggerRegistry.decode_output(data, record)
         TaggerRegistry.validate_payload(output, record, {"sha256": row["asset_sha256"]}, fp, manifest)
+    except TimeoutError:
+        return "VERIFY_BUDGET"
     except OverflowError:
         return "BYTE_BUDGET"
     except (OSError, ImportError, sqlite3.DatabaseError):
@@ -164,6 +190,8 @@ def preview(
     time_ms=250,
     artifacts=16,
     byte_limit=1024 * 1024,
+    pending_through=None,
+    through=None,
 ):
     """recipes maps source IDs to caller-selected exact registered recipe IDs.
 
@@ -245,7 +273,23 @@ def preview(
                     return incomplete("SNAPSHOT_CHANGED") | {
                         "publication": "STALE_CONTEXT" if stale else "UNKNOWN"
                     }
-                page = rows(PAGE, (library_id, after, limit + 1))
+                if pending_through:
+                    page = rows(
+                        PENDING_PAGE,
+                        (
+                            library_id,
+                            after,
+                            pending_through,
+                            json.dumps([m["profile_id"] for m in members]),
+                            after,
+                            pending_through,
+                            limit + 1,
+                        ),
+                    )
+                elif through is not None:
+                    page = rows(_PAGE_ROWS + " AND f.asset_id<=?" + _PAGE_ORDER, (library_id, after, through, limit + 1))
+                else:
+                    page = rows(PAGE, (library_id, after, limit + 1))
                 more = len(page) > limit
                 page = page[:limit]
                 assets = {r["asset_id"]: r for r in page}
@@ -278,12 +322,7 @@ def preview(
                 for m in members:
                     sid, pid, fp = m["source_id"], m["profile_id"], m["fingerprint"]
                     recipe = (recipes or {}).get(sid)
-                    runs = rows(
-                        """SELECT CASE WHEN length(CAST(manifest_json AS blob))<=131072
-                            THEN manifest_json END manifest_json,checksum FROM tag_prediction_runs JOIN jobs USING(job_id)
-                        WHERE profile_id=? AND state IN ('QUEUED','RUNNING') LIMIT 5""",
-                        (pid,),
-                    )
+                    runs = rows(ACTIVE_RUNS, (pid,))
                     busy = None
                     if (
                         len(runs) <= 4
@@ -301,6 +340,26 @@ def preview(
                     groups = {}
                     for row in candidates:
                         groups.setdefault(row["aid"], []).append(row)
+                    abandoned = (
+                        cancelled_owners(
+                            tx,
+                            library_id,
+                            m,
+                            context,
+                            [
+                                assets[aid]
+                                for aid, items in groups.items()
+                                if aid not in (busy or ())
+                                and len(items) == 1
+                                and items[0]["state"] == "PENDING"
+                                and not items[0]["assigned"]
+                                and not items[0]["prediction_id"]
+                                and not items[0]["cleaned"]
+                            ],
+                        )
+                        if context.get("mode") == "SOURCE_SET"
+                        else {}
+                    )
                     allowed = (
                         {recipe}
                         if recipe
@@ -325,10 +384,12 @@ def preview(
                             return incomplete("MODEL_MANIFEST_INVALID")
                         manifest = {k: manifest[k] for k in ("preprocess", "labels", "output_dimension")}
                         manifest["label_data"] = range(manifest["output_dimension"])
-                    plans.append((sid, fp, recipe, verified, manifest, busy, groups, len(candidates) > cap))
+                    plans.append(
+                        (sid, fp, recipe, verified, manifest, busy, groups, len(candidates) > cap, abandoned)
+                    )
                 coverage_ids = {
                     aid
-                    for _, _, _, _, _, _, groups, overflow in plans
+                    for _, _, _, _, _, _, groups, overflow, _ in plans
                     if not overflow
                     for aid, records in groups.items()
                     if any(r["state"] == "READY" for r in records)
@@ -349,7 +410,7 @@ def preview(
         usage["db_ms"] = round((monotonic() - start) * 1000, 3)
 
     published = pointer["prediction_revision"]
-    for sid, fp, recipe, verified, manifest, busy, groups, overflow in plans:
+    for sid, fp, recipe, verified, manifest, busy, groups, overflow, abandoned in plans:
         for aid, asset in assets.items():
             state, reason = "UNKNOWN", "EVIDENCE_INCOMPLETE"
             if not lib["enabled"] or lib["retired_at"] or asset["hidden"] or not asset["available"]:
@@ -369,6 +430,12 @@ def preview(
                 row = candidates[0]
                 if not row["prediction_id"] and row["state"] is None:
                     state, reason = "MISSING", "NO_RESULT"
+                elif aid in abandoned:
+                    state, reason = "MISSING", "CANCELLED_RUN_PENDING"
+                elif not row["prediction_id"] and row["state"] in {"PENDING", "RUNNING"}:
+                    reason = "PENDING_OWNERSHIP_UNKNOWN"
+                elif not row["prediction_id"] and row["state"] == "UNSUPPORTED":
+                    state, reason = "EXCLUDED", "PERMANENT_ITEM_FAILURE"
                 else:
                     for candidate in candidates:
                         assigned = (

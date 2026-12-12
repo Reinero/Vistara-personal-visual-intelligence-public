@@ -16,8 +16,13 @@ from typing import Literal
 
 from PIL import Image, UnidentifiedImageError
 
-from pvi_core.assets.external_decode_cache import decode_model_image
-from pvi_core.assets.jpeg_preview import JPEG_HEADER_LIMIT, LARGE_JPEG_MAX_SOURCE_PIXELS, completed_progressive_scans, open_preview_source
+from pvi_core.assets.external_decode_cache import TAGGER_RASTER, decode_model_image, large_tagger_png_heap
+from pvi_core.assets.jpeg_preview import (
+    JPEG_HEADER_LIMIT,
+    LARGE_JPEG_MAX_SOURCE_PIXELS,
+    completed_progressive_scans,
+    open_preview_source,
+)
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
 
@@ -253,7 +258,7 @@ def _convert(raw, fmt, edge, max_pixels, known_size, *, source_limit=None, lossl
     binary = shutil.which("magick")
     if not binary:
         raise PVIError("RASTER_DECODER_UNAVAILABLE", "此格式或大图需要本机 ImageMagick。", 503)
-    with _raster_slots, tempfile.TemporaryDirectory(prefix="pvi-raster-") as folder:
+    with _raster_slots, tempfile.TemporaryDirectory(prefix="pvi-raster-") as folder, ExitStack() as resources:
         directory = Path(folder)
         if fmt == "PSD":
             path = directory / "composite"
@@ -309,6 +314,9 @@ def _convert(raw, fmt, edge, max_pixels, known_size, *, source_limit=None, lossl
         source_pixels = known_size[0] * known_size[1]
         if not 0 < source_pixels <= source_limit:
             raise pixel_limit_error(known_size, source_limit, max_pixels)
+        if fmt == "PNG" and TAGGER_RASTER.get() and max(known_size) ** 2 > MODEL_PIXELS:
+            if resources.enter_context(large_tagger_png_heap()):
+                limits[2] = "2048MiB"
         scale = min(1, edge / max(known_size), (max_pixels / source_pixels) ** 0.5)
         long_edge = max(1, int(max(known_size) * scale))
         output = (["-define", "webp:lossless=true", "-define", "webp:method=0",

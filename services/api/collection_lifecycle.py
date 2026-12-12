@@ -137,6 +137,17 @@ def register_collection_lifecycle(app, c, mutate, token):
         online = c.store.worker_online()
         observed = read_sync_status(c.settings.data_dir, c.store.epoch()) if online else {}
         with c.store.read() as tx:
+            # Activity contains live work only. Match the latest-operation endpoint
+            # without a status/coverage request per collection.
+            partial = dict(tx.connection.exec_driver_sql("""
+                SELECT library, job_id FROM (
+                    SELECT json_extract(payload_json,'$.library_id') AS library,
+                           job_id, state, row_number() OVER (
+                               PARTITION BY json_extract(payload_json,'$.library_id') ORDER BY rowid DESC
+                           ) AS position
+                    FROM jobs WHERE kind='workflows.tags.collection_complete'
+                ) WHERE position=1 AND state='PARTIAL'
+            """).all())
             rows = tx.connection.execute(text("""
                 SELECT l.library_id,l.root,l.enabled,j.state,j.updated_at,j.checkpoint_json,j.payload_json,
                     t.state AS thumbnail_state, scan.state AS full_state, scan.updated_at AS full_updated,
@@ -176,7 +187,8 @@ def register_collection_lifecycle(app, c, mutate, token):
                     "library_id", "enabled", "state", "updated_at", "thumbnail_state", "last_success_at",
                 )} | {
                     key: counts.get(key, 0) for key in ("succeeded","missing","failed")
-                } | {"phase": phase, "last_checked_at": snapshot.get("last_checked_at"), **scope})
+                } | {"phase": phase, "last_checked_at": snapshot.get("last_checked_at"),
+                     "partial_tag_operation": partial.get(row["library_id"]), **scope})
             return {"items": items, "catalog_revision": c.store.revision(tx),
                     "prediction_revision": c.store.revision(tx, "prediction"),
                     "people_revision": tx.connection.execute(text("SELECT revision FROM people_index")).scalar_one(),

@@ -8,7 +8,20 @@ from sqlalchemy import create_engine
 from pvi_core.evaluation.annotation import digest as protection_digest
 from pvi_core.evaluation.protected_assets import ProtectedAssets
 from pvi_core.kernel.tag_types import canonical, checksum
-from pvi_core.workflows.collection_task_plan import preview
+from pvi_core.workflows.collection_task_plan import ACTIVE_RUNS, PAIRS, preview
+
+
+def test_page_lookups_are_indexed(container):
+    with container.store.read() as tx:
+        def explain(sql, params):
+            rows = tx.connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)
+            return "\n".join(row[3] for row in rows)
+
+        active = explain(ACTIVE_RUNS, ("profile",))
+        assert "jobs_queue" in active and "prediction_runs_job_profile" in active, active
+        artifacts = explain(PAIRS, ('["asset"]', "fingerprint", "profile", 33))
+        assert "prediction_artifacts_asset" in artifacts, artifacts
+        assert "SCAN tag_prediction_artifacts" not in artifacts, artifacts
 
 
 def test_isolated_plan(tmp_path):

@@ -19,6 +19,15 @@ def qualified_wd(manifest):
     return checksum(content_identity(manifest)) == QUALIFIED_FINGERPRINT
 
 
+def input_runtime_versions(manifest):
+    """Keep the registered model identity, but key new WD inputs by the actual decoder."""
+    pinned = manifest["runtime_versions"]
+    if (manifest.get("adapter_id") == "onnx-tagger-v1" and pinned.get("Pillow") == "12.3.0"
+            and version("Pillow") == "13.0.0" and qualified_wd(manifest)):
+        return pinned | {"Pillow": "13.0.0"}
+    return pinned
+
+
 def ort_distribution(ort):
     loaded = Path(ort.__file__).resolve()
     owners = []
@@ -62,7 +71,7 @@ def build_wd_recipe(manifest, fingerprint, placement, ort):
         "provider": "onnxruntime",
         "dtype": "float32",
         "placement": placement,
-        "runtime_versions": manifest["runtime_versions"],
+        "runtime_versions": input_runtime_versions(manifest),
         "adapter_revision": "onnx-tagger-v1/device-recipe-v1",
         "runtime_parameters": parameters,
     }

@@ -120,7 +120,12 @@ class Api extends events.EventTarget {
     }
 
     loginFromCookies() {
-        const auth = cookies.getJSON("auth");
+        let auth;
+        try {
+            auth = JSON.parse(cookies.get("auth") || "null");
+        } catch (error) {
+            return Promise.resolve();
+        }
         return auth && auth.user && auth.token
             ? this.loginWithToken(auth.user, auth.token, true)
             : Promise.resolve();
@@ -139,7 +144,7 @@ class Api extends events.EventTarget {
                     }
                     cookies.set(
                         "auth",
-                        { user: userName, token: token },
+                        JSON.stringify({ user: userName, token: token }),
                         options
                     );
                     this.user = response;
@@ -169,7 +174,7 @@ class Api extends events.EventTarget {
                 (response) => {
                     cookies.set(
                         "auth",
-                        { user: userName, token: response.token },
+                        JSON.stringify({ user: userName, token: response.token }),
                         options
                     );
                     this.userName = userName;
@@ -190,7 +195,7 @@ class Api extends events.EventTarget {
                     const options = {};
                     cookies.set(
                         "auth",
-                        { user: userName, token: null },
+                        JSON.stringify({ user: userName, token: null }),
                         options
                     );
                     resolve();

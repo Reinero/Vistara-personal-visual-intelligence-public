@@ -798,7 +798,7 @@ function render(layout,panel,expand,ctx,galleryState){
             show(data.groups.find(g=>g.key===selected));
             level.max=data.steps;
             if(requestedMode===mode)level.value=data.step;
-            stepText.textContent=level.value+" / "+data.steps;
+            stepText.textContent=level.value+" / "+data.steps+(data.max_complete_distance?" · 上限为粗分组阈值":"");
         }
         discardDetachedPortraits();
         grain.hidden=Boolean(data.indexed_page)||algo.input.value==="hdb";

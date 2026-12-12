@@ -7,10 +7,10 @@
     "build-container": "docker build -t szurubooru/client:dev ."
   },
   "dependencies": {
-    "dompurify": "^2.0.17",
+    "dompurify": "3.5.1",
     "font-awesome": "^4.7.0",
     "ios-inner-height": "^1.0.3",
-    "js-cookie": "^2.2.0",
+    "js-cookie": "3.0.7",
     "marked": "^4.0.10",
     "mousetrap": "^1.6.2",
     "nprogress": "^0.2.0",

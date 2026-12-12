@@ -1,5 +1,6 @@
 """Taxonomy-owned immutable format3 chunks and legacy views."""
 
+import hashlib
 import json
 from bisect import bisect_left
 from dataclasses import dataclass
@@ -89,14 +90,17 @@ class SourcePublications:
     def save_chunk(self, tx, data):
         from pvi_core.kernel.tag_types import canonical
 
-        identity = checksum(data)
+        return self.save_encoded_chunk(tx, canonical(data))
+
+    def save_encoded_chunk(self, tx, encoded):
+        identity = hashlib.sha256(encoded.encode()).hexdigest()
         if self.repo.rows(tx, "tag_source_chunks", chunk_id=identity):
             self.chunk(tx, identity)
         else:
             self.repo.insert(
                 tx,
                 "tag_source_chunks",
-                dict(chunk_id=identity, data_json=canonical(data), checksum=identity, created_at=now()),
+                dict(chunk_id=identity, data_json=encoded, checksum=identity, created_at=now()),
             )
         return identity
 
@@ -403,6 +407,18 @@ class SourcePublications:
             require(guard is not None, "HANDLER_UNAVAILABLE")
             guard(tx, frozen)
         if "manual_review" in frozen:
+            review = frozen["manual_review"]
+            if stage := review.get("stage"):
+                linked = tx.connection.exec_driver_sql("""
+                    SELECT 1 FROM jobs j JOIN job_items i ON i.job_id=j.job_id
+                    WHERE j.job_id=? AND i.item_key=? AND j.cancel_requested=0
+                      AND j.state IN ('QUEUED','RUNNING')
+                      AND json_extract(j.checkpoint_json,'$.phase')='PUBLISHING'
+                      AND json_extract(j.checkpoint_json,'$.stage_id')=?
+                      AND json_extract(j.checkpoint_json,'$.approval')=?
+                      AND json_extract(j.checkpoint_json,'$.publication_job')=?
+                """, (stage["operation"], "child:"+expected_job_id, stage["id"], review["token"], expected_job_id)).first()
+                require(linked, "SELECTION_STALE")
             guard = getattr(self, "manual_review_guard", None)
             require(guard is not None, "HANDLER_UNAVAILABLE")
             guard(tx, frozen)
@@ -605,6 +621,9 @@ class SourcePublications:
     def append_checkpoint(self, tx, bid, chunks):
         checkpoints.append(tx.connection.connection.driver_connection, bid, chunks)
 
+    def append_checkpoints(self, tx, bid, chunks, start):
+        checkpoints.append_batch(tx.connection.connection.driver_connection, bid, chunks, start)
+
     def projection_header(self, tx, pid):
         return self.repo.projection_header(tx, pid)
 
@@ -700,10 +719,12 @@ class SourcePublications:
         }
 
     @staticmethod
-    def observation_batches(chunk, headers):
+    def observation_batches(chunk, headers, *, existing=None):
         batch = []
         for item in chunk["rows"]:
             for sid, asset in item["sources"].items():
+                if existing and item["asset_id"] in existing.get(sid, ()):
+                    continue
                 for tag in asset["predicted"]:
                     batch.append(
                         dict(

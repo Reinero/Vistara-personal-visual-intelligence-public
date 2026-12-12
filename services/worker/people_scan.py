@@ -5,22 +5,44 @@ import os
 import shutil
 import sqlite3
 import subprocess
-from contextlib import contextmanager
-from uuid import UUID
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import psutil
 from sqlalchemy import bindparam, text
 
 from pvi_core.bootstrap.container import image_files
 from pvi_core.kernel.types import PVIError
-from pvi_core.people.ann import active_pointer, delta_watermark
-from pvi_core.people.capacity import VECTOR_BYTES, check_exact_index
+from pvi_core.people.ann import (
+    MAX_DELTA,
+    active_pointer,
+    delta_watermark,
+    publish_candidates,
+    stage_candidates,
+)
+from pvi_core.people.capacity import VECTOR_BYTES, check_exact_index, check_graph_index, check_staging
 from pvi_core.people.catalog import VISIBLE
-from pvi_core.people.distances import layout, observation_layout
+from pvi_core.people.distances import graph_metadata, layout, observation_layout, validate_partition
 from pvi_core.platform.file_safety import directory_guard, has_link
 from pvi_core.platform.process_owner import WindowsOwner
+
+GRAPH_THRESHOLD = 8192
+
+
+def stage_portraits(folder, faces, stopping):
+    """Read small random files before acquiring the writer, then commit sequentially."""
+    sizes = []
+    with (folder / "portraits.bin").open("wb") as output:
+        for face in faces:
+            if stopping.is_set():
+                return None
+            path = folder / (face["id"] + ".jpg")
+            if has_link(path) or path.parent != folder or not 0 < path.stat().st_size <= 1024**2:
+                raise PVIError("PEOPLE_INDEX_INVALID", "人物裁图文件异常", 409)
+            sizes.append(output.write(path.read_bytes()))
+    return sizes
 
 
 def runtime():
@@ -78,6 +100,20 @@ def people_command(interpreter, folder, phase):
     return [str(python), "-c", bootstrap, "pvi_core.people.infer", str(folder), phase], environment
 
 
+def latest_progress(folder, previous):
+    # Markers are cumulative and published in order. A Windows sharing
+    # violation on a newly renamed marker can wait for the next heartbeat.
+    latest = previous
+    try:
+        while (folder / f"progress-{latest + 1}").exists():
+            latest += 1
+        if latest != previous:
+            return latest, (folder / f"progress-{latest}").read_text().split()
+    except (PermissionError, FileNotFoundError):
+        pass
+    return previous, ()
+
+
 def run_model(c, cfg, folder, phase, jid, token, counts, stopping):
     command, environment = people_command(cfg["python"], folder, phase)
     with (folder / f"{phase}.log").open("wb") as err:
@@ -87,7 +123,8 @@ def run_model(c, cfg, folder, phase, jid, token, counts, stopping):
             stdin=subprocess.PIPE if environment is not None else None,
             stderr=err,
             env=environment,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0),
         )
         owner = None
         try:
@@ -102,10 +139,8 @@ def run_model(c, cfg, folder, phase, jid, token, counts, stopping):
                     if c.jobs.cancellation_requested(tx, jid, token):
                         break
                 previous = counts["scanned"]
-                while (folder / f"progress-{counts['scanned'] + 1}").exists():
-                    counts["scanned"] += 1
-                    cumulative = (folder / f"progress-{counts['scanned']}").read_text()
-                    fields = cumulative.split()
+                if phase == "detect":
+                    counts["scanned"], fields = latest_progress(folder, previous)
                     if fields and all(field.isdecimal() for field in fields):
                         counts["faces"] = int(fields[0])
                         if len(fields) >= 2:
@@ -147,7 +182,7 @@ def run_model(c, cfg, folder, phase, jid, token, counts, stopping):
     return proc.returncode
 
 
-def model_succeeded(c, jid, token, stopping, returncode):
+def model_succeeded(c, jid, token, stopping, returncode, folder):
     if stopping.is_set():
         return False
     with c.store.write() as tx:
@@ -155,7 +190,10 @@ def model_succeeded(c, jid, token, stopping, returncode):
             c.jobs.finish(tx, jid, token, "CANCELLED")
             return False
     if returncode:
-        raise PVIError("PEOPLE_MODEL_FAILED", "人物模型执行失败，请核对本机依赖、权重摘要及图片。", 503)
+        error = folder / "failure.json"
+        info = json.loads(error.read_text("utf8")) if error.is_file() else {}
+        raise PVIError(info.pop("code", "PEOPLE_PROCESS_EXITED"),
+                       "人物计算进程异常退出，已保留有效检测回执。", 503, exit_code=returncode, **info)
     return True
 
 
@@ -174,8 +212,7 @@ def visible_selection(tx, selected, progress=None):
 def workspace(c, jid, stopping):
     stage = c.settings.data_dir / "staging"
     stage.mkdir(exist_ok=True)
-    folder = stage / ("people-job-" + str(UUID(jid)))
-    keep = False
+    folder = stage / ("people-job-" + str(UUID(jid)) + "." + uuid4().hex)
     with directory_guard(stage):
         folder.mkdir(exist_ok=True)
         try:
@@ -184,13 +221,13 @@ def workspace(c, jid, stopping):
                     raise PVIError("ROOT_POLICY_VIOLATION", "人物检查点路径异常", 409)
                 (folder / "stop").unlink(missing_ok=True)
                 yield folder
-                if stopping.is_set():
-                    with c.store.read() as tx:
-                        state = c.jobs.get(tx, jid)
-                    keep = state["state"] in {"QUEUED","RUNNING"} and not state["cancel_requested"]
         finally:
-            if not keep and folder.parent == stage and not has_link(folder):
-                shutil.rmtree(folder)
+            if folder.parent == stage and not has_link(folder):
+                try:
+                    shutil.rmtree(folder)
+                except OSError:
+                    # Terminal cleanup retries this attempt. Preserve the actual model error.
+                    pass
 
 
 def clean_terminal_workspaces(c):
@@ -198,7 +235,9 @@ def clean_terminal_workspaces(c):
     if not stage.is_dir() or has_link(stage):
         return
     for folder in stage.glob("people-job-*"):
-        suffix = folder.name[len("people-job-"):]
+        suffix, _, attempt = folder.name[len("people-job-"):].partition(".")
+        if not attempt or len(attempt) != 32 or any(ch not in "0123456789abcdef" for ch in attempt):
+            continue
         try:
             if str(UUID(suffix)) != suffix:
                 continue
@@ -221,6 +260,9 @@ def run(c, job, stopping):
     jid, token = job["job_id"], job["lease_token"]
     previous = job["checkpoint"]
     counts = {"selected": len(job["payload"]["assets"])}
+    for key in ("last_interruption", "interrupted_stage"):
+        if key in previous:
+            counts[key] = previous[key]
     for key in ("prepared", "scanned", "faces"):
         saved = max(previous.get(key, 0), previous.get("previous_" + key, 0))
         if saved:
@@ -279,29 +321,24 @@ def run(c, job, stopping):
             table, base, extent = layout(tx)
             observed, count = observation_layout(tx.connection.connection.driver_connection)
             old_count = max(extent, observed)
-            bounded = extent != observed or count != extent
-            pointer = active_pointer(tx) if bounded else None
-            if bounded and pointer is None:
+            prior_graph = graph_metadata(tx)
+            pointer = active_pointer(tx)
+            incomplete = extent != observed or count != extent
+            if incomplete and pointer is None:
                 raise PVIError("PEOPLE_INDEX_INVALID", "人物索引矩阵与观测数不一致。", 409)
-            if bounded:
-                if len(fresh) > 500:
-                    raise PVIError("PEOPLE_SCAN_BATCH_REQUIRED", "请分批扫描，每批最多 500 张原图。", 409)
-                delta_watermark(tx, pointer)
-            else:
-                exact_budget(tx, folder, old_count, old_count)
-        # Freeze source bindings in one indexed query. Raw bytes are read by the
-        # model consumer only when a detection receipt cannot be reused.
+            watermark = tx.connection.exec_driver_sql("SELECT coalesce(max(seq),0) FROM people_face_changes").scalar_one()
+        # Freeze source bindings in one query. Cache hits verify bytes but skip decoding.
         with c.store.read() as tx:
             bindings = tx.connection.execute(text("""
                 WITH candidates AS (
-                    SELECT a.asset_id,a.sha256,f.normalized_path,f.size,l.root,
+                    SELECT a.asset_id,a.sha256,a.width,a.height,f.normalized_path,f.size,l.root,
                            row_number() OVER(PARTITION BY a.asset_id ORDER BY f.normalized_path,f.file_id) AS choice
                     FROM json_each(:ids) wanted CROSS JOIN asset_files f ON f.asset_id=wanted.value
                     JOIN assets a USING(asset_id) JOIN libraries l USING(library_id)
                     LEFT JOIN asset_visibility v ON v.asset_id=a.asset_id
                     WHERE a.retired_at IS NULL AND l.enabled=1 AND l.retired_at IS NULL
                       AND f.status='AVAILABLE' AND COALESCE(v.hidden,0)=0
-                ) SELECT asset_id,sha256,normalized_path,size,root FROM candidates WHERE choice=1
+                ) SELECT asset_id,sha256,width,height,normalized_path,size,root FROM candidates WHERE choice=1
             """), {"ids": json.dumps(fresh)}).mappings()
             sources = {row["asset_id"]: dict(row) for row in bindings}
             maximum = files.source_limit("people")
@@ -310,6 +347,8 @@ def run(c, job, stopping):
         if stopping.is_set():
             return
         request = dict(cfg, assets=fresh, sources=sources, max_source_bytes=maximum,
+                       receipt_root=str(c.settings.data_dir),
+                       graph_hash=prior_graph.get("graph_hash") if prior_graph else None,
                        database=c.store.path.as_uri(), distance_table=table, distance_base=base,
                        distance_extent=extent, distance_revision=index.revision,
                        source_hashes={aid: source["sha256"] for aid, source in sources.items()})
@@ -322,6 +361,7 @@ def run(c, job, stopping):
         publish_stage("PEOPLE_RESUME_DETECT" if counts.get("previous_scanned") else "PEOPLE_DETECT")
         returncode = run_model(c, cfg, folder, "detect", jid, token, counts, stopping)
         stats_file = folder / "detect-stats.json"
+        stats = None
         if returncode == 0 and stats_file.is_file():
             stats = json.loads(stats_file.read_text())
             counts.update(scanned=stats["completed"], faces=stats["faces"],
@@ -330,35 +370,62 @@ def run(c, job, stopping):
                 counts[field] = stats.get(field, 0)
             with c.store.write() as tx:
                 c.jobs.checkpoint(tx, jid, token, counts)
-        if not model_succeeded(c, jid, token, stopping, returncode):
+        if not model_succeeded(c, jid, token, stopping, returncode, folder):
             return
         faces = json.loads((folder / "detected.json").read_text("utf8"))
-        if (folder / "new.vec").stat().st_size != VECTOR_BYTES * len(faces):
+        if (not stats or stats["completed"] != len(fresh) or stats["faces"] != len(faces)
+                or stats["resumed_detected"] + stats["inferred_this_run"] != len(fresh)
+                or (folder / "new.vec").stat().st_size != VECTOR_BYTES * len(faces)):
             raise PVIError("PEOPLE_INDEX_INVALID", "新人物向量与观测数不一致。", 409)
         counts.update(scanned=len(fresh), faces=len(faces))
-        if faces and not bounded:
+        total = count + len(faces)
+        delta_full = pointer and watermark - pointer["watermark"] + len(faces) > MAX_DELTA
+        bounded = bool(prior_graph or incomplete or total >= GRAPH_THRESHOLD or delta_full)
+        staged = None
+        if faces:
             if stopping.is_set():
                 return
-            cluster_stop = getattr(stopping, "stopping", stopping)
+            cluster_stop = stopping
             publish_stage("PEOPLE_CLUSTER")
             with c.store.read() as tx:
                 revision = tx.connection.execute(text("SELECT revision FROM people_index")).scalar_one()
                 if revision != index.revision:
                     raise PVIError("GENERATION_CHANGED", "扫描水位已变化，请重试", 409)
-                exact_budget(tx, folder, old_count, old_count + len(faces))
+                if bounded:
+                    check_graph_index(total, psutil.virtual_memory().available, shutil.disk_usage(folder).free)
+                else:
+                    exact_budget(tx, folder, old_count, total)
                 with (folder / "old.vec").open("wb") as out:
                     for vec in tx.connection.execute(
                         text("SELECT feature FROM people_faces ORDER BY position")
                     ).scalars():
                         out.write(vec)
-            with c.store.read() as tx:
-                exact_budget(tx, folder, old_count, old_count + len(faces))
-            returncode = run_model(c, cfg, folder, "cluster", jid, token, counts, cluster_stop)
-            if not model_succeeded(c, jid, token, cluster_stop, returncode):
+            returncode = run_model(c, cfg, folder, "bounded" if bounded else "cluster", jid, token, counts, cluster_stop)
+            if not model_succeeded(c, jid, token, cluster_stop, returncode, folder):
                 return
             expected_bytes = 4 * len(faces) * (2 * old_count + len(faces) + 1) // 2
-            if (folder / "new.rows").stat().st_size != expected_bytes:
+            if not bounded and (folder / "new.rows").stat().st_size != expected_bytes:
                 raise PVIError("PEOPLE_INDEX_INVALID", "新人物距离与观测数不一致。", 409)
+            result = json.loads((folder / "result.json").read_text("utf8"))
+            if len(result["density"]) != total:
+                raise PVIError("PEOPLE_INDEX_INVALID", "聚类结果数量不匹配。", 409)
+            if bounded:
+                validate_partition(result["tree"], result["density"], total)
+                counts.update(index_mode="bounded", reused_graph=result["reused_graph"])
+                if not prior_graph or not pointer or delta_full:
+                    from types import SimpleNamespace
+
+                    publish_stage("PEOPLE_INDEX_BUILD")
+                    with (folder / "new.vec").open("rb") as stream:
+                        additions = [SimpleNamespace(id=f["id"], asset_id=f["asset"], feature=stream.read(VECTOR_BYTES))
+                                     for f in faces]
+                    staged = stage_candidates(c.store, c.settings.data_dir, additions, stop=stopping.is_set)
+                    if staged["watermark"] != watermark or staged["count"] != total:
+                        raise PVIError("GENERATION_CHANGED", "人物索引构建期间发生变化。", 409)
+        sizes = stage_portraits(folder, faces, stopping)
+        if sizes is None or stopping.is_set():
+            return
+        check_staging(folder, 3 * (sum(sizes) + len(faces) * (VECTOR_BYTES + 1024)))
         publish_stage("PEOPLE_COMMIT")
         with c.store.write() as tx:
             if c.jobs.guard(tx, jid, token)["cancel_requested"]:
@@ -374,26 +441,34 @@ def run(c, job, stopping):
             if bounded:
                 if active_pointer(tx) != pointer:
                     raise PVIError("GENERATION_CHANGED", "扫描水位已变化，请重试", 409)
-                delta_watermark(tx, pointer, len(faces))
-            for asset in fresh:
-                tx.connection.execute(text("INSERT INTO people_scans VALUES(:a,:j)"), dict(a=asset, j=jid))
-            with (folder / "new.vec").open("rb") as vectors:
-                for i, f in enumerate(faces):
-                    tx.connection.execute(
-                        text("INSERT INTO people_faces VALUES(:p,:id,:a,:b,:img,:v)"),
-                        dict(
-                            p=old_count + i,
-                            id=f["id"],
-                            a=f["asset"],
-                            b=json.dumps(f["box"]),
-                            img=(folder / (f["id"] + ".jpg")).read_bytes(),
-                            v=vectors.read(VECTOR_BYTES),
-                        ),
-                    )
+                if tx.connection.exec_driver_sql("SELECT coalesce(max(seq),0) FROM people_face_changes").scalar_one() != watermark:
+                    raise PVIError("GENERATION_CHANGED", "人物观测发生变化。", 409)
+                if not staged and faces:
+                    delta_watermark(tx, pointer, len(faces))
+            tx.connection.exec_driver_sql("INSERT INTO people_scans VALUES(?,?)", [(asset, jid) for asset in fresh])
+            with (folder / "new.vec").open("rb") as vectors, (folder / "portraits.bin").open("rb") as portraits:
+                for start in range(0, len(faces), 256):
+                    c.jobs.renew_lease(tx, jid, token)
+                    batch = []
+                    for i, f in enumerate(faces[start:start + 256], start):
+                        image, vector = portraits.read(sizes[i]), vectors.read(VECTOR_BYTES)
+                        if len(image) != sizes[i] or len(vector) != VECTOR_BYTES:
+                            raise PVIError("PEOPLE_INDEX_INVALID", "暂存人物记录不完整", 409)
+                        batch.append((old_count + i, f["id"], f["asset"], json.dumps(f["box"]), image, vector))
+                    tx.connection.exec_driver_sql("INSERT INTO people_faces VALUES(?,?,?,?,?,?)", batch)
             if faces and bounded:
-                tx.connection.execute(text("UPDATE people_index SET revision=revision+1"))
+                if staged:
+                    staged["watermark"] = tx.connection.exec_driver_sql(
+                        "SELECT coalesce(max(seq),0) FROM people_face_changes"
+                    ).scalar_one()
+                    publish_candidates(tx, staged)
+                tx.connection.exec_driver_sql(
+                    "INSERT OR REPLACE INTO app_state(name,value) VALUES('people_graph_v1',?)",
+                    (json.dumps(dict(count=total, graph_hash=result["graph_hash"], graph_key=result["graph_key"])),),
+                )
+                tx.connection.exec_driver_sql("UPDATE people_index SET revision=revision+1,tree=?,density=?",
+                                              (json.dumps(result["tree"]), json.dumps(result["density"])))
             elif faces:
-                result = json.loads((folder / "result.json").read_text("utf8"))
                 with (folder / "new.rows").open("rb") as rows:
                     for position in range(old_count, old_count + len(faces)):
                         tx.connection.exec_driver_sql("INSERT INTO people_distance_rows VALUES(?,?)",
@@ -406,3 +481,15 @@ def run(c, job, stopping):
             for key in ("previous_prepared", "previous_scanned", "previous_faces"):
                 counts.pop(key, None)
             finish(tx)
+        if faces and bounded and prior_graph:
+            # Only the graph for the superseded prefix is disposable. A failed
+            # transaction, or an interrupted detection, must leave it intact.
+            key = prior_graph.get("graph_key", "")
+            if len(key) == 64 and all(ch in "0123456789abcdef" for ch in key) and key != result["graph_key"]:
+                old = c.settings.data_dir / "people-receipts" / "graphs" / (key + ".npz")
+                try:
+                    if old.is_file() and not has_link(old):
+                        with directory_guard(old.parent):
+                            old.unlink(missing_ok=True)
+                except OSError:
+                    pass

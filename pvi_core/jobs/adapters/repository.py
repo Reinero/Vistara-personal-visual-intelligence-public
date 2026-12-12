@@ -91,7 +91,7 @@ class SQLJobs:
     def yield_thumbnail_compaction(self, tx, identity, token):
         self.yield_claim(tx, identity, token, expected_kind=THUMBNAIL_COMPACTION)
 
-    def yield_claim(self, tx, identity, token, *, expected_kind=None):
+    def yield_claim(self, tx, identity, token, *, expected_kind=None, page_committed=False):
         job = self.get(tx, identity)
         self._validate_lease(tx, job, token, release=True)
         if expected_kind is not None and job["kind"] != expected_kind:
@@ -101,13 +101,17 @@ class SQLJobs:
         if job["cancel_requested"]:
             self.finish(tx, identity, token, "CANCELLED")
             return
+        # A long scan may lose leases on independent pages. Limit consecutive
+        # failures on one page without exhausting the budget for the entire scan.
+        reset = page_committed and job["kind"] == paused_permit.OP
         tx.connection.execute(text("""
-            UPDATE jobs SET state='QUEUED',attempts=MAX(attempts-1,0),lease_token=NULL,updated_at=:t
+            UPDATE jobs SET state='QUEUED',attempts=CASE WHEN :reset THEN 0 ELSE MAX(attempts-1,0) END,
+            lease_token=NULL,updated_at=:t
             WHERE job_id=:id
-        """), {"id": identity, "t": now()})
+        """), {"id": identity, "t": now(), "reset": reset})
 
-    def submit_collection_tags(self, tx, payload):
-        return self._submit_kind(tx, "workflows.tags.collection_complete", payload)
+    def submit_collection_tags(self, tx, payload, *, retry_of=None):
+        return self._submit_kind(tx, "workflows.tags.collection_complete", payload, retry_of)
 
     def cancel_tag_children(self, tx, identity):
         tx.connection.exec_driver_sql("""
@@ -675,6 +679,8 @@ class SQLJobs:
     def cancel(self, tx, job_id):
         job = self.get(tx, job_id)
         if job["state"] not in TERMINAL:
+            if job["kind"] == "people.scan" and job["state"] == "QUEUED":
+                self._record_people_cancellation(tx, job)
             if job["kind"]=="workflows.tags.collection_complete":
                 self.cancel_tag_children(tx,job_id)
             tx.connection.execute(
@@ -687,10 +693,20 @@ class SQLJobs:
         paused_permit.clear_root(tx,job_id)
         return self.get(tx, job_id)
 
+    @staticmethod
+    def _record_people_cancellation(tx, job):
+        cp = job["checkpoint"]
+        cp.update(last_interruption="TASK_CANCELLED", interrupted_stage=cp.get("stage", "PEOPLE_SELECT"))
+        tx.connection.exec_driver_sql(
+            "UPDATE jobs SET checkpoint_json=? WHERE job_id=?", (json.dumps(cp), job["job_id"])
+        )
+
     def background_paused(self, tx):
         return bool(tx.connection.execute(text("SELECT 1 FROM app_state WHERE name='background-paused'")).scalar())
 
     def set_background_paused(self, tx, paused):
+        if not paused and self.background_paused(tx):
+            tx.connection.exec_driver_sql("INSERT OR REPLACE INTO app_state VALUES('tag-scan-active-since',?)", (now(),))
         paused_permit.clear(tx)
         if paused:
             tx.connection.execute(text("INSERT OR IGNORE INTO app_state(name,value) VALUES('background-paused','1')"))
@@ -735,11 +751,34 @@ class SQLJobs:
 
     def recover_claims(self, tx, *, only=None):
         scope = "" if only is None else " AND job_id IN (SELECT value FROM json_each(:only))"
+        params = {"max": self.max_attempts, "clock": time.time(), "t": now(),
+                  "epoch": self.store.epoch(tx), "only": json.dumps(only)}
+        lost = tx.connection.execute(text("""
+            SELECT job_id,cancel_requested,attempts,boot_epoch,checkpoint_json FROM jobs
+            WHERE kind='people.scan' AND state='RUNNING'
+              AND (lease_until<:clock OR boot_epoch IS NOT :epoch)""" + scope), params).all()
+        for jid, cancelled, attempts, epoch, raw in lost:
+            reason = "SERVICE_RESTART" if epoch != params["epoch"] else "LEASE_EXPIRED"
+            if cancelled:
+                reason = "TASK_CANCELLED"
+            cp = json.loads(raw or "{}")
+            cp.update(last_interruption=reason, interrupted_stage=cp.get("stage", "PEOPLE_SELECT"))
+            state = "CANCELLED" if cancelled else "FAILED" if attempts >= self.max_attempts else "QUEUED"
+            error = None
+            if state != "QUEUED":
+                error = json.dumps(dict(code="TASK_CANCELLED" if cancelled else reason,
+                                        message="已取消人物扫描" if cancelled else "人物扫描连续中断，已保留检测回执",
+                                        stage=cp["interrupted_stage"]))
+            tx.connection.exec_driver_sql(
+                "UPDATE jobs SET checkpoint_json=?,error_json=? WHERE job_id=?", (json.dumps(cp), error, jid)
+            )
+            self.store.audit(tx, "worker.state", jid, dict(kind="people.scan", state=state,
+                             code="TASK_CANCELLED" if cancelled else reason, stage=cp["interrupted_stage"]))
         tx.connection.execute(
             text("""UPDATE jobs SET state=CASE WHEN cancel_requested=1 THEN 'CANCELLED'
             WHEN attempts>=:max THEN 'FAILED' ELSE 'QUEUED' END,lease_token=NULL,updated_at=:t
             WHERE state='RUNNING' AND (lease_until<:clock OR boot_epoch IS NOT :epoch)""" + scope),
-            {"max": self.max_attempts, "clock": time.time(), "t": now(), "epoch": self.store.epoch(tx), "only":json.dumps(only)},
+            params,
         )
 
     def claim(self, owner, *, prefer_gpu_pair=False, people_job=None, selective=False):
@@ -876,13 +915,19 @@ class SQLJobs:
     def checkpoint(self, tx, identity, token, data):
         self.cancellation_requested(tx, identity, token)
         tx.connection.execute(
-            text("UPDATE jobs SET checkpoint_json=:p,updated_at=:t WHERE job_id=:id"),
-            {"p": json.dumps(data), "t": now(), "id": identity},
+            text("""UPDATE jobs SET checkpoint_json=:p,updated_at=:t,
+                attempts=CASE WHEN kind='people.scan' AND attempts>1 AND :completed >
+                    max(coalesce(json_extract(checkpoint_json,'$.previous_scanned'),0),
+                        coalesce(json_extract(checkpoint_json,'$.scanned'),0))
+                    THEN 1 ELSE attempts END WHERE job_id=:id"""),
+            {"p": json.dumps(data), "t": now(), "id": identity, "completed": data.get("scanned", 0)},
         )
 
     def finish(self, tx, identity, token, state, error=None):
         job = self.get(tx, identity)
         self._validate_lease(tx,job,token,release=(state=="CANCELLED" and job["cancel_requested"]))
+        if job["kind"] == "people.scan" and state == "CANCELLED":
+            self._record_people_cancellation(tx, job)
         tx.connection.execute(
             text("UPDATE jobs SET state=:s,error_json=:e,lease_token=NULL,updated_at=:t WHERE job_id=:id"),
             {"s": state, "e": json.dumps(error) if error else None, "t": now(), "id": identity},

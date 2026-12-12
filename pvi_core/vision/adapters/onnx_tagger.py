@@ -3,13 +3,14 @@
 import hashlib
 from importlib.metadata import version
 from pathlib import Path
+from time import perf_counter
 
 from PIL import Image, ImageOps
 
 from pvi_core.assets.raster import model_source
 from pvi_core.kernel.tag_types import checksum, require
 from pvi_core.kernel.types import PVIError
-from pvi_core.vision.wd_execution import CPU, CUDA, CUDA_OPTIONS, build_wd_recipe
+from pvi_core.vision.wd_execution import CPU, CUDA, CUDA_OPTIONS, build_wd_recipe, input_runtime_versions
 
 
 def preprocess_image(raw, p):
@@ -60,7 +61,7 @@ class OnnxTagger:
         require(
             all(
                 (ort.__version__ if k == "onnxruntime" and execution_recipe else version(k)) == v
-                for k, v in manifest["runtime_versions"].items()
+                for k, v in input_runtime_versions(manifest).items()
             ),
             "MODEL_RUNTIME_MISMATCH",
         )
@@ -147,6 +148,7 @@ class OnnxTagger:
         return scores
 
     def predict_with_evidence(self, raw):
+        started = perf_counter()
         evidence = None
         if self.input_cache is None:
             array = preprocess_image(raw, self.m["preprocess"])
@@ -154,6 +156,7 @@ class OnnxTagger:
             array, evidence = self.input_cache.get_or_prepare(
                 raw, self.m, lambda: preprocess_image(raw, self.m["preprocess"])
             )
+        prepared = perf_counter()
         if self.placement == "CPU_ONLY":
             try:
                 out = self.session.run(None, {self.input: array})[0]
@@ -169,6 +172,8 @@ class OnnxTagger:
                 translate_cuda_error(exc)
                 raise
         require(out.shape == (1, self.m["output_dimension"]), "PREDICTION_OUTPUT_INVALID")
+        self.last_stage_ms = {"decode_prepare_ms": (prepared - started) * 1000,
+                              "model_inference_ms": (perf_counter() - prepared) * 1000}
         return [float(v) for v in out[0]], evidence
 
     def close(self):

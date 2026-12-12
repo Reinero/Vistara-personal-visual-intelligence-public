@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 from pvi_core.kernel.navigation import film_neighbors, film_window
 from pvi_core.kernel.types import PVIError
-from pvi_core.people.distances import load_square
+from pvi_core.people.distances import graph_metadata, load_square
 
 VISIBLE_FILE_ROWS = """FROM asset_files f JOIN libraries l USING(library_id)
  LEFT JOIN asset_visibility v ON v.asset_id=f.asset_id
@@ -238,18 +238,44 @@ class Catalog:
                  "FROM people_faces p JOIN assets a ON a.asset_id=p.asset_id ORDER BY p.position")
         ).all()
         self.ids = [r.id for r in records]
-        if not membership_only:
+        self.graph = graph_metadata(tx)
+        self.features = None
+        if self.graph:
+            if self.graph["count"] != len(records) or len(self.density) != len(records):
+                raise PVIError("PEOPLE_INDEX_INVALID", "人物分组与观测数不一致", 409)
+            self.tx = tx
+        elif not membership_only:
             self.dist = load_square(tx, len(self.ids))
-        self.pos = {r.id: r.position for r in records}
+        self.pos = {r.id: i for i, r in enumerate(records)}
         self.assets = {r.id: r.asset_id for r in records if r.eligible}
         self.formats = {r.id: r.format for r in records if r.eligible}
         self.rev, self.state, self.previous = current(tx)
         self.version = version_stamp(tx, self.index_rev, self.rev)
 
     def distance(self, a, b):
+        if self.graph:
+            if a == b:
+                return 0.0
+            vectors = self.units()
+            similarity = float(vectors[self.pos[a]] @ vectors[self.pos[b]])
+            return max(0., min(1., (29.18642234802246 - 29.186418533325195 * similarity) / 58.37284469604492))
         return self.dist[self.pos[a] * len(self.ids) + self.pos[b]]
 
+    def units(self):
+        if self.features is None:
+            import numpy as np
+
+            from pvi_core.people.ann import _units
+
+            rows = self.tx.connection.exec_driver_sql("SELECT feature FROM people_faces ORDER BY position")
+            self.features = _units(np, (row[0] for row in rows))
+        return self.features
+
     def rep(self, items):
+        if self.graph and len(items) > 1:
+            vectors = self.units()[[self.pos[item] for item in items]]
+            scores = vectors @ vectors.sum(axis=0)
+            return min(zip(-scores, items))[1]
         return min(items, key=lambda a: (sum(self.distance(a, b) for b in items), a))
 
     def groups(self, mode, *, portraits=True):
@@ -337,6 +363,7 @@ class Catalog:
         assigned = {i for g in groups if g["saved"] for i in g["items"]}
         return dict(
             version=self.version,
+            **({"max_complete_distance": 0.06254200637340546 * 1.15} if self.graph else {}),
             faces=[dict(id=i, asset=a, format=self.formats.get(i, "")) for i, a in self.assets.items()],
             groups=groups,
             step=step,

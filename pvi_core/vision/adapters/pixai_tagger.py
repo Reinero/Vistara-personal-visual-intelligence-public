@@ -5,6 +5,7 @@ import logging
 import traceback
 from importlib.metadata import version
 from pathlib import Path
+from time import perf_counter
 
 from PIL import Image, ImageOps
 
@@ -143,6 +144,7 @@ class PixaiTagger:
 
         tensor = output = array = None
         try:
+            started = perf_counter()
             evidence = None
             if self.input_cache is None:
                 tensor = preprocess_image(raw, self.m["preprocess"]["size"])
@@ -153,6 +155,7 @@ class PixaiTagger:
                     lambda: preprocess_image(raw, self.m["preprocess"]["size"]).numpy(),
                 )
                 tensor = torch.from_numpy(array)
+            prepared = perf_counter()
             tensor = tensor.to(device=self.device, dtype=self.dtype)
             with torch.inference_mode():
                 output = self.model(tensor)
@@ -161,7 +164,10 @@ class PixaiTagger:
                 "PREDICTION_OUTPUT_INVALID",
             )
             # No sigmoid or threshold here: vision.prepare_output owns the one-time conversion.
-            return output[0].float().cpu().tolist(), evidence
+            scores = output[0].float().cpu().tolist()
+            self.last_stage_ms = {"decode_prepare_ms": (prepared - started) * 1000,
+                                  "model_inference_ms": (perf_counter() - prepared) * 1000}
+            return scores, evidence
         except torch.cuda.OutOfMemoryError as exc:
             traceback.clear_frames(exc.__traceback__)
             raise PVIError("PREDICTOR_RESOURCE_EXHAUSTED", "PixAI显存不足，未保存部分输出", 503) from exc

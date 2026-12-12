@@ -18,7 +18,6 @@ from pvi_core.kernel.navigation import film_neighbors, film_window
 from pvi_core.kernel.types import PVIError
 from pvi_core.people.ann import ELIGIBLE, PeopleCandidates, parse_pointer
 from pvi_core.people.catalog import (
-    version_stamp,
     VISIBLE,
     VISIBLE_FILE_ROWS,
     Catalog,
@@ -29,9 +28,10 @@ from pvi_core.people.catalog import (
     gallery_revision,
     restrict_state,
     save_edit,
+    version_stamp,
     visible_face_edit,
 )
-from pvi_core.people.distances import layout, observation_layout
+from pvi_core.people.distances import graph_metadata, layout, observation_layout
 from pvi_core.people.exact_portraits import ExactGroupPortraits
 from pvi_core.platform.config import StrictModel
 from services.worker.people_scan import runtime
@@ -89,7 +89,7 @@ def indexed_page_context(tx):
         return False, None
     observed, count = observation_layout(sql.connection.driver_connection)
     revision = sql.execute(text("SELECT revision FROM people_index")).scalar_one()
-    if layout(tx)[2] == observed == count:
+    if layout(tx)[2] == observed == count or graph_metadata(tx):
         return True, None
     try:
         generation = parse_pointer(raw)["generation"]

@@ -29,7 +29,7 @@ try {
         else { [IO.Directory]::Move($previous, $published) }
     }
     if ($Install -or !(Test-Path -LiteralPath 'node_modules')) {
-        & npm.cmd ci --no-audit --no-fund
+        & npm.cmd ci --ignore-scripts --no-audit --no-fund
         if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
     }
     Remove-BuildDirectory $client 'public'

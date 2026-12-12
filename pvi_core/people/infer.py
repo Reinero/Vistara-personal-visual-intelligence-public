@@ -10,8 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from io import BytesIO
 from itertools import islice
-from threading import Lock
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -20,6 +20,7 @@ from pvi_core.assets.external_decode_cache import model_decode_cache
 from pvi_core.assets.raster import INLINE_SOURCE_BYTES, MODEL_EDGE, DiskRaster, model_source
 from pvi_core.assets.source_io import stream_verified_source
 
+from . import receipts
 from .capacity import check_staging
 from .ccip import detector_input, session
 from .detection_device import DetectionModels
@@ -134,14 +135,25 @@ def detect_faces(folder):
     faces = []
     hashes = config.get("source_hashes", {})
     sources = config.get("sources")
+    cache = config.get("receipt_root")
+    version = receipts.recipe(WEIGHTS)
     disk_slot = Lock()
     if sources is not None:
         (folder / "model-input.tmp").unlink(missing_ok=True)
 
     # Keep at most two decoded sources in flight; commit vectors in frozen asset order.
     def process(asset):
+        if cache:
+            source = sources[asset]
+            dimensions = source["width"], source["height"]
+            cached = receipts.restore(cache, version, asset, hashes[asset], dimensions, folder)
+            if cached is not None:
+                # Reject a path replaced outside the catalogue, including zero-face hits.
+                stream_verified_source(Path(source["normalized_path"]), Path(source["root"]),
+                                       source["size"], expected=hashes[asset])
+                return *cached, True, source["size"], False, 0, False
         receipt = folder / (asset + ".detection")
-        if receipt.is_file():
+        if not cache and receipt.is_file():
             try:
                 saved = json.loads(receipt.read_bytes())
                 items = saved["faces"]
@@ -180,10 +192,15 @@ def detect_faces(folder):
                     model_input, read_bytes, staged, disk_bytes
                 ):
                     (items, data), gpu = infer_input(model_input)
-        tmp = receipt.with_suffix(".detecting")
-        tmp.write_text(json.dumps({"digest": hashes.get(asset), "faces":items, "vector_hash":hashlib.sha256(data).hexdigest(),
-                                   "vectors":base64.b64encode(data).decode("ascii")}))
-        tmp.replace(receipt)
+        record = {"digest": hashes.get(asset), "faces":items, "vector_hash":hashlib.sha256(data).hexdigest(),
+                  "vectors":base64.b64encode(data).decode("ascii")}
+        if cache:
+            crops = [(folder / (face["id"] + ".jpg")).read_bytes() for face in items]
+            receipts.save(cache, version, asset, record, crops, dimensions)
+        else:
+            tmp = receipt.with_suffix(".detecting")
+            tmp.write_text(json.dumps(record))
+            tmp.replace(receipt)
         if staged:
             (folder / asset).unlink(missing_ok=True)
             (folder / (asset + ".source")).unlink(missing_ok=True)
@@ -306,4 +323,14 @@ def cluster(folder):
 
 
 if __name__ == "__main__":
-    {"detect": detect_faces, "cluster": cluster}[sys.argv[2]](Path(sys.argv[1]))
+    from .bounded_cluster import cluster as bounded_cluster
+    folder, phase = Path(sys.argv[1]), sys.argv[2]
+    try:
+        {"detect": detect_faces, "cluster": cluster, "bounded": bounded_cluster}[phase](folder)
+    except Exception as error:
+        (folder / "failure.json").write_text(json.dumps({
+            "phase": phase, "exception": type(error).__name__,
+            "code": getattr(error, "code", "PEOPLE_CAPACITY_EXCEEDED" if isinstance(error, MemoryError)
+                            else "PEOPLE_MODEL_FAILED" if phase == "detect" else "PEOPLE_CLUSTER_FAILED"),
+        }), encoding="utf8")
+        raise

@@ -8,6 +8,7 @@ import logging
 import os
 import secrets
 import time
+from collections import Counter
 from traceback import extract_tb
 
 from sqlalchemy import text
@@ -16,12 +17,27 @@ from pvi_core.assets.raster import verified_prediction_digest
 from pvi_core.kernel.execution_recipes import CPU_FALLBACK_MAX_IMAGES, FALLBACK_ERRORS, validate_device_state
 from pvi_core.kernel.tag_types import canonical, checked, checksum, require
 from pvi_core.kernel.types import PVIError, now, uid
+from pvi_core.workflows.cancelled_tag_runs import RECOVERY_KEY
 from pvi_core.workflows.tag_publication_pending import record_pending
 
 PREDICT = "workflows.tags.predict"
 IMPORT = "workflows.tags.legacy_import"
 BUILD = "tagging-a-v1"
 COLLECTION_RESET_PREFIX = "tag-cleanup:"
+
+
+def active_prediction_assets(tx, profile_id, selected, exclude_run=None):
+    """Check overlapping assets without fetching completed manifests or job checkpoints."""
+    active = set()
+    for run_id, raw, digest in tx.connection.exec_driver_sql(
+        """SELECT r.run_id,r.manifest_json,r.checksum
+           FROM jobs j CROSS JOIN tag_prediction_runs r USING(job_id)
+           WHERE j.state IN ('QUEUED','RUNNING') AND r.profile_id=?""",
+        (profile_id,),
+    ):
+        if run_id != exclude_run:
+            active.update(a["asset_id"] for a in checked(raw, digest)["assets"] if a["asset_id"] in selected)
+    return active
 
 
 class PredictionYielded(Exception):
@@ -64,7 +80,25 @@ class TaggingWorkflows:
                 validate_device_state(frozen, state)
                 recipe = self.vision.execution_recipe(tx, state["active_recipe_id"], frozen["fingerprint"])
                 wd_overlay = recipe["runtime_parameters"]["ort_distribution"] == "onnxruntime-gpu"
-        if self.model_processes.run(manifest, job, stopping, wd_overlay=wd_overlay):
+        from pvi_core.vision.model_process import transient_model_error
+
+        try:
+            exited = self.model_processes.run(manifest, job, stopping, wd_overlay=wd_overlay)
+        except PVIError as exc:
+            with self.store.write() as tx:
+                current = self.jobs.guard(tx, job["job_id"], job["lease_token"])
+                cp = current["checkpoint"]
+                if current["cancel_requested"] or stopping.is_set():
+                    self.jobs.yield_claim(tx, job["job_id"], job["lease_token"])
+                    return
+                if transient_model_error(exc) and not cp.get("process_retry"):
+                    self.jobs.checkpoint(tx, job["job_id"], job["lease_token"], cp | {
+                        "process_retry": 1, "process_retry_reason": exc.details.get("reason_code", exc.code),
+                    })
+                    self.jobs.yield_claim(tx, job["job_id"], job["lease_token"])
+                    return
+            raise
+        if exited:
             try:
                 with self.store.read() as tx:
                     self.jobs.guard(tx, job["job_id"], job["lease_token"])
@@ -107,7 +141,22 @@ class TaggingWorkflows:
         if self.runtime_check:
             self.runtime_check(manifest)
         if stopping is not None and self.model_processes is not None:
-            return self.model_processes.plan(manifest, stopping=stopping)
+            from pvi_core.vision.model_process import ModelProcesses, transient_model_error
+
+            started = time.perf_counter()
+            for attempt in (1, 2):
+                try:
+                    ModelProcesses.guard_plan_stop(stopping)
+                    decision = self.model_processes.plan(manifest, stopping=stopping)
+                    return decision | {"probe_attempts": attempt, "probe_ms": round(
+                        (time.perf_counter() - started) * 1000, 2
+                    )}
+                except PVIError as exc:
+                    if attempt == 2 or not transient_model_error(exc):
+                        raise PVIError(exc.code, exc.message, exc.status, **(exc.details | {
+                            "probe_attempts": attempt, "probe_ms": round((time.perf_counter() - started) * 1000, 2),
+                        })) from exc
+                    stopping.wait(0.25)
         return self.device_check(manifest) if self.device_check else None
 
     def preview(self, data):
@@ -209,7 +258,9 @@ class TaggingWorkflows:
         frozen = self.selection(data["selection_id"])
         return self.queue_frozen_selection(tx, kind, data, frozen)
 
-    def queue_frozen_selection(self, tx, kind, data, frozen, publication_context=None, source_group=False):
+    def queue_frozen_selection(
+        self, tx, kind, data, frozen, publication_context=None, source_group=False, *, admission=None
+    ):
         self.available(kind == PREDICT)
         require(frozen["catalog_revision"] == self.store.revision(tx), "SELECTION_STALE")
         require(frozen["purpose"] == ("PREDICT" if kind == PREDICT else "IMPORT"), "SELECTION_STALE")
@@ -226,7 +277,11 @@ class TaggingWorkflows:
                 "SOURCE_SCOPE_UNAVAILABLE",
             )
             manifest = self.vision.manifest(tx, profile["fingerprint"])
-            device_plan = self.check_admission(manifest)
+            if admission is None:
+                device_plan = self.check_admission(manifest)
+            else:
+                require(admission[0] == profile["fingerprint"], "SOURCE_CONTEXT_STALE")
+                device_plan = admission[1]
             # Runtime hashes are also checked by the worker before use; queueing never runs a model.
             fingerprint = profile["fingerprint"]
         else:
@@ -408,14 +463,9 @@ class TaggingWorkflows:
 
     def check_overlap(self, tx, inputs, exclude_run=None):
         selected = {a["asset_id"] for a in inputs["assets"]}
-        for other in self.vision.run_records(tx):
-            if (
-                other["run_id"] != exclude_run
-                and other["profile_id"] == inputs["profile_id"]
-                and self.jobs.get(tx, other["job_id"])["state"] in {"QUEUED", "RUNNING"}
-            ):
-                prior = checked(other["manifest_json"], other["checksum"])
-                require(not selected.intersection(a["asset_id"] for a in prior["assets"]), "PREDICTION_BUSY")
+        require(
+            not active_prediction_assets(tx, inputs["profile_id"], selected, exclude_run), "PREDICTION_BUSY"
+        )
 
     def retry(self, tx, job, allow_scope=False):
         kind = job["kind"]
@@ -428,6 +478,11 @@ class TaggingWorkflows:
         require(frozen_input["build_id"] == BUILD, "HANDLER_UNAVAILABLE")
         require(job["state"] in {"FAILED", "PARTIAL", "CANCELLED"}, "JOB_NOT_RETRYABLE")
         if kind == PREDICT:
+            prefix = f"{RECOVERY_KEY}{row['run_id']}"
+            require(not tx.connection.exec_driver_sql(
+                "SELECT 1 FROM app_state WHERE name>=? AND name<? LIMIT 1",
+                (prefix + ":", prefix + ";"),
+            ).first(), "JOB_SUPERSEDED")
             self.check_overlap(tx, checked(row["manifest_json"], row["checksum"]), row["run_id"])
         if kind == PREDICT:
             p = self.taxonomy.profile(tx, row["profile_id"])
@@ -532,6 +587,7 @@ class TaggingWorkflows:
         recipe_id = None
         recipe = None
         success = 0
+        timings = Counter(job["checkpoint"].get("attempt_timings", {}))
 
         def infer(asset, raw):
             nonlocal predictor, recipe, recipe_id
@@ -548,10 +604,15 @@ class TaggingWorkflows:
                 if budget is not None:
                     budget.check(loading=loaded)
                 if predictor is None:
-                    if self.runtime_check:
-                        self.runtime_check(m)
-                    self.vision.verify(m)
-                    predictor = self.factory(m, execution_recipe=recipe) if execution else self.factory(m)
+                    started_loading = time.perf_counter()
+                    timings["model_loads"] += 1
+                    try:
+                        if self.runtime_check:
+                            self.runtime_check(m)
+                        self.vision.verify(m)
+                        predictor = self.factory(m, execution_recipe=recipe) if execution else self.factory(m)
+                    finally:
+                        timings["model_load_ms"] += (time.perf_counter() - started_loading) * 1000
                 if execution or guarded_assets:
                     with self.store.read() as tx:
                         guard(tx)
@@ -560,10 +621,14 @@ class TaggingWorkflows:
                 stage = "INFERENCE"
                 if budget is not None and loaded:
                     budget.check(loading=False, refresh=True)
+                started_prediction = time.perf_counter()
                 if hasattr(predictor, "predict_with_evidence"):
                     scores, evidence = predictor.predict_with_evidence(raw)
                 else:
                     scores, evidence = predictor.predict(raw), None
+                timings["predict_ms"] += (time.perf_counter() - started_prediction) * 1000
+                timings["inferred"] += 1
+                timings.update(getattr(predictor, "last_stage_ms", {}))
             except PVIError as exc:
                 if not (
                     execution
@@ -765,10 +830,12 @@ class TaggingWorkflows:
                             self.assets.prediction_source(aid, library_id=manual["library_id"])
                             if manual else self.assets.prediction_source(aid)
                         )
+                        started_input = time.perf_counter()
                         with (
                             source as raw,
                             verified_prediction_digest(raw, asset["sha256"]),
                         ):
+                            timings["input_ms"] += (time.perf_counter() - started_input) * 1000
                             if cached:
                                 with self.store.read() as tx:
                                     self.vision.validated_output(tx, cached, asset, frozen["fingerprint"])
@@ -779,9 +846,11 @@ class TaggingWorkflows:
                         payload, tags = self.assets.legacy_metadata(
                             aid, frozen["formats"], frozen["library_ids"]
                         )
+                    started_commit = time.perf_counter()
                     with self.store.write() as tx:
                         guard(tx)
-                        require(catalog == self.store.revision(tx), "PREDICTION_INPUT_CHANGED")
+                        if not manual or "catalog_scope" not in manual:
+                            require(catalog == self.store.revision(tx), "PREDICTION_INPUT_CHANGED")
                         if guarded_assets:
                             self.scope_asset_guard(tx, frozen, asset)
                         if m:
@@ -797,10 +866,12 @@ class TaggingWorkflows:
                         else:
                             self.taxonomy.import_tags(tx, asset, payload, tags)
                         self.jobs.item(tx, jid, token, aid, "SUCCEEDED", asset_id=aid)
+                    timings["commit_ms"] += (time.perf_counter() - started_commit) * 1000
                     success += 1
                     changes_since_publish += 1
                     if m and cached:
                         reused += 1
+                        timings["reused"] += 1
                 except PredictionYielded:
                     raise
                 except Exception as e:
@@ -812,6 +883,10 @@ class TaggingWorkflows:
                         "MANUAL_REPLAN_REQUIRED",
                         "MODEL_GPU_PRESSURE",
                         "MODEL_EXECUTION_STATE_INVALID",
+                        "PREDICTOR_UNAVAILABLE",
+                        "MODEL_MANIFEST_CHANGED",
+                        "MODEL_MANIFEST_INVALID",
+                        "MODEL_RUNTIME_MISMATCH",
                     }:
                         raise
                     if (isinstance(e, PVIError) and e.code == "PREDICTOR_RESOURCE_EXHAUSTED"
@@ -869,6 +944,9 @@ class TaggingWorkflows:
                     "stage": "PREDICT" if m else "IMPORT",
                     "search_updated": published,
                     "defer_interim_publication": defer_interim,
+                    **({"attempt_timings": {k: round(v, 2) for k, v in timings.items()},
+                        "process_retry": job["checkpoint"].get("process_retry", 0),
+                        "process_retry_reason": job["checkpoint"].get("process_retry_reason")} if m else {}),
                     **({"legacy_automatic_continued": True} if legacy_automatic else {}),
                 }
                 with self.store.write() as tx:
@@ -916,6 +994,9 @@ class TaggingWorkflows:
                         "total": len(frozen["assets"]),
                         "stage": "PUBLISH",
                         "search_updated": published,
+                        **({"attempt_timings": {key: round(value, 2) for key, value in timings.items()},
+                            "process_retry": job["checkpoint"].get("process_retry", 0),
+                            "process_retry_reason": job["checkpoint"].get("process_retry_reason")} if m else {}),
                         **({"publication_target_revision": self.store.revision(tx, "prediction")} if automatic else {}),
                         **({"legacy_automatic_continued": True} if legacy_automatic else {}),
                     },
@@ -935,6 +1016,11 @@ class TaggingWorkflows:
             if e.code == "LEASE_LOST":
                 raise
             with self.store.write() as tx:
+                if timings:
+                    progress = self.jobs.guard(tx, jid, token)["checkpoint"]
+                    self.jobs.checkpoint(tx, jid, token, progress | {
+                        "attempt_timings": {key: round(value, 2) for key, value in timings.items()},
+                    })
                 if e.code == "TASK_CANCELLED" and stopping.is_set() and (job.get("parallel_people") or job.get("resume_on_stop")):
                     self.jobs.yield_claim(tx, jid, token)
                     return

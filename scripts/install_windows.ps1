@@ -119,6 +119,8 @@ function Install-People($uv) {
     $target = Join-Path $root 'people/runtime.json'
     if ($env:PVI_PEOPLE_CONFIG) { $target = $env:PVI_PEOPLE_CONFIG }
     if ((Test-Path -LiteralPath $target) -and !(Test-ManagedConfig $target)) {
+        $runtime = Get-Content -LiteralPath $target -Raw -Encoding UTF8 | ConvertFrom-Json
+        Invoke-Checked $runtime.python @('-c', 'from sklearn.cluster._hdbscan.hdbscan import make_single_linkage, tree_to_labels, MST_edge_dtype; import threadpoolctl, onnxruntime')
         Write-Host 'Using the existing people configuration.'
         return
     }
@@ -162,7 +164,7 @@ function Install-People($uv) {
         Invoke-Checked $uv (@('pip', 'install', '--python', $peoplePython, 'onnxruntime==1.32.0') + $deps)
     }
     Write-SetupEvent stage "校验人物运行环境"
-    Invoke-Checked $peoplePython @('-c', 'import onnxruntime, scipy, sklearn')
+    Invoke-Checked $peoplePython @('-c', 'import onnxruntime, scipy, sklearn, threadpoolctl; from sklearn.cluster._hdbscan.hdbscan import make_single_linkage, tree_to_labels, MST_edge_dtype')
     Invoke-Checked $peoplePython @('-m', 'pvi_core.people.configure', '--weights', $weights, '--face', $face)
     Save-ManagedConfigHash $target
 }
@@ -185,10 +187,11 @@ try {
         Write-Host 'Installing the PVI Python runtime...'
         Invoke-Checked $uv @('python', 'install', $pythonVersion, '--no-bin', '--no-registry')
         Invoke-Checked $uv @('sync', '--locked', '--python', $pythonVersion, '--managed-python',
-            '--no-dev', '--extra', 'tagger', '--extra', 'agent', '--inexact')
+            '--no-dev', '--extra', 'tagger', '--extra', 'agent', '--extra', 'people-ann', '--inexact')
         $python = Join-Path $environment 'Scripts/python.exe'
         Write-SetupEvent stage "校验 Python 运行环境"
         Confirm-OnnxRuntime $python
+        Invoke-Checked $python @('-c', 'import faiss,numpy as np; a=np.eye(2,dtype=np.float32); i=faiss.IndexFlatIP(2); i.add(a); assert i.search(a,1)[1].ravel().tolist()==[0,1]')
         Write-SetupEvent stage "准备标签模型"
         Install-Tagger $python
         Write-SetupEvent stage "准备人物模型"

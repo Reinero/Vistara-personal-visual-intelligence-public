@@ -1447,6 +1447,7 @@ def inspect_backup(source: Path):
         "0044_digikam_ratings",
         "0045_digikam_comments",
         "0046_people_distance_rows",
+        "0047_prediction_run_lookup",
     }:
         raise PVIError("BACKUP_INCOMPATIBLE", "Unsupported backup schema", 409)
     _verify_backup_files(source, manifest["files"], manifest["format_version"])

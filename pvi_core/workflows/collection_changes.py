@@ -237,5 +237,5 @@ def mark_missing(assets, store, tx, library, root, relative_names):
                     "DELETE FROM digikam_catalog_files WHERE library_id=:lib AND path=:path"
                 ), {"lib": library, "path": path_key(path)})
     if count:
-        store.bump(tx, "catalog")
+        store.bump(tx, "catalog", file_library=library)
     return count

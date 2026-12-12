@@ -17,7 +17,7 @@ from pvi_core.taxonomy.multi_source_query import prepare
 from pvi_core.workflows.browse_tag_index import browse_tag_index
 from pvi_core.workflows.catalog_query import CatalogQuery
 from pvi_core.workflows.catalog_query_types import CatalogRequest
-from services.api.home_read_view import HomeReadViews
+from services.api.home_read_view import HomeReadViews, HomeViewChanged
 
 
 class OrganizationWrite(StrictModel):
@@ -98,27 +98,37 @@ def register_local_browse(app, c, mutate):
         require(not body.cursor and not body.filters.people_group, "HOME_VIEW_QUERY_INVALID", status=422)
         libraries = body.filters.library_ids
         library = str(libraries[0]) if len(libraries) == 1 else None
-        with home.open(view, bootstrap=bootstrap and not body.page_offset, library=library) as (tx, snapshot):
-            query = body.model_dump(mode="json")
-            result = combined.execute(tx, query, explanations=explanations)
-            if resume:
-                asset_id = str(resume)
-                found = any(item["asset_id"] == asset_id for item in result["items"])
-                if not found:
-                    try:
-                        anchor = combined.execute(
-                            tx, query, explanations=False,
-                            navigation={"current_asset_id": asset_id, "action": "OPEN", "filmstrip": True},
-                        )
-                    except PVIError as exc:
-                        if exc.code != "NAVIGATION_CURRENT_UNAVAILABLE":
-                            raise
-                    else:
-                        position = anchor["position"]
-                        offset = min(MAX_CATALOG_OFFSET, position // body.limit * body.limit)
-                        result = combined.execute(tx, query | {"page_offset": offset}, explanations=explanations)
-                        found = any(item["asset_id"] == asset_id for item in result["items"])
-                result["resume_found"] = found
+
+        def read_page():
+            with home.open(view, bootstrap=bootstrap and not body.page_offset, library=library) as (tx, snapshot):
+                query = body.model_dump(mode="json")
+                result = combined.execute(tx, query, explanations=explanations)
+                if resume:
+                    asset_id = str(resume)
+                    found = any(item["asset_id"] == asset_id for item in result["items"])
+                    if not found:
+                        try:
+                            anchor = combined.execute(
+                                tx, query, explanations=False,
+                                navigation={"current_asset_id": asset_id, "action": "OPEN", "filmstrip": True},
+                            )
+                        except PVIError as exc:
+                            if exc.code != "NAVIGATION_CURRENT_UNAVAILABLE":
+                                raise
+                        else:
+                            position = anchor["position"]
+                            offset = min(MAX_CATALOG_OFFSET, position // body.limit * body.limit)
+                            result = combined.execute(tx, query | {"page_offset": offset}, explanations=explanations)
+                            found = any(item["asset_id"] == asset_id for item in result["items"])
+                    result["resume_found"] = found
+            return result, snapshot
+
+        try:
+            result, snapshot = read_page()
+        except HomeViewChanged as exc:
+            if view or body.page_offset or resume or not exc.retry_first_page:
+                raise
+            result, snapshot = read_page()
         if result["canonical_text"]:
             c.evaluation_workflows.record_development_searches([body.filter_query, result["canonical_text"]])
         return dict(result, home_view=snapshot)

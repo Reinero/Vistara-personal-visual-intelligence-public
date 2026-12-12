@@ -31,8 +31,10 @@ from pvi_core.taxonomy.source_publication import SourcePublications
 from pvi_core.taxonomy.tag_index_storage import ROOT as POSTINGS_ROOT
 from pvi_core.taxonomy.tag_index_storage import write_postings
 from pvi_core.workflows.browse_tag_masks import PublishedMasks
+from pvi_core.workflows.source_delta import SourceDelta, recipe_digest
 from pvi_core.workflows.tag_publication_pending import PURPOSE as AUTO_PUBLICATION
-from pvi_core.workflows.tag_publication_pending import acknowledge
+from pvi_core.workflows.tag_publication_pending import acknowledge, authorized_sources
+from pvi_core.workflows.tag_publication_scope import MAX_FROZEN_ASSETS, bounded_publication_assets
 from pvi_core.workflows.tagging import PREDICT
 
 KIND = "workflows.tags.source_set_build"
@@ -141,7 +143,7 @@ class SourceSetWorkflows:
         }
 
     def freeze(self, tx, sid, activate=False, required=None, confirm_partial=True, deactivate=False,
-               *, omit_unprocessed=False):
+               *, omit_unprocessed=False, automatic=False, publication_runs=None):
         self.tags.available()
         pointer = self.tags.sources.pointer(tx)
         definition = self.tags.sources.definition(tx, sid) if sid else None
@@ -150,8 +152,6 @@ class SourceSetWorkflows:
                 self.create(tx, definition, False)["source_set_id"] == sid, "SOURCE_SET_INVALID", status=503
             )
         members = definition["members"] if definition else []
-        from pvi_core.workflows.tag_publication_scope import bounded_publication_assets
-
         catalog = self.assets.tag_snapshot(tx)
         sources = []
         for m in members:
@@ -169,6 +169,11 @@ class SourceSetWorkflows:
                     assignments=assignments,
                 )
             )
+        if automatic:
+            sources = authorized_sources(self, tx, dict(
+                expected_projection_id=pointer["projection_id"], sources=sources,
+                source_set_id=sid, activation_revision=pointer["activation_revision"],
+            ), publication_runs)
         corrections = self.g.history(tx, all_scopes=True)
         assets = bounded_publication_assets(
             catalog, required or (), corrections, sources, max_material=SOURCE_PUBLICATION_ASSETS,
@@ -367,6 +372,8 @@ class SourceSetWorkflows:
         )
 
     def queue(self, tx, frozen, *, purpose=None):
+        if purpose == AUTO_PUBLICATION:
+            frozen = frozen | {"sources": authorized_sources(self, tx, frozen)}
         return self._queue(tx, frozen["source_set_id"], prepare_input(self.vision.root, frozen), purpose=purpose)
 
     def _queue(self, tx, source_set_id, prepared, *, purpose=None, review_token=None):
@@ -408,9 +415,10 @@ class SourceSetWorkflows:
             revisions = self._assignment_revisions(tx, frozen)
         return frozen, prepare_input(self.vision.root, frozen), revisions
 
-    def prepare_rebuild(self, *, omit_unprocessed=False):
+    def prepare_rebuild(self, *, omit_unprocessed=False, automatic=False):
         with self.store.read() as tx:
-            frozen = self.freeze(tx, self.tags.sources.pointer(tx)["source_set_id"], omit_unprocessed=omit_unprocessed)
+            frozen = self.freeze(tx, self.tags.sources.pointer(tx)["source_set_id"],
+                                 omit_unprocessed=omit_unprocessed, automatic=automatic)
             revisions = self._assignment_revisions(tx, frozen)
         return frozen, prepare_input(self.vision.root, frozen), revisions
 
@@ -467,7 +475,10 @@ class SourceSetWorkflows:
         return bool(h and h["format_version"] == 3)
 
     def rebuild(self, tx, *, purpose=None):
-        return self.queue(tx, self.freeze(tx, self.tags.sources.pointer(tx)["source_set_id"]), purpose=purpose)
+        # A maintenance refresh (e.g. cleanup) is not approval for unrelated predictions.
+        pointer = self.tags.sources.pointer(tx)
+        frozen = self.freeze(tx, pointer["source_set_id"], automatic=bool(pointer["source_set_id"]))
+        return self.queue(tx, frozen, purpose=purpose)
 
     def summary(self, tx, bid):
         row = self.pub.build(tx, bid)
@@ -514,16 +525,21 @@ class SourceSetWorkflows:
         with closing(self.vision.pack_readers()) as packs:
             return self._compute(job, f, row, guard, packs, reuse=reuse)
 
-    def _chunk_outputs(self, source, refs, assets, packs):
+    def _chunk_outputs(self, source, refs, assets, packs, manifests=None):
         selected = [(asset, refs[asset["asset_id"]]) for asset in assets if asset["asset_id"] in refs]
         if not selected:
             return {}
         with self.store.read() as tx:
-            validate = self.vision.output_validator(tx, source["profile"]["fingerprint"], packs=packs)
-            return {asset["asset_id"]: (ref, validate(ref, asset)["scores"]) for asset, ref in selected}
+            validate = self.vision.output_validator(
+                tx, source["profile"]["fingerprint"], packs=packs, manifests=manifests
+            )
+            ordered = packs.read_order(selected)
+            scores = {asset["asset_id"]: validate(ref, asset)["scores"] for asset, ref in ordered}
+            return {asset["asset_id"]: (ref, scores[asset["asset_id"]]) for asset, ref in selected}
 
     def _compute(self, job, f, row, guard, packs, *, reuse=None):
         templates = {}
+        manifests = {}
         sources = []
         empty = dict(
             assets=[],
@@ -548,10 +564,14 @@ class SourceSetWorkflows:
         from pvi_core.taxonomy.source_publication import stable_chunk
 
         chunks = json.loads(row["chunks_json"])
-        stable = f["build_version"] == BUILD and len(f["assets"]) >= STABLE_CHUNK_MIN_ASSETS
+        stable = f["build_version"] == BUILD and (
+            len(f["assets"]) >= STABLE_CHUNK_MIN_ASSETS or (reuse is not None and bool(f["assets"]))
+        )
         reusable = {}
         prior_receipts = {}
         receipts = {}
+        delta = None
+        recipe = recipe_digest(f)
         with self.store.read() as tx:
             certified = frozenset()
             if reuse is not None:
@@ -563,11 +583,14 @@ class SourceSetWorkflows:
                 previous = self.pub.projection_record(tx, f["expected_projection_id"])
                 data = checked(previous["data_json"], previous["checksum"])
                 if data.get("chunk_storage") == "stable-v1":
+                    if (certified and data.get("chunk_ends") and data.get("input_hash")
+                            and data["asset_count"] <= MAX_FROZEN_ASSETS):
+                        delta = SourceDelta(self.pub, data, recipe, reuse.setdefault("dependencies", set()))
                     for cid in data["chunks"]:
                         if cid in certified and (receipt := data.get("reuse_directory", {}).get(cid)):
                             reusable[receipt["input_hash"]] = cid
                             prior_receipts[cid] = receipt
-                        else:
+                        elif delta is None:
                             old = self.pub.chunk(tx, cid)
                             reusable[old["input_hash"]] = cid
         if reuse is not None:
@@ -582,8 +605,6 @@ class SourceSetWorkflows:
                 start = offset
         if start < len(f["assets"]):
             layout.append((start, len(f["assets"])))
-        recipe = checksum([f["build_version"], f["definition"], f["concepts"],
-                           [[source[key] for key in ("profile", "model", "vocabulary")] for source in f["sources"]]])
 
         require(
             isinstance(chunks, list)
@@ -598,20 +619,23 @@ class SourceSetWorkflows:
         counts = {sid: dict(source_id=sid, **dict.fromkeys(COVERAGE_STATES, 0)) for sid in templates}
         rules = f["definition"]["conflict_groups"] if f["definition"] else []
         seen = all_ready = any_ready = conflict_count = 0
-        batched = job["payload"].get("purpose") == AUTO_PUBLICATION
+        batched = reuse is not None
         persisted = len(chunks)
         rebuilt_chunks = 0
         checked_predictions = 0
         reused_chunks = 0
         direct_chunks = 0
+        reused_pairs = 0
         retain_receipts = reuse is not None and stable and len(required) == len(f["assets"])
         pending_observations = []
         pending_chunks = []
 
         def checkpoint(tx, end):
             nonlocal persisted
-            for length in range(persisted + 1, len(chunks) + 1):
-                self.pub.append_checkpoint(tx, row["build_id"], chunks[:length])
+            if batched:
+                self.pub.append_checkpoints(tx, row["build_id"], chunks, persisted)
+            else:
+                self.pub.append_checkpoint(tx, row["build_id"], chunks)
             prediction = {}
             if job["kind"] == PREDICT:
                 previous = self.jobs.get(tx, job["job_id"])["checkpoint"]
@@ -631,6 +655,8 @@ class SourceSetWorkflows:
                     "prediction_artifacts_checked": checked_predictions,
                     "coverage_assets": len(required) + f.get("implicit_unprocessed", 0),
                     "directory_reused_chunks": direct_chunks,
+                    "total_chunks": len(layout),
+                    "reused_source_rows": reused_pairs,
                     **({"index_scope_reason": reuse["empty_reason"]}
                        if reuse and end == len(f["assets"]) and rebuilt_chunks and not reused_chunks else {}),
                 } if batched else {}),
@@ -649,8 +675,8 @@ class SourceSetWorkflows:
                 self.validate_context(tx, f)
                 for batch in pending_observations:
                     self.pub.materialize(tx, batch)
-                for cid, chunk in pending_chunks:
-                    require(self.pub.save_chunk(tx, chunk) == cid, "TAG_ARTIFACT_INVALID")
+                for cid, encoded in pending_chunks:
+                    require(self.pub.save_encoded_chunk(tx, encoded) == cid, "TAG_ARTIFACT_INVALID")
                 checkpoint(tx, end)
             pending_chunks.clear()
             pending_observations.clear()
@@ -729,23 +755,34 @@ class SourceSetWorkflows:
                 confirmed = self.g.compile({**confirmed_f, "assets": assets, "corrections": corrections}, {})[
                     "assets"
                 ]
+                matched = delta.matching(assets, facts, source_batches) if delta else {}
                 by_source = {}
                 remaining = CHUNK_OBSERVATION_BUDGET
                 for source, sf, refs, assignments in source_batches:
                     guard()
-                    checked_predictions += len(refs)
-                    view = self.g.compile(
-                        {
-                            **sf,
-                            "assets": assets,
-                            "corrections": corrections,
-                            "assignments": [assignments[aid] for aid in ids if aid in assignments],
-                        },
-                        self._chunk_outputs(source, refs, assets, packs),
-                        projection_budget=remaining,
-                    )["assets"]
+                    sid = source["member"]["source_id"]
+                    view = dict(matched.get(sid, {}))
+                    reused_pairs += len(view)
                     remaining -= sum(len(value["predicted"]) for value in view.values())
-                    by_source[source["member"]["source_id"]] = view
+                    require(remaining >= 0, "PROJECTION_BUDGET_EXCEEDED", status=413)
+                    changed = [asset for asset in assets if asset["asset_id"] not in view]
+                    if changed:
+                        changed_ids = [asset["asset_id"] for asset in changed]
+                        outputs = self._chunk_outputs(source, refs, changed, packs, manifests)
+                        checked_predictions += len(outputs)
+                        fresh = self.g.compile(
+                            {
+                                **sf,
+                                "assets": changed,
+                                "corrections": [e for aid in changed_ids for e in facts.get(aid, ())],
+                                "assignments": [assignments[aid] for aid in changed_ids if aid in assignments],
+                            },
+                            outputs,
+                            projection_budget=remaining,
+                        )["assets"]
+                        remaining -= sum(len(value["predicted"]) for value in fresh.values())
+                        view.update(fresh)
+                    by_source[sid] = view
                 rows = [
                     dict(
                         asset_id=aid,
@@ -757,7 +794,9 @@ class SourceSetWorkflows:
                 chunk = {"input_hash": input_hash, "index": 0 if stable else index, "rows": rows}
                 if stable:
                     chunk["storage"] = "stable-v1"
-                batches = self.pub.observation_batches(chunk, templates)
+                # Sealed observations already exist. Keep their final integrity
+                # check in verify_chunks, but don't query them under a write lock.
+                batches = self.pub.observation_batches(chunk, templates, existing=matched)
                 if batched:
                     first = list(islice(batches, 9))
                     if len(first) <= 8:
@@ -787,10 +826,11 @@ class SourceSetWorkflows:
                         chunks.append(existing)
                     else:
                         rebuilt_chunks += 1
-                        cid = checksum(chunk)
+                        encoded = canonical(chunk)
+                        cid = hashlib.sha256(encoded.encode()).hexdigest()
                         chunks.append(cid)
-                        pending_chunks.append((cid, chunk))
-                    if len(chunks) - persisted >= 8 or index + 1 == len(layout):
+                        pending_chunks.append((cid, encoded))
+                    if len(pending_chunks) >= 8 or len(chunks) - persisted >= 64 or index + 1 == len(layout):
                         flush(end)
                 else:
                     with self.store.write() as tx:
@@ -923,6 +963,9 @@ class SourceSetWorkflows:
                 require(row["job_id"] == jid, "LEASE_LOST")
                 self._check_commit_headroom()
                 f = self.pub.frozen_input(tx, row)
+                if job["payload"].get("purpose") == AUTO_PUBLICATION:
+                    # Includes queued builds written by earlier installations.
+                    require(authorized_sources(self, tx, f) == f["sources"], "PUBLICATION_REVIEW_REQUIRED")
             if "manual_review" in f or job["payload"].get("purpose") == "manual_tag_review":
                 require(job["payload"].get("purpose") == "manual_tag_review"
                         and job["payload"].get("payload_version") == 2
@@ -931,8 +974,9 @@ class SourceSetWorkflows:
             require(f["build_version"] in {BUILD, INIT_VERSION}, "HANDLER_UNAVAILABLE")
             guard()
             automatic = job["payload"].get("purpose") == AUTO_PUBLICATION
-            reuse = {"chunks": set(), "spans": {}} if automatic else None
-            data = (self.compute(job, f, row, guard, reuse=reuse) if automatic
+            incremental = automatic or "manual_review" in f
+            reuse = {"chunks": set(), "spans": {}, "dependencies": set()} if incremental else None
+            data = (self.compute(job, f, row, guard, reuse=reuse) if incremental
                     else self.compute(job, f, row, guard))
             with self.store.write() as tx:
                 state = self.jobs.guard(tx, jid, token)
@@ -941,9 +985,10 @@ class SourceSetWorkflows:
                     "total": len(f["assets"]), "stage": "VERIFY_INDEX",
                 })
             with self.store.read() as tx:
-                if automatic:
+                if incremental:
                     verified = self.pub.verify_chunks(
-                        tx, f, data, guard, bid, reused=reuse["chunks"], reuse_integrity=reuse["integrity"],
+                        tx, f, data, guard, bid, reused=reuse["chunks"] | reuse["dependencies"],
+                        reuse_integrity=reuse["integrity"],
                         certified_spans=reuse["spans"],
                     )
                 else:
@@ -973,9 +1018,11 @@ class SourceSetWorkflows:
                             "prediction_artifacts_checked": state["checkpoint"].get("prediction_artifacts_checked", 0),
                             "coverage_assets": data["coverage"]["total_assets"],
                             "directory_reused_chunks": len(reuse["spans"]),
+                            "total_chunks": len(data["chunks"]),
+                            "reused_source_rows": state["checkpoint"].get("reused_source_rows", 0),
                             **({"index_scope_reason": state["checkpoint"]["index_scope_reason"]}
                                if "index_scope_reason" in state["checkpoint"] else {}),
-                            } if automatic else {}),
+                            } if incremental else {}),
                     },
                 )
                 self.jobs.finish(tx, jid, token, "SUCCEEDED")
@@ -1173,8 +1220,9 @@ class SourceSetWorkflows:
             members.append({**member, "run_id": result["run_id"], "job_id": result["job_id"]})
         return self.save_group(tx, sid, sel, members, context)
 
-    def create_scoped_group(self, tx, hid, context, assets, *, library_ids=None):
+    def create_scoped_group(self, tx, hid, context, assets, *, library_ids=None, followup_admissions=None):
         from pvi_core.kernel.ingest_handoff import requested_members
+        from pvi_core.workflows.tagging import active_prediction_assets
 
         self.tagging.available(True)
         self.create(tx, self.tags.sources.definition(tx, context["source_set_id"]), False)
@@ -1188,11 +1236,28 @@ class SourceSetWorkflows:
         }
         members = []
         for m in requested_members(context):
+            selected = assets
+            if followup_admissions is not None:
+                if m["source_id"] not in followup_admissions:
+                    continue
+                digests = {a["asset_id"]: a["sha256"] for a in assets}
+                ready = tx.connection.exec_driver_sql(
+                    """SELECT a.asset_id,t.asset_sha256 FROM tag_prediction_assignments a
+                       JOIN tag_prediction_artifacts t ON t.prediction_id=a.prediction_id
+                       WHERE a.profile_id=? AND a.state='READY' AND t.fingerprint=?
+                         AND a.asset_id IN (SELECT value FROM json_each(?))""",
+                    (m["profile_id"], m["fingerprint"], json.dumps(list(digests))),
+                )
+                covered = {aid for aid, sha in ready if digests[aid] == sha}
+                busy = active_prediction_assets(tx, m["profile_id"], digests)
+                selected = [a for a in assets if a["asset_id"] not in covered and a["asset_id"] not in busy]
+                if not selected:
+                    continue
             frozen = dict(
                 purpose="PREDICT",
                 profile_id=m["profile_id"],
                 catalog_revision=revision,
-                assets=assets,
+                assets=selected,
                 include_hidden=False,
                 library_ids=selection["library_ids"],
                 scope_handoff_id=hid,
@@ -1207,6 +1272,7 @@ class SourceSetWorkflows:
                 frozen,
                 publication,
                 True,
+                admission=followup_admissions[m["source_id"]] if followup_admissions is not None else None,
             )
             members.append(
                 {
@@ -1216,6 +1282,8 @@ class SourceSetWorkflows:
                     "job_id": run["job_id"],
                 }
             )
+        if followup_admissions is not None and not members:
+            return None
         return self.save_group(tx, context["source_set_id"], selection, members, publication)
 
     def cancel_group(self, tx, gid):
@@ -1300,7 +1368,8 @@ class SourceSetWorkflows:
             ):
                 self.tags.available()
                 return False
-            f = self.freeze(tx, pointer["source_set_id"])
+            f = self.freeze(tx, pointer["source_set_id"], automatic=True,
+                            publication_runs={run["run_id"]: data.get("scope_handoff_id")})
         bid = uid()
         payload, digest, pages, artifact = prepare_input(self.vision.root, f)
         with self.store.write() as tx:

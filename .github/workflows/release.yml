@@ -35,7 +35,7 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression
           $payload = [IO.Compression.ZipArchive]::new($assembly.GetManifestResourceStream('PVI.Payload.zip'))
           try {
-            foreach ($name in 'PVI.exe','PVI.Maintenance.exe','MicrosoftEdgeWebView2Setup.exe','__main__.py','uv.lock') {
+            foreach ($name in 'PVI.exe','PVI.Maintenance.exe','MicrosoftEdgeWebView2Setup.exe','__main__.py','uv.lock','pvi_core/workflows/collection_tag_progress.py','services/api/app.py','services/webui/public/index.htm','services/webui/public/js/app.min.js') {
               if ($payload.GetEntry($name).Length -le 0) { throw "Missing payload file $name" }
             }
           } finally { $payload.Dispose() }

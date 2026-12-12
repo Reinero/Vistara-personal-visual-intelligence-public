@@ -36,7 +36,7 @@ fn focus_window(window: &Window) {
 
 fn show_desktop(app: &tauri::AppHandle) {
     if lifecycle::exit_in_progress(app) {
-        lifecycle::show(app, false);
+        lifecycle::show(app);
     } else if let Some(window) = app.get_window("desktop") {
         focus_window(&window);
     }
@@ -211,7 +211,7 @@ fn run() -> Result<(), String> {
             let show = MenuItem::with_id(app, "show", "打开图库窗口", true, None::<&str>)?;
             let background = MenuItem::with_id(app, "background", "继续后台运行", true, None::<&str>)?;
             let status = MenuItem::with_id(app, "status", "后台状态与任务", true, None::<&str>)?;
-            let exit = MenuItem::with_id(app, "exit", "安全退出…", true, None::<&str>)?;
+            let exit = MenuItem::with_id(app, "exit", "安全退出", true, None::<&str>)?;
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().ok_or("Missing prototype icon")?.clone())
                 .tooltip("Vistara-pvi")
@@ -219,8 +219,8 @@ fn run() -> Result<(), String> {
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => show_desktop(app),
                     "background" => lifecycle::background(app),
-                    "status" => lifecycle::show(app, false),
-                        "exit" => lifecycle::show(app, true),
+                    "status" => lifecycle::show(app),
+                    "exit" => lifecycle::safe_exit(app),
                     _ => {}
                 })
                 .build(app)?;

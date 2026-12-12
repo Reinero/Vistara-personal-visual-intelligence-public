@@ -79,7 +79,7 @@ class IngestTagging:
 
         self.scopes.run(job, stopping, on_ready=handoff)
 
-    def preflight(self, expected, *, stopping=None):
+    def preflight(self, expected, *, stopping=None, source_errors=None, admissions=None):
         with self.store.read() as tx:
             require(self.matches(tx, expected, True), "SOURCE_CONTEXT_STALE")
             members = requested_members(expected)
@@ -93,6 +93,8 @@ class IngestTagging:
                 try:
                     ready.result()
                     decision = self.tagging.check_admission(model, stopping=stopping)
+                    if admissions is not None:
+                        admissions[member["source_id"]] = (member["fingerprint"], decision)
                     if decision is not None:
                         devices.append(
                             {
@@ -101,6 +103,13 @@ class IngestTagging:
                             }
                         )
                 except PVIError as exc:
+                    if source_errors is not None and exc.code != "TASK_CANCELLED":
+                        source_errors[member["source_id"]] = PVIError(
+                            exc.code, exc.message, exc.status,
+                            **(exc.details | {"model_fingerprint": member["fingerprint"],
+                                               "model_name": model.get("tagger_id")}),
+                        )
+                        continue
                     raise PVIError(
                         exc.code,
                         exc.message,
@@ -267,6 +276,21 @@ class IngestTagging:
         self.scopes.update_handoff(tx, hid, state="QUEUED", error_code=None)
         self.scopes.update_intent(tx, intent["intent_id"], state="RUNNING")
 
+    def _freeze_handoff(self, tx, h, intent):
+        group = self.sources.group(tx, h["group_id"])["input"]
+        hid = h["handoff_id"]
+        require(
+            intent["current_handoff_id"] == hid
+            and group["selection"].get("scope_handoff_id") == hid
+            and group["selection"]["required"] == h["pool"]["eligible"]
+            and group["source_set_id"] == intent["context"]["source_set_id"],
+            "HANDOFF_CORRUPT",
+        )
+        return self.sources.freeze(
+            tx, group["source_set_id"], automatic=True,
+            publication_runs={m["run_id"]: hid for m in group["members"]},
+        )
+
     def coverage(self, tx, h, intent):
         if not self.current(tx, intent["context"]):
             return "STALE_CONTEXT"
@@ -328,10 +352,18 @@ class IngestTagging:
                 self.scopes.update_intent(tx, intent["intent_id"], state="FAILED")
                 return
         publication = self.coverage(tx, h, intent)
-        if publication == "PENDING" and not h["publication_job_id"]:
+        # A retry can reuse both receipts without advancing the prediction revision.
+        # The first inline build may have covered only one of those runs.
+        missing_members = (
+            publication == "PARTIAL_COVERAGE"
+            and intent["context"]["mode"] == "SOURCE_SET"
+            and not manual
+            and group["state"] == "SUCCEEDED"
+        )
+        if (publication == "PENDING" or missing_members) and not h["publication_job_id"]:
             self.build_guard_for_handoff(tx, h, intent)
             if intent["context"]["mode"] == "SOURCE_SET":
-                f = self.sources.freeze(tx, intent["context"]["source_set_id"])
+                f = self._freeze_handoff(tx, h, intent)
                 f["scope_handoff_id"] = hid
                 queued = self.sources.queue(tx, f)
             else:
@@ -612,7 +644,7 @@ class IngestTagging:
         require(
             h["state"] == "SUCCEEDED" and not h["publication_job_id"] and h["group_id"], "BATCH_NOT_READY"
         )
-        frozen = self.sources.freeze(tx, intent["context"]["source_set_id"])
+        frozen = self._freeze_handoff(tx, h, intent)
         digest = checksum([batch_id, h["group_id"], frozen])
         if expected is None:
             return {

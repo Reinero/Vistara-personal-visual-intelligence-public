@@ -1,11 +1,35 @@
 """Exact distances backed by an existing square and append-only lower rows."""
 
+import json
 import math
 import sqlite3
 from array import array
 from contextlib import closing, nullcontext
 
 from pvi_core.kernel.types import PVIError
+
+
+def graph_metadata(tx):
+    raw = tx.connection.exec_driver_sql("SELECT value FROM app_state WHERE name='people_graph_v1'").scalar()
+    return json.loads(raw) if raw else None
+
+
+def validate_partition(tree, density, count):
+    """Validate leaf coverage, merge order and cluster membership before publication."""
+    if len(density) != count or any(type(v) is not int or not -1 <= v < count for v in density):
+        raise invalid()
+    sizes = dict.fromkeys(range(count), 1)
+    last = 0
+    for parent, merge in enumerate(tree, count):
+        if not isinstance(merge, list) or len(merge) != 4:
+            raise invalid()
+        a, b, distance, size = merge
+        if (type(a) is not int or type(b) is not int or a == b or a not in sizes or b not in sizes
+                or type(distance) not in (int, float) or not last <= distance <= 1
+                or size != sizes[a] + sizes[b]):
+            raise invalid()
+        sizes[parent] = sizes.pop(a) + sizes.pop(b)
+        last = distance
 
 
 def layout(tx):
@@ -149,11 +173,20 @@ def validate_distance_backup(database_path):
             density_type, published = db.execute(
                 "SELECT json_type(density), json_array_length(density) FROM people_index"
             ).fetchone()
+            graph = db.execute("SELECT value FROM app_state WHERE name='people_graph_v1'").fetchone()
+            if graph:
+                if (json.loads(graph[0])["count"] != observation_layout(db)[1]
+                        or published != observation_layout(db)[1] or density_type != "array"
+                        or not db.execute("SELECT 1 FROM app_state WHERE name='people_ann_active'").fetchone()):
+                    raise ValueError("incomplete bounded people index")
+                tree, labels = db.execute("SELECT tree,density FROM people_index").fetchone()
+                validate_partition(json.loads(tree), json.loads(labels), published)
+                return
             if density_type != "array" or published != extent:
                 raise ValueError("distance rows do not cover the published index")
             observed, face_count = observation_layout(db)
             candidate = db.execute("SELECT 1 FROM app_state WHERE name='people_ann_active'").fetchone()
             if not candidate and not extent == observed == face_count:
                 raise ValueError("distance rows do not cover the exact observations")
-    except (PVIError, ValueError, sqlite3.Error) as exc:
+    except (PVIError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         raise PVIError("BACKUP_CORRUPT", "人物距离数据损坏或不完整", 409) from exc

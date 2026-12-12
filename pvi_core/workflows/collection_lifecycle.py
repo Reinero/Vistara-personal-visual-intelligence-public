@@ -184,12 +184,12 @@ class CollectionLifecycle:
             counts["人工组成员"] = sum(i in face_ids for g in people["groups"].values() for i in g["items"])
             counts["跳过人物"] = sum(i in face_ids for i in people["skipped"])
             if counts["人物框"]:
-                from pvi_core.people.distances import layout
+                from pvi_core.people.distances import graph_metadata, layout
 
                 n = db.execute(text("SELECT count(*) FROM people_faces")).scalar_one()
-                if layout(tx)[2] != n:
+                if layout(tx)[2] != n and not graph_metadata(tx):
                     blockers.append("当前人物距离矩阵不完整，无法安全更新全库索引。")
-                if n - counts["人物框"] > 2:
+                if n - counts["人物框"] > 2 and not graph_metadata(tx):
                     try:
                         cluster_python()
                     except PVIError:
