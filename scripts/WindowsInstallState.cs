@@ -213,6 +213,14 @@ internal sealed class WindowsInstallState
         }
     }
 
+    internal bool IsRegistered()
+    {
+        using (var key = Registry.CurrentUser.OpenSubKey(UninstallKey))
+            return key != null && String.Equals(key.GetValue("InstallLocation") as string, Root,
+                StringComparison.OrdinalIgnoreCase) && String.Equals(
+                key.GetValue("DefaultInstallRoot") as string, DefaultRoot(), StringComparison.OrdinalIgnoreCase);
+    }
+
     internal void Register(string version)
     {
         string folder = LinkFolder;
@@ -222,6 +230,7 @@ internal sealed class WindowsInstallState
         Shortcut(shell, folder, Product, "--desktop");
         Shortcut(shell, folder, "Vistara-pvi Web", "--web");
         Shortcut(shell, folder, "Vistara-pvi 安装维护", "--maintenance");
+        Shortcut(shell, folder, "Vistara-pvi 安装 PixAI", "--pixai");
         using (RegistryKey key = Registry.CurrentUser.CreateSubKey(UninstallKey))
         {
             key.SetValue("DisplayName", Product);
@@ -253,7 +262,7 @@ internal sealed class WindowsInstallState
         if (!String.Equals(recorded, Root, StringComparison.OrdinalIgnoreCase)) return;
         string folder = LinkFolder;
         AssertPlain(folder);
-        foreach (var name in new[] { Product, "Vistara-pvi Web", "Vistara-pvi 安装维护" })
+        foreach (var name in new[] { Product, "Vistara-pvi Web", "Vistara-pvi 安装维护", "Vistara-pvi 安装 PixAI" })
             File.Delete(Path.Combine(folder, name + ".lnk"));
         if (Directory.Exists(folder) && Directory.GetFileSystemEntries(folder).Length == 0)
             Directory.Delete(folder);

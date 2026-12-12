@@ -1,0 +1,55 @@
+{
+  "adapter_id": "pixai-local-v1",
+  "architecture": {
+    "path": "config.json",
+    "sha256": "f8a19b38661c37dc5fd519f2137be70f6f897972021b4ebc17b7d35a0e27b9dd"
+  },
+  "cuda_capability": [
+    12,
+    0
+  ],
+  "default_thresholds": {
+    "character": 0.27,
+    "copyright": 0.24,
+    "general": 0.17,
+    "meta": 0.17,
+    "rating": 0.41,
+    "style": 0.15
+  },
+  "device": "cuda:0",
+  "dtype": "bfloat16",
+  "format_version": 1,
+  "implementation": "pixai-9fe10add-local-v1",
+  "labels": {
+    "path": "labels.json",
+    "sha256": "23d8be83cf4c543e4b30acfdadc0c318c62831708b76d30067902ea355c3bce8"
+  },
+  "license_ref": "https://huggingface.co/pixai-labs/pixai-tagger-v1.0/tree/9fe10addf9326e292da8a85a98ea74cd91b41771",
+  "output_dimension": 30877,
+  "output_type": "logits",
+  "preprocess": {
+    "alpha": "WHITE",
+    "color": "RGB",
+    "exif": "TRANSPOSE",
+    "layout": "NCHW",
+    "normalization": "HALF_MEAN_STD",
+    "resize": "TENSOR_BILINEAR_ZERO_PAD",
+    "size": 1008
+  },
+  "revision": "9fe10addf9326e292da8a85a98ea74cd91b41771-bf16-cu128-v1-pillow13",
+  "runtime": "torch-pixai-local-v1",
+  "runtime_versions": {
+    "Pillow": "13.0.0",
+    "numpy": "2.4.6",
+    "safetensors": "0.8.0",
+    "timm": "1.0.22",
+    "torch": "2.7.1+cu128",
+    "torchvision": "0.22.1+cu128",
+    "transformers": "4.57.6"
+  },
+  "tagger_id": "pixai-tagger-v1.0",
+  "weights": {
+    "path": "model.safetensors",
+    "sha256": "f29e475205cbcbc25b52a075840c7809d6215be15f45375113ba09c49bf90292"
+  }
+}

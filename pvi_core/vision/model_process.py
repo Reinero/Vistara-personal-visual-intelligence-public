@@ -1,7 +1,9 @@
 """Host-side launcher: no ONNX Runtime or Torch imports in the service process."""
 
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import sysconfig
@@ -11,11 +13,27 @@ from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
-from pvi_core.kernel.tag_types import checksum
+from pvi_core.kernel.tag_types import checksum, require
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.process_owner import WindowsOwner
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def managed_pixai():
+    try:
+        directory = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "PVI-models/pixai/pillow13-cu128"
+        record = json.loads((directory / "ready.json").read_text(encoding="utf-8"))
+        lock = ROOT / "configs/pixai-windows.lock"
+        if record.get("lock_sha256") != hashlib.sha256(lock.read_bytes()).hexdigest():
+            return None
+        manifest = directory / "manifest.json"
+        site = directory / "runtime/Lib/site-packages"
+        if manifest.is_file() and site.is_dir() and re.fullmatch(r"[0-9a-f]{64}", str(record["fingerprint"])):
+            return manifest, site, record["fingerprint"]
+    except (KeyError, OSError, ValueError, TypeError):
+        pass
+    return None
 
 
 def transient_model_error(error):
@@ -38,12 +56,30 @@ class ModelProcesses:
         self.cache = {}
         self.plan_lock = threading.Lock()
 
-    def command(self, adapter=None):
+    def uses_managed_pixai(self, manifest):
+        from pvi_core.vision.tagging import content_identity
+
+        if manifest["adapter_id"] != "pixai-local-v1":
+            return False
+        managed = managed_pixai()
+        return managed is not None and managed[2] == checksum(content_identity(manifest))
+
+    def applies(self, manifest):
+        return self.options["enabled"] or self.uses_managed_pixai(manifest)
+
+    def command(self, adapter=None, *, managed=False):
         # Launch the actual interpreter, avoiding the Windows venv redirector
         # spawning a grandchild before the redirector can be assigned to our job.
         site = sysconfig.get_path("purelib")
         executable = sys._base_executable
-        if adapter == "pixai-local-v1":
+        extra = []
+        if managed:
+            runtime = managed_pixai()
+            if not runtime:
+                raise PVIError("PREDICTOR_UNAVAILABLE", "托管 PixAI 环境不可用，请重新安装。", 503)
+            extra = [site]
+            site = str(runtime[1])
+        elif adapter == "pixai-local-v1":
             config = Path(os.environ.get("PVI_PIXAI_RUNTIME") or
                           Path(os.environ.get("LOCALAPPDATA", Path.home())) / "PVI-models/pixai/runtime.json")
             if config.exists():
@@ -60,13 +96,13 @@ class ModelProcesses:
             executable,
             "-I",
             "-c",
-            f"import sys; sys.path[:0] = {[str(ROOT), site]!r}; from services.worker.model_entry import main; main()",
+            f"import sys; sys.path[:0] = {[str(ROOT), site, *extra]!r}; from services.worker.model_entry import main; main()",
         ]
 
     def start(self, request, stdout=None):
         options = self.options
         # Ignore external Python overlays and ensure the host's WD runtime paths do not leak to PixAI.
-        paths = {os.path.normcase(options[k]) for k in ("wd_cuda_bin", "wd_cudnn_bin")}
+        paths = {os.path.normcase(options[k]) for k in ("wd_cuda_bin", "wd_cudnn_bin") if options[k]}
         env = os.environ.copy()
         baseline = [
             p
@@ -80,10 +116,14 @@ class ModelProcesses:
             else []
         )
         env["PATH"] = os.pathsep.join([*overlay, *baseline])
-        if options["gpu_budget"] is not None:
+        managed = request.pop("managed_pixai", False)
+        if managed:
+            # The desktop installer validates the first NVIDIA device only.
+            env["CUDA_VISIBLE_DEVICES"] = "0"
+        elif options["gpu_budget"] is not None:
             env["CUDA_VISIBLE_DEVICES"] = options["gpu_budget"]["uuid"]
         process = subprocess.Popen(
-            self.command(adapter),
+            self.command(adapter, managed=True) if managed else self.command(adapter),
             stdin=subprocess.PIPE,
             stdout=stdout,
             stderr=sys.stderr,
@@ -112,7 +152,10 @@ class ModelProcesses:
     def plan(self, manifest, *, stopping=None):
         from pvi_core.vision.tagging import content_identity
 
-        policy = self.settings.model_device_policy
+        managed = self.uses_managed_pixai(manifest)
+        require(not managed or self.settings.model_device_policy != "CPU_ONLY",
+                "MODEL_GPU_UNAVAILABLE", "此 PixAI 环境只支持 GPU。当前图库设置为仅使用 CPU。", 503)
+        policy = "GPU_ONLY" if managed else self.settings.model_device_policy
         key = checksum(content_identity(manifest))
         # Bound a single native admission check, coalesce overlapping previews, and bound the cache.
         with self.admitted_probe():
@@ -126,6 +169,7 @@ class ModelProcesses:
                 process, owner, body = self.start(
                     {
                         "action": "plan",
+                        "managed_pixai": managed,
                         "manifest": manifest,
                         "policy": policy,
                         "wd_allow_mixed_cuda": self.settings.wd_allow_mixed_cuda,
@@ -196,6 +240,7 @@ class ModelProcesses:
             process, owner, body = self.start(
                 {
                     "action": "predict",
+                    "managed_pixai": self.uses_managed_pixai(manifest),
                     "adapter_id": manifest["adapter_id"],
                     "wd_overlay": wd_overlay,
                     "stop_path": str(stop_path),

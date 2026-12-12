@@ -10,6 +10,12 @@ from pvi_core.kernel.ingest_handoff import validate_source_context
 from pvi_core.kernel.tag_types import checksum, require
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.config import StrictModel
+from pvi_core.vision.model_process import managed_pixai
+
+
+class EnablePixai(StrictModel):
+    expected_projection: str = Field(min_length=1, max_length=128)
+    replace_legacy: bool = False
 
 
 class Browse(StrictModel):
@@ -85,7 +91,8 @@ def register_scoped_ingest(app, c, mutate):
 
     @app.get("/api/ingest/options")
     def options():
-        from services.desktop.model_defaults import installed
+        from services.desktop.model_defaults import installed, pixai_activation_option
+        installed_pixai = managed_pixai()
         with c.store.read() as tx:
             context, reason, names = None, None, {}
             try:
@@ -96,6 +103,9 @@ def register_scoped_ingest(app, c, mutate):
                 }
             except PVIError as exc:
                 reason = exc.code
+            action = None
+            if installed_pixai and c.tagging.model_processes and c.settings.model_device_policy != "CPU_ONLY":
+                action, _ = pixai_activation_option(c, tx, installed_pixai[2])
             return {
                 "auto_process_new": c.tag_governance.settings(tx)["auto_process_new"],
                 "max_bytes": c.scopes.decode_limits()["max_bytes"],
@@ -103,6 +113,9 @@ def register_scoped_ingest(app, c, mutate):
                 "source_names": names,
                 "tagging_reason": reason,
                 "installed_models_available": bool(c.settings.modules.vision_tagger and installed()),
+                "installed_pixai_ready": bool(installed_pixai),
+                "installed_pixai_action": action,
+                "installed_pixai_projection": c.tags.sources.pointer(tx)["projection_id"] if action else None,
             }
 
     @app.post("/api/ingest/installed-models")
@@ -113,6 +126,26 @@ def register_scoped_ingest(app, c, mutate):
             return JSONResponse(replay[1],status_code=replay[0])
         identities=register_installed(c)
         return mutate(request,lambda tx:(202,activate_installed(c,tx,identities)))
+
+    @app.post("/api/ingest/installed-pixai")
+    def enable_installed_pixai(body: EnablePixai, request: Request):
+        from services.desktop.model_defaults import activate_managed_pixai
+
+        replay = c.store.replay(request.method, request.url.path, request.headers.get("idempotency-key", ""),
+                                request.state.payload)
+        if replay:
+            return JSONResponse(replay[1], status_code=replay[0])
+        ready = managed_pixai()
+        require(c.settings.modules.vision_tagger and ready and c.tagging.model_processes
+                and c.settings.model_device_policy != "CPU_ONLY",
+                "MODELS_UNAVAILABLE", "请先完成 PixAI 安装并安全退出后重新打开 PVI。")
+        # Registration verifies weights, declared runtime identity and labels.
+        # The transaction below rechecks source compatibility before activation.
+        manifest = c.taggers.register(ready[0])
+        require(manifest["fingerprint"] == ready[2], "MODEL_MANIFEST_CHANGED")
+        return mutate(request, lambda tx: (202, activate_managed_pixai(
+            c, tx, ready[2], body.expected_projection, body.replace_legacy
+        )))
 
     @app.get("/api/ingest/source-context")
     def source_context():

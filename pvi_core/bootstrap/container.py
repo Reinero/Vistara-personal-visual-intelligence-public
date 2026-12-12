@@ -1,4 +1,5 @@
 import json
+import os
 from dataclasses import dataclass
 from threading import RLock
 
@@ -89,7 +90,8 @@ class Container:
     renditions: RenditionPreparation
 
 
-def build(settings: Settings, initialize=False, allow_old=False, encoder_factory=None, tagger_factory=None):
+def build(settings: Settings, initialize=False, allow_old=False, encoder_factory=None, tagger_factory=None,
+          *, isolated_model_child=False):
     store = Database(settings.data_dir)
     if initialize:
         for name in ("db", "thumbnails", "staging", "runtime", "config"):
@@ -194,10 +196,11 @@ def build(settings: Settings, initialize=False, allow_old=False, encoder_factory
 
     model_inputs = ModelInputCache(settings.data_dir, **settings.model_inputs.model_dump())
     model_processes = None
-    if settings.model_processes.enabled and tagger_factory is None:
-        from pvi_core.vision.model_process import ModelProcesses
+    if tagger_factory is None and not isolated_model_child:
+        from pvi_core.vision.model_process import ModelProcesses, managed_pixai
 
-        model_processes = ModelProcesses(settings)
+        if settings.model_processes.enabled or (os.name == "nt" and managed_pixai()):
+            model_processes = ModelProcesses(settings)
 
     def local_tagger(manifest, *, execution_recipe=None):
         options = {"input_cache": model_inputs}
@@ -243,15 +246,12 @@ def build(settings: Settings, initialize=False, allow_old=False, encoder_factory
         or all(
             find_spec(p) is not None for p in ("torch", "torchvision", "timm", "transformers", "safetensors")
         ),
-        None if tagger_factory or model_processes else runtime_check,
-        (
-            model_processes.plan
-            if model_processes
-            else None
-            if tagger_factory
-            else lambda manifest: plan_execution(
-                settings.model_device_policy, manifest, wd_allow_mixed_cuda=settings.wd_allow_mixed_cuda
-            )
+        None if tagger_factory else lambda manifest: (
+            None if model_processes and model_processes.applies(manifest) else runtime_check(manifest)
+        ),
+        None if tagger_factory else lambda manifest: (
+            model_processes.plan(manifest) if model_processes and model_processes.applies(manifest)
+            else plan_execution(settings.model_device_policy, manifest, wd_allow_mixed_cuda=settings.wd_allow_mixed_cuda)
         ),
     )
     tagging.model_processes = model_processes

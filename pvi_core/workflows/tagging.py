@@ -74,12 +74,15 @@ class TaggingWorkflows:
             record = self.vision.run_record(tx, job["payload"]["run_id"])
             frozen = checked(record["manifest_json"], record["checksum"])
             manifest = self.vision.manifest(tx, frozen["fingerprint"])
+            isolate = self.model_processes.applies(manifest)
             wd_overlay = False
-            if manifest["adapter_id"] == "onnx-tagger-v1" and frozen.get("device_execution"):
+            if isolate and manifest["adapter_id"] == "onnx-tagger-v1" and frozen.get("device_execution"):
                 state = self.vision.device_state(tx, record["run_id"])
                 validate_device_state(frozen, state)
                 recipe = self.vision.execution_recipe(tx, state["active_recipe_id"], frozen["fingerprint"])
                 wd_overlay = recipe["runtime_parameters"]["ort_distribution"] == "onnxruntime-gpu"
+        if not isolate:
+            return self.run(job, stopping)
         from pvi_core.vision.model_process import transient_model_error
 
         try:
@@ -140,7 +143,7 @@ class TaggingWorkflows:
     def check_admission(self, manifest, *, stopping=None):
         if self.runtime_check:
             self.runtime_check(manifest)
-        if stopping is not None and self.model_processes is not None:
+        if stopping is not None and self.model_processes is not None and self.model_processes.applies(manifest):
             from pvi_core.vision.model_process import ModelProcesses, transient_model_error
 
             started = time.perf_counter()

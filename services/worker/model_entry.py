@@ -68,7 +68,7 @@ def run(request):
     # The parent worker dispatches serially. The OS lock also fences off an old
     # native process during worker/epoch turnover until it actually exits.
     with FileLock(str(settings.data_dir / "runtime" / "model-gpu.lock"), timeout=10):
-        container = build(settings)
+        container = build(settings, isolated_model_child=True)
         try:
             if gpu_budget is not None:
                 container.tagging.live_gpu_budget = GpuBudget(GpuBudgetConfig.model_validate(gpu_budget))
