@@ -1,0 +1,325 @@
+{
+  "items": [
+    {
+      "id": "moonlight",
+      "title": "Moonlight",
+      "zh": "月光",
+      "tags": [
+        "白发",
+        "夜景",
+        "人物"
+      ],
+      "group": "A",
+      "asset": "media/moonlight.jpg",
+      "source": "synthetic_fixture",
+      "license": "See ARTWORK.txt",
+      "redistribution_approved": true,
+      "reviewed_by": "Vistara Showcase release review",
+      "review_date": "2026-12-13",
+      "contains_personal_data": false,
+      "status": "approved_public",
+      "sha256": "6a0dac07b8c9c74cbb97b88f939a6f2719dce163122e9e4c8e8255a29d0a0812",
+      "origin": "OpenAI ImageGen; original Showcase prompts"
+    },
+    {
+      "id": "lost-kingdom",
+      "title": "The Lost Kingdom",
+      "zh": "浮空城",
+      "tags": [
+        "奇幻",
+        "风景"
+      ],
+      "group": "",
+      "asset": "media/lost-kingdom.jpg",
+      "source": "synthetic_fixture",
+      "license": "See ARTWORK.txt",
+      "redistribution_approved": true,
+      "reviewed_by": "Vistara Showcase release review",
+      "review_date": "2026-12-13",
+      "contains_personal_data": false,
+      "status": "approved_public",
+      "sha256": "65f1098716d2f07ff68924defec5316764f675616673d4095d8634f97a40145e",
+      "origin": "OpenAI ImageGen; original Showcase prompts"
+    },
+    {
+      "id": "starlight",
+      "title": "Starlight",
+      "zh": "星术师",
+      "tags": [
+        "白发",
+        "奇幻",
+        "人物"
+      ],
+      "group": "A",
+      "asset": "media/starlight.jpg",
+      "source": "synthetic_fixture",
+      "license": "See ARTWORK.txt",
+      "redistribution_approved": true,
+      "reviewed_by": "Vistara Showcase release review",
+      "review_date": "2026-12-13",
+      "contains_personal_data": false,
+      "status": "approved_public",
+      "sha256": "e375057aebcfed5d6b0e751a745c9ca55bd4b8d43e03ddada3adf714810c92ce",
+      "origin": "OpenAI ImageGen; original Showcase prompts"
+    },
+    {
+      "id": "neon-city",
+      "title": "Neon City",
+      "zh": "霓虹城市",
+      "tags": [
+        "夜景",
+        "风景"
+      ],
+      "group": "",
+      "asset": "media/neon-city.jpg",
+      "source": "synthetic_fixture",
+      "license": "See ARTWORK.txt",
+      "redistribution_approved": true,
+      "reviewed_by": "Vistara Showcase release review",
+      "review_date": "2026-12-13",
+      "contains_personal_data": false,
+      "status": "approved_public",
+      "sha256": "1fef6a16f9514f3906ef300b2ccd675cc50dbf4ba7b206cbf6c9cd65d5b335de",
+      "origin": "OpenAI ImageGen; original Showcase prompts"
+    },
+    {
+      "id": "silent-forest",
+      "title": "Silent Forest",
+      "zh": "森林",
+      "tags": [
+        "奇幻",
+        "风景"
+      ],
+      "group": "",
+      "asset": "media/silent-forest.jpg",
+      "source": "synthetic_fixture",
+      "license": "See ARTWORK.txt",
+      "redistribution_approved": true,
+      "reviewed_by": "Vistara Showcase release review",
+      "review_date": "2026-12-13",
+      "contains_personal_data": false,
+      "status": "approved_public",
+      "sha256": "1d229c674ed4d228091b5f03a38f8964046803b7fce93d935af7b66d98ea9a62",
+      "origin": "OpenAI ImageGen; original Showcase prompts"
+    },
+    {
+      "id": "winter-memory",
+      "title": "Winter Memory",
+      "zh": "冬日",
+      "tags": [
+        "白发",
+        "人物"
+      ],
+      "group": "A",
+      "asset": "media/winter-memory.jpg",
+      "source": "synthetic_fixture",
+      "license": "See ARTWORK.txt",
+      "redistribution_approved": true,
+      "reviewed_by": "Vistara Showcase release review",
+      "review_date": "2026-12-13",
+      "contains_personal_data": false,
+      "status": "approved_public",
+      "sha256": "fc2e6f815c5c28d95f7902a451fe28e41abbd9c9fd16723263110fa185536638",
+      "origin": "OpenAI ImageGen; original Showcase prompts"
+    },
+    {
+      "id": "rose-dawn",
+      "title": "Rose Dawn",
+      "zh": "蔷薇",
+      "tags": [
+        "人物",
+        "奇幻"
+      ],
+      "group": "B",
+      "asset": "media/rose-dawn.jpg",
+      "source": "synthetic_fixture",
+      "license": "See ARTWORK.txt",
+      "redistribution_approved": true,
+      "reviewed_by": "Vistara Showcase release review",
+      "review_date": "2026-12-13",
+      "contains_personal_data": false,
+      "status": "approved_public",
+      "sha256": "cc28b75843da2261e62c15c72de7fefb48995c697c8bad321b0a7a6865e0ef8f",
+      "origin": "OpenAI ImageGen; original Showcase prompts"
+    },
+    {
+      "id": "amber-sky",
+      "title": "Amber Sky",
+      "zh": "琥珀天空",
+      "tags": [
+        "风景",
+        "奇幻"
+      ],
+      "group": "",
+      "asset": "media/amber-sky.jpg",
+      "source": "synthetic_fixture",
+      "license": "See ARTWORK.txt",
+      "redistribution_approved": true,
+      "reviewed_by": "Vistara Showcase release review",
+      "review_date": "2026-12-13",
+      "contains_personal_data": false,
+      "status": "approved_public",
+      "sha256": "b78b2f7cdd189a3cd7c5556341ebdc82ad6f5d7c16099402ef0291ec2aaa6788",
+      "origin": "OpenAI ImageGen; original Showcase prompts"
+    },
+    {
+      "id": "blue-hour",
+      "title": "Blue Hour",
+      "zh": "蓝调时刻",
+      "tags": [
+        "人物",
+        "夜景"
+      ],
+      "group": "C",
+      "asset": "media/blue-hour.jpg",
+      "source": "synthetic_fixture",
+      "license": "See ARTWORK.txt",
+      "redistribution_approved": true,
+      "reviewed_by": "Vistara Showcase release review",
+      "review_date": "2026-12-13",
+      "contains_personal_data": false,
+      "status": "approved_public",
+      "sha256": "912398904f35ad9ea373c4837ceae9e66361c58f63298bb0e50597974dee4841",
+      "origin": "OpenAI ImageGen; original Showcase prompts"
+    },
+    {
+      "id": "silver-echo",
+      "title": "Silver Echo",
+      "zh": "待确认人物",
+      "tags": [
+        "白发",
+        "人物",
+        "奇幻"
+      ],
+      "group": "",
+      "asset": "media/silver-echo.jpg",
+      "source": "synthetic_fixture",
+      "license": "See ARTWORK.txt",
+      "redistribution_approved": true,
+      "reviewed_by": "Vistara Showcase release review",
+      "review_date": "2026-12-13",
+      "contains_personal_data": false,
+      "status": "approved_public",
+      "sha256": "2499c3ca64fc42e7e7fd79591df1c22939ace70b481deca1133670292afb75ff",
+      "origin": "OpenAI ImageGen; original Showcase prompts"
+    },
+    {
+      "id": "rose-echo",
+      "title": "Rose Echo",
+      "zh": "待确认人物",
+      "tags": [
+        "人物",
+        "奇幻"
+      ],
+      "group": "",
+      "asset": "media/rose-echo.jpg",
+      "source": "synthetic_fixture",
+      "license": "See ARTWORK.txt",
+      "redistribution_approved": true,
+      "reviewed_by": "Vistara Showcase release review",
+      "review_date": "2026-12-13",
+      "contains_personal_data": false,
+      "status": "approved_public",
+      "sha256": "db3abf67225d1c6d81dd749adc1002f76b215f761e36b07fb9801278ae828ce6",
+      "origin": "OpenAI ImageGen; original Showcase prompts"
+    },
+    {
+      "id": "violet-tide",
+      "title": "Violet Tide",
+      "zh": "紫潮",
+      "tags": [
+        "夜景",
+        "风景"
+      ],
+      "group": "",
+      "asset": "media/violet-tide.jpg",
+      "source": "synthetic_fixture",
+      "license": "See ARTWORK.txt",
+      "redistribution_approved": true,
+      "reviewed_by": "Vistara Showcase release review",
+      "review_date": "2026-12-13",
+      "contains_personal_data": false,
+      "status": "approved_public",
+      "sha256": "46a29a8905d48b80f1d62e6b413f396121caaddf28a090feb159eab36b67e6b2",
+      "origin": "OpenAI ImageGen; original Showcase prompts"
+    }
+  ],
+  "cases": [
+    {
+      "id": "people-gpu",
+      "title": "人物扫描 GPU 加速",
+      "source": "People-GPU-Benchmark.md",
+      "problem": "如何缩短等待，同时保持人脸检测结果与续跑兼容？",
+      "decision": "将检测和特征提取交给 CUDA，保持聚类路径不变。分别测量连续处理和包含进程启动的整批耗时。",
+      "conditions": "PVI 0.2.17 · Windows 11 · RTX 5080 16 GiB · CUDA 12 · TF32 关闭。CPU / GPU 的 ONNX Runtime 分别为 1.31.0 / 1.23.2。冻结列表等距抽取 64 张图片，85 个人脸实例。设备交替各三轮，新进程、空检测暂存，驱动和文件缓存已预热。",
+      "checks": "六轮人脸 ID 与框坐标逐一相同，最低特征向量余弦相似度 0.99999976。屏蔽 GPU 后 4 张全部回退至 CPU。混合续跑复用 1 张 CPU 检测回执，其余 3 张由 GPU 完成，验证了检测检查点复用。",
+      "limits": "只测检测与特征提取。运行时版本有差异，并发探针下另测的 79.39 秒冷启动未计入。不能外推到整库、聚类或端到端性能。未取得逐张时间戳，吞吐中位数引用报告。",
+      "status": "approved_public",
+      "metrics": [
+        {
+          "label": "连续处理吞吐",
+          "unit": "张/分钟",
+          "before": 282.37,
+          "after": 477.14,
+          "note": "首张至末张的 63 个完成间隔，三轮中位数，越高越好。"
+        },
+        {
+          "label": "批次耗时",
+          "unit": "秒",
+          "before": 15.27,
+          "after": 11.88,
+          "note": "从解释器启动到最后一张写入回执。CPU 15.07 / 17.15 / 15.27，GPU 12.29 / 11.50 / 11.88 秒，取中位数，越低越好。"
+        }
+      ],
+      "reviewed_by": "Showcase technical review",
+      "review_date": "2026-12-13",
+      "redistribution_approved": true,
+      "origin": "Published PVI benchmark 0.2.17"
+    },
+    {
+      "id": "png-cache",
+      "title": "大图转换",
+      "source": "pvi_core/assets/raster.py",
+      "problem": "大 PNG 转换为何出现长尾？",
+      "decision": "检查 ImageMagick 的像素缓存是否落盘，再在符合资源条件时调整单次转换的堆预算。保留低余量下的原路径。",
+      "conditions": "关注标注前的图像转换与临时 I/O。",
+      "checks": "比较图像尺寸、模式、解码像素与编码输出，避免资源调节改变输入内容。",
+      "limits": "历史记录支持问题诊断与工程选择。逐图记录未归档，本案例不发布性能数值。",
+      "metrics": [],
+      "status": "approved_public",
+      "reviewed_by": "Showcase technical review",
+      "review_date": "2026-12-13",
+      "redistribution_approved": true
+    },
+    {
+      "id": "preview-encoding",
+      "title": "扫描与浏览共载",
+      "source": "pvi_core/assets/adapters/renditions.py",
+      "problem": "生成适屏预览时，怎样减少不必要的编码搜索？",
+      "decision": "先比较 JPEG 和 PNG 的候选大小，再决定是否使用更快的 WebP 搜索。保留接近时的完整搜索，并隔离缓存配方。",
+      "conditions": "在扫描进行时反复浏览、筛选并查看详情。",
+      "checks": "在相同输入上比较编码字节和解码像素，并记录浏览延迟尾部。",
+      "limits": "历史记录支持技术决策。逐操作原始数据未归档，本案例不发布性能数值。",
+      "metrics": [],
+      "status": "approved_public",
+      "reviewed_by": "Showcase technical review",
+      "review_date": "2026-12-13",
+      "redistribution_approved": true
+    },
+    {
+      "id": "prediction-jobs",
+      "title": "双模型打标调度",
+      "source": "pvi_core/workflows/manual_tag_prediction.py",
+      "problem": "双模型补扫为何频繁重新启动预测进程？",
+      "decision": "让显式 GPU 配方在单个作业中承载更多缺失预测对，维持逐图推理和提交，保留 CPU 的保守派发上限。",
+      "conditions": "在隔离账本中控制模型、输入顺序与执行配方。",
+      "checks": "比较输入证据、有效标签与冲突，区分业务结果一致和浮点分数逐位相同。",
+      "limits": "历史记录支持调度设计。原始预测账本未归档，本案例不发布性能数值。",
+      "metrics": [],
+      "status": "approved_public",
+      "reviewed_by": "Showcase technical review",
+      "review_date": "2026-12-13",
+      "redistribution_approved": true
+    }
+  ]
+}
