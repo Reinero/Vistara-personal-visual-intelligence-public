@@ -300,6 +300,7 @@ def remove_photo_group_members(tx, body):
 
 
 def register_people(app, c, mutate):
+    from services.api.people_expansion import register_expansion
     from services.api.people_newcomers import register_newcomers
 
     candidates = PeopleCandidates(c.settings.data_dir)
@@ -317,6 +318,7 @@ def register_people(app, c, mutate):
                 exact_view_cache = (key, catalog.view(mode, portraits=lambda groups: exact_portraits.apply(tx, catalog, groups)))
             return dict(exact_view_cache[1])
     register_newcomers(app, c, mutate, candidates, indexed_page_context)
+    register_expansion(app, c, mutate, candidates, indexed_page_context)
 
     @app.post("/api/people/organize-photos/preview")
     def preview_photo_groups(body: PhotoGroupSelection):
@@ -334,12 +336,18 @@ def register_people(app, c, mutate):
         return mutate(request, lambda tx: (200, remove_photo_group_members(tx, body)))
 
     @app.get("/api/people/group-names")
-    def group_names(q: str = Query(min_length=1, max_length=120)):
+    def group_names(q: str = Query(min_length=1, max_length=120), identities: bool = False):
         query = q.strip().casefold()
         if not query:
             return {"items": []}
         with c.store.read() as tx:
             _, state, _ = current(tx)
+            if identities:
+                hits = [{"key": key, "name": item["name"]} for key, item in state["groups"].items()
+                        if item["name"] and query in item["name"].casefold()]
+                return {"items": sorted(hits, key=lambda g: (
+                    not g["name"].casefold().startswith(query), g["name"].casefold(), g["key"]
+                ))[:20]}
             names = {item["name"] for item in state["groups"].values()
                      if item["name"] and query in item["name"].casefold()}
         return {"items": sorted(names, key=lambda name: (not name.casefold().startswith(query), name.casefold()))[:20]}

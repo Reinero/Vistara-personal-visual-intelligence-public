@@ -90,7 +90,7 @@ let libs=[],directory="",ticket=0,browseTicket=0;
     library.onchange=()=>{selection.clear();browse("").catch(fail);};
     prepare.disabled=true;scan.disabled=true;
     control.append(library,register,scan);
-    content.append(element("h2","新图入组"),control,parent,path,files,prepare,actions,status,close);
+    content.append(element("h2","导入并扫描图片"),control,parent,path,files,prepare,actions,status,close);
     dialog.replaceChildren(content);dialog.showModal();
     try{await loadLibraries();await browse("");}catch(e){fail(e);}
 }

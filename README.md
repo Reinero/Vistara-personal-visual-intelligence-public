@@ -7,8 +7,8 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机用 WD SwinV2 和 PixAI 预测标签，按动漫人脸聚类整理角色插画。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.3.1/PVI-0.3.1-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.3.1" title="v0.3.1 Early Access · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Early_Access-v0.3.1-8250DF" alt="v0.3.1 Early Access · 版本说明、源码与 SHA-256"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.3.2/PVI-0.3.2-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.3.2" title="v0.3.2 Early Access · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Early_Access-v0.3.2-8250DF" alt="v0.3.2 Early Access · 版本说明、源码与 SHA-256"></a>
   <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml" title="Public CI · main"><img src="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml/badge.svg?branch=main" alt="Public CI · main"></a>
   <a href="LICENSE" title="许可证 GPL-3.0-only"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0--only-0969DA" alt="许可证 GPL-3.0-only"></a>
 </p>
@@ -21,7 +21,7 @@
 
 安装版新建图库默认将数据保存在安装根目录下的 `library-data`。已有图库继续使用原配置。开始菜单的 **Vistara-pvi 安装维护** 提供回退和卸载。
 
-本版支持原图剪切、复制与粘贴；全屏预览默认收起控件，人物聚类支持按显隐筛选。
+在 **人物 → 扩充人物组** 选择已保存组，按整组或指定参考检索相似人脸。可以用高级筛选缩小范围，在人脸和原图之间切换，比较多个参考距离，再跨页选择并确认归组。召回范围有限，相似度供人工判断。人物组命名支持输入部分文字查找已有组。原图片导入入口位于 **扫描人脸 → 导入并扫描图片**。
 
 ## 核心工作流
 

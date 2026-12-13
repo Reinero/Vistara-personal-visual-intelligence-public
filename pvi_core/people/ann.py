@@ -359,11 +359,11 @@ class PeopleCandidates:
         self.mapped = ()
         self.stamp = None
 
-    def search(self, tx, face, limit):
+    def search(self, tx, face, limit, *, neighbors_only=False):
         try:
             pointer = active_pointer(tx)
             require(pointer, "PEOPLE_ANN_UNAVAILABLE", "需先构建人物候选索引。", status=503)
-            return self._search(tx, pointer, face, limit)
+            return self._search(tx, pointer, face, limit, neighbors_only)
         except (OSError, ValueError, sqlite3.DatabaseError, RuntimeError) as exc:
             raise PVIError("PEOPLE_INDEX_INVALID", "人物候选索引无法读取，请重建。", 409) from exc
         except MemoryError as exc:
@@ -426,7 +426,7 @@ class PeopleCandidates:
                 else:
                     yield self._load_segment(folder, segment, faiss)
 
-    def _search(self, tx, pointer, face, limit):
+    def _search(self, tx, pointer, face, limit, neighbors_only=False):
         sql = tx.connection
         query = sql.execute(
             text(f"SELECT p.id,p.asset_id,p.feature FROM people_faces p WHERE p.id=:face AND {ELIGIBLE}"),
@@ -466,7 +466,7 @@ class PeopleCandidates:
             (29.18642234802246 - 29.186418533325195 * hits[-1][0]) / 58.37284469604492 if hits else 1
         )
         tail_matches = len(hits) == count and tail_distance <= THRESHOLD
-        rows, nearest, tree, overflow = _rank(np, query, query_unit, candidates.values(), limit)
+        rows, nearest, tree, overflow = _rank(np, query, query_unit, candidates.values(), limit, neighbors_only)
         return {
             "generation": pointer["generation"],
             "watermark": watermark,
@@ -524,7 +524,7 @@ def _base_candidates(sql, members, positions, face, delta):
     }
 
 
-def _rank(np, query, unit, candidates, limit):
+def _rank(np, query, unit, candidates, limit, neighbors_only=False):
     candidates = list(candidates)
     if not candidates:
         return [], [], {"faces": [query.id], "merges": []}, False
@@ -535,6 +535,8 @@ def _rank(np, query, unit, candidates, limit):
         {"face_id": candidates[i].id, "asset_id": candidates[i].asset_id, "distance": float(distances[i])}
         for i in ranked[:limit]
     ]
+    if neighbors_only:
+        return [], nearest, None, len(ranked) > limit
     selected = [i for i in ranked[:limit] if distances[i] <= THRESHOLD]
     rows = nearest[: len(selected)]
     overflow = len(ranked) > limit and distances[ranked[limit]] <= THRESHOLD

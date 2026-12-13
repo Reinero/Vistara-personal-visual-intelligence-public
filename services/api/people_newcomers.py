@@ -15,7 +15,6 @@ from pvi_core.people.ann import ELIGIBLE, THRESHOLD, _distance, _units
 from pvi_core.people.catalog import Catalog, face_state, save_edit
 from pvi_core.platform.config import StrictModel
 
-
 # Use exact comparison against saved exemplars within a fixed memory/work budget.
 EXACT_REFERENCE_LIMIT = 6000
 NEAR_LIMIT = THRESHOLD
@@ -96,6 +95,12 @@ def newcomer_rows(tx, members, scope, batch, after, limit):
     """), {"members": json.dumps(members), "batch": batch, "after": after, "limit": limit}).all()
 
 
+def support_distance(nearest):
+    """Mean of the closest two distinct source images, or the only real sample."""
+    top = nearest[:2]
+    return sum(item["distance"] for item in top) / len(top)
+
+
 def classify(row, evidence, groups, complete, representative):
     by_group = defaultdict(list)
     for key, face, asset, distance in sorted(evidence, key=lambda item: (item[3], item[1])):
@@ -105,8 +110,7 @@ def classify(row, evidence, groups, complete, representative):
             by_group[key].append({"face": face, "asset": asset, "distance": distance})
     candidates = []
     for key, nearest in by_group.items():
-        top = nearest[:2]
-        score = sum(item["distance"] for item in top) / len(top)
+        score = support_distance(nearest)
         candidates.append(groups[key] | {"score": score, "evidence": nearest})
     candidates.sort(key=lambda choice: (choice["score"], choice["key"]))
     close = [choice for choice in candidates if choice["evidence"][0]["distance"] <= NEAR_LIMIT]
