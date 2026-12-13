@@ -14,6 +14,7 @@ from traceback import extract_tb
 from sqlalchemy import text
 
 from pvi_core.assets.raster import verified_prediction_digest
+from pvi_core.kernel import pixai_compat
 from pvi_core.kernel.execution_recipes import CPU_FALLBACK_MAX_IMAGES, FALLBACK_ERRORS, validate_device_state
 from pvi_core.kernel.tag_types import canonical, checked, checksum, require
 from pvi_core.kernel.types import PVIError, now, uid
@@ -79,6 +80,12 @@ class TaggingWorkflows:
             record = self.vision.run_record(tx, job["payload"]["run_id"])
             frozen = checked(record["manifest_json"], record["checksum"])
             manifest = self.vision.manifest(tx, frozen["fingerprint"])
+            if frozen["fingerprint"] == pixai_compat.SOURCE and frozen.get("device_execution"):
+                state = self.vision.device_state(tx, record["run_id"])
+                validate_device_state(frozen, state)
+                if state["active_recipe_id"] in pixai_compat.BRIDGED:
+                    manifest = self.vision.manifest(tx, pixai_compat.RUNTIME)
+                    require(self.model_processes.uses_managed_pixai(manifest), "MODEL_RUNTIME_MISMATCH")
             isolate = self._isolate_model(manifest)
             wd_overlay = False
             if isolate and manifest["adapter_id"] == "onnx-tagger-v1" and frozen.get("device_execution"):
@@ -675,6 +682,12 @@ class TaggingWorkflows:
                         self.jobs.yield_claim(tx, jid, token)
                 if job.get("parallel_people"):
                     raise PredictionYielded
+                if cpu_id == pixai_compat.CPU:
+                    from pvi_core.vision.device_policy import build_pixai_recipe
+                    actual = build_pixai_recipe(m, pixai_compat.RUNTIME, "cpu")
+                    require(next_recipe == pixai_compat.compatible_recipe(actual, device_verified=True),
+                            "MODEL_EXECUTION_RECIPE_INVALID")
+                    next_recipe = actual
                 recipe_id, recipe = cpu_id, next_recipe
                 with self.store.read() as tx:
                     guard(tx)
@@ -722,6 +735,14 @@ class TaggingWorkflows:
                     validate_device_state(frozen, state)
                     recipe_id = state["active_recipe_id"]
                     recipe = self.vision.execution_recipe(tx, recipe_id, frozen["fingerprint"])
+                    if recipe_id in pixai_compat.BRIDGED:
+                        from pvi_core.vision.device_policy import build_pixai_recipe
+
+                        m = self.vision.manifest(tx, pixai_compat.RUNTIME)
+                        cap = pixai_compat.BRIDGED[recipe_id]
+                        actual = build_pixai_recipe(m, pixai_compat.RUNTIME, "gpu" if cap else "cpu", capability=cap)
+                        require(recipe == pixai_compat.compatible_recipe(actual, device_verified=True), "MODEL_EXECUTION_RECIPE_INVALID")
+                        recipe = actual
                 if manual:
                     require(
                         recipe_id == manual["target"]["recipe_id"]
@@ -796,7 +817,8 @@ class TaggingWorkflows:
                                 require(cached, "TAG_ARTIFACT_INVALID")
                                 if execution:
                                     require(
-                                        cached.get("execution_recipe_id") in execution["recipes"].values(),
+                                        any(pixai_compat.accepts(frozen["fingerprint"], target, cached.get("execution_recipe_id"))
+                                            for target in execution["recipes"].values()),
                                         "MODEL_EXECUTION_STATE_INVALID",
                                     )
                                 self.vision.validated_output(tx, cached, asset, frozen["fingerprint"])
@@ -824,7 +846,7 @@ class TaggingWorkflows:
                             )
                         catalog = self.store.revision(tx)
                         cached = (
-                            self.vision.cached(tx, asset["sha256"], frozen["fingerprint"], recipe_id)
+                            self.vision.reusable_prediction(tx, asset["sha256"], frozen["fingerprint"], recipe_id)
                             if m
                             else None
                         )

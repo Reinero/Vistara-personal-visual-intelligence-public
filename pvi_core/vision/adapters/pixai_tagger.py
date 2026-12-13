@@ -63,6 +63,7 @@ class PixaiTagger:
         require(
             all(version(k) == v for k, v in manifest["runtime_versions"].items()), "MODEL_RUNTIME_MISMATCH"
         )
+        capability = None
         if execution_recipe is not None:
             from pvi_core.kernel.tag_types import checksum
             from pvi_core.vision.device_policy import build_pixai_recipe
@@ -70,8 +71,15 @@ class PixaiTagger:
 
             fingerprint = checksum(content_identity(manifest))
             device = "gpu" if execution_recipe["device"] == "cuda:0" else "cpu"
+            from pvi_core.kernel.pixai_compat import RUNTIME
+
+            if fingerprint == RUNTIME and device == "gpu":
+                from pvi_core.vision.pixai_devices import check_cuda
+
+                capability = execution_recipe["runtime_parameters"].get("compute_capability")
+                check_cuda(torch, capability)
             require(
-                execution_recipe == build_pixai_recipe(manifest, fingerprint, device),
+                execution_recipe == build_pixai_recipe(manifest, fingerprint, device, capability=capability),
                 "MODEL_EXECUTION_RECIPE_INVALID",
             )
         self.m = manifest
@@ -81,7 +89,8 @@ class PixaiTagger:
             unavailable = "MODEL_GPU_UNAVAILABLE" if execution_recipe is not None else "PREDICTOR_UNAVAILABLE"
             require(torch.cuda.is_available(), unavailable, "CUDA不可用", 503)
             require(
-                list(torch.cuda.get_device_capability(0)) == manifest["cuda_capability"],
+                (execution_recipe is not None and capability is not None)
+                or list(torch.cuda.get_device_capability(0)) == manifest["cuda_capability"],
                 "MODEL_RUNTIME_MISMATCH",
             )
             if dtype == "bfloat16":

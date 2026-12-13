@@ -1,4 +1,4 @@
-﻿param([switch]$Launch, [string]$LogPath)
+﻿param([switch]$Launch, [string]$LogPath, [switch]$DeferLibrary)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -196,8 +196,10 @@ try {
         Install-Tagger $python
         Write-SetupEvent stage "准备人物模型"
         Install-People $uv
-        Write-SetupEvent stage "检查图库配置"
-        Invoke-Checked $python @('-m', 'scripts.initialize_windows_models', 'default-library')
+        if (!$DeferLibrary) {
+            Write-SetupEvent stage "检查图库配置"
+            Invoke-Checked $python @('-m', 'scripts.initialize_windows_models', 'default-library')
+        }
     } finally {
         $lock.Dispose()
     }

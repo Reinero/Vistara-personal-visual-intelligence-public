@@ -200,7 +200,7 @@ def build(settings: Settings, initialize=False, allow_old=False, encoder_factory
         from pvi_core.vision.model_process import ModelProcesses, managed_pixai
 
         if settings.model_processes.enabled or (os.name == "nt" and managed_pixai()):
-            model_processes = ModelProcesses(settings)
+            model_processes = ModelProcesses(settings, store=store, taggers=taggers)
 
     def local_tagger(manifest, *, execution_recipe=None):
         options = {"input_cache": model_inputs}

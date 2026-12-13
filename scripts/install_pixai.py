@@ -8,9 +8,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from filelock import FileLock
+from pvi_core.vision.pixai_devices import INFER_MIB, DESKTOP_MIB, MIB, query_devices, rejection
 
 ROOT = Path(__file__).resolve().parents[1]
 REVISION_URL = "https://huggingface.co/pixai-labs/pixai-tagger-v1.0/resolve/9fe10addf9326e292da8a85a98ea74cd91b41771/"
@@ -84,26 +86,37 @@ def stamp(message):
     print(message, flush=True)
 
 
-def preflight(folder):
+def preflight(folder, *, existing=False):
     if sys.platform != "win32" or sys.maxsize < 2 ** 32 or sys.getwindowsversion().build < 22000:
         raise RuntimeError("此安装组合仅支持 Windows 11 x64。")
-    tool = shutil.which("nvidia-smi.exe")
-    if not tool:
-        raise RuntimeError("未检测到 NVIDIA 驱动。")
-    result = subprocess.check_output(
-        [tool, "--query-gpu=compute_cap,memory.total,driver_version", "--format=csv,noheader,nounits"],
-        text=True, timeout=10,
-    )
-    capability, memory, driver = [v.strip() for v in result.splitlines()[0].split(",")]
-    if capability != "12.0" or int(memory) < 15000 or not re.fullmatch(r"\d+\.\d+", driver):
-        raise RuntimeError("当前安装组合要求首块 NVIDIA GPU 的计算能力为 12.0，显存至少 15,000 MiB。")
-    if tuple(map(int, driver.split("."))) < (572, 61):
-        raise RuntimeError("NVIDIA 驱动版本低于此 CUDA 12.8 组合所需的 572.61。")
-    if shutil.disk_usage(folder).free < FREE_BYTES:
+    import psutil
+
+    if psutil.virtual_memory().available < 8 * GIB:
+        raise RuntimeError("当前可用内存不足，请预留 8 GiB 后重试。")
+    if not existing and shutil.disk_usage(folder).free < FREE_BYTES:
         raise RuntimeError("安装 PixAI 需要至少 20 GiB 可用磁盘空间。")
 
 
-def verify(manifest_path):
+def verify_packages(site, lock):
+    from importlib.metadata import distributions
+    from urllib.parse import unquote
+
+    def normalize(name):
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    expected = []
+    for line in lock.read_text(encoding="utf8").splitlines():
+        if line.strip() and not line.startswith("#"):
+            name, spec = line.split(" @ ")
+            url = spec.split(" --hash=")[0]
+            wheel = unquote(url.rsplit("/", 1)[1])
+            expected.append((normalize(name), wheel.split("-")[1]))
+    actual = [(normalize(d.name), d.version) for d in distributions(path=[str(site)])]
+    if not expected or sorted(actual) != sorted(expected):
+        raise RuntimeError("独立环境的实际依赖与固定清单不一致，请检查安装版本。")
+
+
+def verify(manifest_path, capability):
     import io
 
     import torch
@@ -119,19 +132,27 @@ def verify(manifest_path):
         manifest[key]["path"] = str(manifest_path.parent / manifest[key]["path"])
     manifest["label_data"] = json.loads(Path(manifest["labels"]["path"]).read_bytes())
     fp = checksum(content_identity(manifest))
-    model = PixaiTagger(manifest, execution_recipe=build_pixai_recipe(manifest, fp, "gpu"))
+    from pvi_core.kernel.pixai_compat import NATIVE, RUNTIME
+
+    recipe = build_pixai_recipe(manifest, fp, "gpu" if capability else "cpu", capability=capability)
+    if fp != RUNTIME or checksum(recipe) not in NATIVE:
+        raise RuntimeError("此设备没有经过核对的执行配方。")
+    model = PixaiTagger(manifest, execution_recipe=recipe)
     try:
         sample = io.BytesIO()
         Image.new("RGBA", (127, 211), (25, 80, 180, 194)).save(sample, format="PNG")
+        if capability and torch.cuda.mem_get_info(0)[0] < (INFER_MIB + DESKTOP_MIB) * MIB:
+            raise RuntimeError("模型加载后显存余量不足")
         if len(model.predict(sample.getvalue())) != manifest["output_dimension"]:
             raise RuntimeError("模型输出数与声明不一致。")
-        torch.cuda.synchronize()
+        if capability:
+            torch.cuda.synchronize()
     finally:
         model.close()
     return fp
 
 
-def install():
+def install(mode="AUTO", preferred="", *, host_site=None):
     folder = model_root()
     folder.mkdir(parents=True, exist_ok=True)
     with FileLock(str(folder / "install.lock"), timeout=0):
@@ -139,17 +160,20 @@ def install():
         ready = folder / "ready.json"
         lock = ROOT / "configs/pixai-windows.lock"
         lock_sha = digest(lock)
-        if ready.is_file() and json.loads(ready.read_text(encoding="utf-8")).get("lock_sha256") == lock_sha:
-            from pvi_core.vision.model_process import managed_pixai
-            if not managed_pixai():
-                raise RuntimeError("已有的托管登记不完整，已保留其原文件。")
-            stamp("已就绪。现有安装已保留。")
-            return
-        preflight(folder)
+        preflight(folder, existing=ready.is_file())
+        devices = [] if mode == "CPU_ONLY" else query_devices()
+        candidates = []
+        for item in sorted(devices, key=lambda d: -d["free"]):
+            problem = rejection(item)
+            stamp(f"{item['name']} · 空闲 {item['free']} / 总计 {item['total']} MiB · {problem or '待验证'}")
+            if not problem and (not preferred or preferred == item["uuid"]):
+                candidates.append(item)
+        if mode == "GPU_ONLY" and not candidates:
+            raise RuntimeError("没有满足条件的 GPU。请检查驱动和显存，或选择 CPU。")
         manifest = json.loads((ROOT / "configs/pixai-windows.json").read_text(encoding="utf-8"))
         uv = Path(os.environ["LOCALAPPDATA"]) / "PVI-models/tools/uv-0.8.14/uv.exe"
         if not uv.is_file():
-            raise RuntimeError("请先安装 Windows 版 PVI，随后从开始菜单安装 PixAI。")
+            raise RuntimeError("请通过 PVI Setup 准备安装依赖后重试。")
         stamp("正在准备依赖")
         environment = folder / "runtime"
         python = environment / "Scripts/python.exe"
@@ -158,41 +182,91 @@ def install():
                     "VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME"):
             env.pop(key, None)
         env["UV_CACHE_DIR"] = str(folder / "cache")
-        if not python.is_file():
-            subprocess.run([str(uv), "--no-config", "venv", "--python", sys._base_executable, str(environment)],
-                           env=env, check=True)
-        subprocess.run([
-            str(uv), "--no-config", "pip", "sync", "--python", str(python), "--require-hashes",
-            "--only-binary", ":all:", "--index-url", "https://pypi.org/simple",
-            str(lock),
-        ], env=env, check=True)
-        stamp("正在下载模型，可重试续传")
-        for key, size in SIZE.items():
-            file = manifest[key]
-            receive(folder / file["path"], file["sha256"], size)
-        stamp("正在校验词表")
-        labels = labels_from_config((folder / manifest["architecture"]["path"]).read_bytes())
-        if hashlib.sha256(labels).hexdigest() != manifest["labels"]["sha256"]:
-            raise RuntimeError("生成的词表摘要与固定声明不一致。")
-        (folder / manifest["labels"]["path"]).write_bytes(labels)
         path = folder / "manifest.json"
-        atomic_json(path, manifest)
-        stamp("正在验证真实 GPU 推理")
-        site = environment / "Lib/site-packages"
-        paths = [str(ROOT), str(site)]
+        if ready.is_file():
+            # Switching devices must never sync or overwrite the active runtime.
+            from pvi_core.kernel.pixai_compat import RUNTIME
+            record = json.loads(ready.read_text(encoding="utf8"))
+            if (record.get("fingerprint") != RUNTIME or record.get("lock_sha256") != lock_sha
+                    or not python.is_file() or json.loads(path.read_bytes()) != manifest):
+                raise RuntimeError("已有运行环境与安装包不一致，未覆盖。请先核对安装版本。")
+            stamp("正在校验已有环境和模型")
+            for key in (*SIZE, "labels"):
+                if digest(folder / manifest[key]["path"]) != manifest[key]["sha256"]:
+                    raise RuntimeError("已有模型文件校验失败，未覆盖。")
+        else:
+            if not python.is_file():
+                subprocess.run([str(uv), "--no-config", "venv", "--python", sys._base_executable, str(environment)],
+                               env=env, check=True)
+            subprocess.run([
+                str(uv), "--no-config", "pip", "sync", "--python", str(python), "--require-hashes",
+                "--only-binary", ":all:", "--index-url", "https://pypi.org/simple",
+                str(lock),
+            ], env=env, check=True)
+            stamp("正在下载模型，可重试续传")
+            for key, size in SIZE.items():
+                file = manifest[key]
+                receive(folder / file["path"], file["sha256"], size)
+            stamp("正在校验词表")
+            labels = labels_from_config((folder / manifest["architecture"]["path"]).read_bytes())
+            if hashlib.sha256(labels).hexdigest() != manifest["labels"]["sha256"]:
+                raise RuntimeError("生成的词表摘要与固定声明不一致。")
+            (folder / manifest["labels"]["path"]).write_bytes(labels)
+            atomic_json(path, manifest)
+        verify_packages(environment / "Lib/site-packages", lock)
         import sysconfig
-        paths.append(sysconfig.get_path("purelib"))
-        result = subprocess.check_output(
-            [sys._base_executable, "-I", "-c",
-             f"import sys; sys.path[:0]={paths!r}; from scripts.install_pixai import verify; "
-             f"from pathlib import Path; print(verify(Path({str(path)!r})))"],
-            env=env, text=True,
-        )
-        fingerprint = result.strip().splitlines()[-1]
-        if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
-            raise RuntimeError("模型验证未返回有效计算身份。")
-        atomic_json(ready, {"fingerprint": fingerprint, "lock_sha256": lock_sha})
-        stamp("已就绪。请在 PVI 内选择启用 PixAI。")
+        paths = [str(ROOT), str(environment / "Lib/site-packages"), host_site or sysconfig.get_path("purelib")]
+
+        def probe(device):
+            import time
+            from pvi_core.platform.process_owner import WindowsOwner
+
+            capability = device["capability"] if device else None
+            stamp("正在验证 " + (device["name"] if device else "CPU FP32（约需数十秒）"))
+            start = time.monotonic()
+            command = [sys._base_executable, "-I", "-c",
+                       f"import sys; sys.path[:0]={paths!r}; from scripts.install_pixai import verify; "
+                       f"from pathlib import Path; print(verify(Path({str(path)!r}), {capability!r}))"]
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True,
+                env=env | {"CUDA_VISIBLE_DEVICES": device["uuid"] if device else "-1"})
+            try:
+                owner = WindowsOwner(process, memory_limit=12 * GIB)
+                try:
+                    output, _ = process.communicate(timeout=240)
+                finally:
+                    owner.close()
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+            from pvi_core.kernel.pixai_compat import RUNTIME
+            if process.returncode or output.strip().splitlines()[-1:] != [RUNTIME]:
+                raise RuntimeError("真实模型自检失败，请检查设备与可用内存。")
+            stamp(f"自检通过，加载及单图验证共 {time.monotonic()-start:.1f} 秒")
+            return RUNTIME
+
+        selected = None
+        for item in candidates:
+            try:
+                fingerprint = probe(item)
+                selected = item
+                break
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+                stamp(f"{item['name']} 验证失败：{error}")
+        if mode == "GPU_ONLY" and not selected:
+            raise RuntimeError("GPU 验证失败，请重试或选择 CPU。")
+        policy = "GPU_ONLY"
+        if mode != "GPU_ONLY":
+            try:
+                fingerprint = probe(None)
+                policy = "AUTO" if selected else "CPU_ONLY"
+            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                if not selected:
+                    raise
+                stamp("CPU 自检失败，仅启用已验证的 GPU。")
+        device = dict(selected or {}, policy=policy)
+        atomic_json(ready, {"fingerprint": fingerprint, "lock_sha256": lock_sha, "device": device})
+        stamp("已就绪 · " + policy + "，请安全退出并重新打开 PVI。")
 
 
 def installer_window():
@@ -205,14 +279,35 @@ def installer_window():
 
     root = tk.Tk()
     root.title("Vistara-pvi · PixAI 安装")
-    root.geometry("570x310")
+    root.geometry("630x430")
     root.minsize(510, 280)
     root.columnconfigure(0, weight=1)
-    root.rowconfigure(3, weight=1)
+    root.rowconfigure(4, weight=1)
     ttk.Label(root, text="安装可选模型 PixAI", padding=(18, 14, 18, 4)).grid(sticky="w")
-    ttk.Label(root, text="需要联网。模型约 1.95 GB，运行依赖约 3.5 GB。请预留 20 GiB 磁盘空间。",
+    ttk.Label(root, text="需 8 GiB 可用内存，GPU 加载预留 4 GiB、推理预留 1 GiB，另留 768 MiB。需要联网。模型约 1.95 GB，运行依赖约 3.5 GB。请预留 20 GiB 磁盘空间。",
               padding=(18, 4), wraplength=510).grid(sticky="w")
-    stage = tk.StringVar(value="已就绪" if (model_root() / "ready.json").is_file() else "未安装")
+    devices = query_devices()
+    modes = ["自动选择（验证 GPU 和 CPU）", "CPU 兼容模式 · FP32，单图可能约 20 秒", "NVIDIA GPU 加速"]
+    modes.extend(f"{d['name']} · 空闲 {d['free']} / {d['total']} MiB" for d in devices)
+    picker = ttk.Combobox(root, values=modes, state="readonly")
+    picker.current(0)
+    picker.grid(sticky="ew", padx=18, pady=5)
+    status = "未安装"
+    if (model_root() / "ready.json").is_file():
+        try:
+            from pvi_core.vision.pixai_devices import selected_device
+            from pvi_core.kernel.types import PVIError
+            current = selected_device()
+            policy = current["policy"]
+            picker.current({"AUTO": 0, "CPU_ONLY": 1, "GPU_ONLY": 2}[policy])
+            if policy == "GPU_ONLY":
+                for index, item in enumerate(devices, 3):
+                    if item["uuid"] == current["uuid"]:
+                        picker.current(index)
+            status = f"上次自检通过 · {policy} {current.get('name', '')}"
+        except PVIError:
+            status = "请重新自检"
+    stage = tk.StringVar(value=status)
     ttk.Label(root, textvariable=stage, padding=(18, 7)).grid(sticky="w")
     log = tk.Text(root, height=7, state="disabled")
     log.grid(padx=18, pady=5, sticky="nsew")
@@ -232,9 +327,12 @@ def installer_window():
         nonlocal child, owner, cancelled
         cancelled = False
         stage.set("正在检查环境")
+        index = picker.current()
+        mode = "AUTO" if index == 0 else "CPU_ONLY" if index == 1 else "GPU_ONLY"
+        preferred = devices[index - 3]["uuid"] if index >= 3 else ""
         try:
             child = subprocess.Popen(
-                [str(Path(sys.executable).with_name("python.exe")), "-u", "-m", "scripts.install_pixai", "--worker"],
+                [str(Path(sys.executable).with_name("python.exe")), "-u", "-m", "scripts.install_pixai", "--worker", mode, preferred],
                 cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                 encoding="utf-8", env=os.environ | {"PYTHONIOENCODING": "utf-8"},
                 creationflags=subprocess.CREATE_NO_WINDOW,
@@ -252,6 +350,7 @@ def installer_window():
             child = None
             stage.set("无法启动受控安装，请重试")
             return
+        picker.config(state="disabled")
         begin.config(state="disabled")
         stop.config(text="取消")
         threading.Thread(target=collect, args=(child,), daemon=True).start()
@@ -273,6 +372,7 @@ def installer_window():
                     owner.close()
                 stage.set("已取消，可重试" if cancelled else "已就绪" if event == 0 else "安装失败，可重试")
                 child = owner = None
+                picker.config(state="readonly")
                 begin.config(state="normal", text="重试" if cancelled or event else "检查")
                 stop.config(text="关闭")
                 continue
@@ -293,12 +393,74 @@ def installer_window():
     root.mainloop()
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ["--worker"]:
+def supervised_install(mode, preferred, cancel_path, parent_pid):
+    """Own the installer tree until it finishes or the wizard cancels."""
+    import ctypes as c
+    import sysconfig
+    from ctypes import wintypes as w
+
+    from pvi_core.platform.process_owner import WindowsOwner
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (w.DWORD, w.BOOL, w.DWORD)
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.WaitForSingleObject.argtypes = (w.HANDLE, w.DWORD)
+    kernel.CloseHandle.argtypes = (w.HANDLE,)
+    parent = kernel.OpenProcess(0x00100000, False, int(parent_pid))  # SYNCHRONIZE
+    if not parent:
+        raise c.WinError(c.get_last_error())
+    stop = Path(cancel_path)
+    paths = [str(ROOT), sysconfig.get_path("purelib")]
+    try:
+        child = subprocess.Popen(
+            [sys._base_executable, "-I", "-u", "-c",
+             f"import sys; sys.path[:0]={paths!r}; from scripts.install_pixai import worker; worker({paths[1]!r})",
+             mode, "" if preferred == "auto" else preferred],
+            stdin=subprocess.PIPE,
+        )
         try:
-            install()
-        except Exception as error:
-            stamp("安装失败：" + str(error))
-            raise SystemExit(1)
+            owner = WindowsOwner(child)
+            try:
+                # No installer work may start before the job owns its lifetime.
+                child.stdin.write(b"go\n")
+                child.stdin.close()
+                while child.poll() is None:
+                    if stop.exists() or kernel.WaitForSingleObject(parent, 200) != 258:
+                        return 2
+                return child.returncode
+            finally:
+                owner.close()
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+    finally:
+        kernel.CloseHandle(parent)
+
+
+def worker(host_site):
+    if sys.stdin.buffer.readline() == b"go\n":
+        run_install(*sys.argv[1:], host_site=host_site)
+
+
+def run_install(*args, **kwargs):
+    try:
+        install(*args, **kwargs)
+    except subprocess.CalledProcessError:
+        stamp("安装失败：依赖准备未完成。请检查网络与可用磁盘，重试将复用已下载的文件。")
+        raise SystemExit(1)
+    except (URLError, TimeoutError):
+        stamp("安装失败：暂时无法下载 PixAI 模型。请检查网络后重试，或跳过 PixAI。")
+        raise SystemExit(1)
+    except Exception as error:
+        stamp("安装失败：" + str(error))
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--supervise"]:
+        raise SystemExit(supervised_install(*sys.argv[2:]))
+    if sys.argv[1:2] == ["--worker"]:
+        run_install(*sys.argv[2:])
     else:
         installer_window()
