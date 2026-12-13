@@ -13,6 +13,16 @@
   <a href="LICENSE" title="许可证 GPL-3.0-only"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0--only-0969DA" alt="许可证 GPL-3.0-only"></a>
 </p>
 
+<p align="center">
+  <a href="https://reinero.github.io/Vistara-personal-visual-intelligence-public/#overview"><img src="docs/visuals/readme/showcase-banner.png" alt="Vistara 产品展览 · 合成示例图库，可体验标签检索与人物整理" width="900"></a>
+</p>
+
+<p align="center">
+  <a href="https://reinero.github.io/Vistara-personal-visual-intelligence-public/#overview">产品概览</a> ·
+  <a href="https://reinero.github.io/Vistara-personal-visual-intelligence-public/#demo">交互体验</a> ·
+  <a href="https://reinero.github.io/Vistara-personal-visual-intelligence-public/#engineering">工程实践</a>
+</p>
+
 ## 快速上手
 
 1. 点击上方下载徽章获取 Setup。Early Access 徽章链接到版本说明、对应源码和 SHA-256。首次安装需联网准备 Python、WebView2 和模型。
