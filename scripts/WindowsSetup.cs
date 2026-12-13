@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Collections.Generic;
 using System.Text;
@@ -23,7 +23,7 @@ internal static class WindowsSetup
             Application.SetCompatibleTextRenderingDefault(false);
             try
             {
-                using (var window = new SetupProgress(Install, new WindowsInstallState()))
+                using (var window = new SetupProgress((state, defer, progress) => Install(state, false, progress, defer), new WindowsInstallState()))
                 {
                     Application.Run(window);
                     return window.ExitCode;
@@ -48,7 +48,7 @@ internal static class WindowsSetup
         }
     }
 
-    private static WindowsInstallState Install(WindowsInstallState state, bool quiet, Action<string, string> progress)
+    private static WindowsInstallState Install(WindowsInstallState state, bool quiet, Action<string, string> progress, bool deferLibrary = false)
     {
         progress("检查安装环境", null);
         if (!Environment.Is64BitOperatingSystem) throw new IOException("此安装包需要 Windows x64。");
@@ -76,7 +76,7 @@ internal static class WindowsSetup
             {
                 state.PreparePrivateRuntime();
                 state.RecordDependencyFiles(true);
-                try { InstallRuntime(app, state.PrivateRuntime, progress); }
+                try { InstallRuntime(app, state.PrivateRuntime, progress, deferLibrary); }
                 finally { state.RecordDependencyFiles(false); }
                 progress("校验已安装环境", null);
                 WindowsInstallState.RecordEnvironment(app);
@@ -188,11 +188,12 @@ internal static class WindowsSetup
             throw new InvalidDataException("安装文件校验失败：" + Path.GetFileName(path));
     }
 
-    private static void InstallRuntime(string app, string dependencies, Action<string, string> progress)
+    private static void InstallRuntime(string app, string dependencies, Action<string, string> progress, bool deferLibrary)
     {
         string powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
         string log = Path.Combine(app, "setup.log");
         string args = "-NoProfile -ExecutionPolicy Bypass -File scripts\\install_windows.ps1 -LogPath \"" + log + "\"";
+        if (deferLibrary) args += " -DeferLibrary";
         progress("准备 Python 与模型", null);
         string reason = null;
         var diagnostics = new Queue<string>();

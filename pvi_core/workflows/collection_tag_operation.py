@@ -344,6 +344,12 @@ def detail(c, tx, identity, after="", limit=30):
     ]
     permit = paused_permit.current(tx, c.store.epoch(tx))
     selective = bool(permit and permit["root"] == identity and paused_permit.eligible(c.jobs, tx, permit))
+    summary_state = job["state"]
+    if summary_state in {"QUEUED", "RUNNING"}:
+        if job["checkpoint"].get("phase") == "AWAITING_REVIEW":
+            summary_state = "AWAITING_REVIEW"
+        else:
+            summary_state = "PAUSED" if c.jobs.background_paused(tx) and not selective else "RUNNING"
     return dict(
         operation_id=identity,
         name=p["name"],
@@ -351,9 +357,7 @@ def detail(c, tx, identity, after="", limit=30):
         members=p["context"]["members"],
         summary=collection_progress(
             tx.connection, identity, job["checkpoint"], job["created_at"],
-            ("PAUSED" if c.jobs.background_paused(tx) and not selective else "RUNNING")
-            if job["state"] in {"QUEUED", "RUNNING"} and job["checkpoint"].get("phase") not in HELD
-            else job["state"],
+            summary_state,
         ),
         state=job["state"],
         error=job["error"],

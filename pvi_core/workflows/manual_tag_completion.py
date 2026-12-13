@@ -8,6 +8,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from pvi_core.assets.source_io import source_binding_stamp
+from pvi_core.kernel import pixai_compat
 from pvi_core.kernel.tag_types import checksum, require
 from pvi_core.kernel.types import PVIError
 from pvi_core.taxonomy.source_input_artifact import prepare as prepare_input
@@ -51,7 +52,7 @@ def _candidate(c, tx, guard, asset):
         ).scalar(),
         "RESULT_CLEANED",
     )
-    artifact = c.taggers.cached(tx, asset["sha256"], target["fingerprint"], target["recipe_id"])
+    artifact = c.taggers.reusable_prediction(tx, asset["sha256"], target["fingerprint"], target["recipe_id"])
     require(artifact and artifact["asset_id"] == aid, "PREDICTION_CACHE_MISS")
     c.taggers.verify_publication_recipe(
         tx, dict(profile_id=guard["profile_id"], fingerprint=target["fingerprint"]), artifact
@@ -424,7 +425,13 @@ def review_gaps(c, library_id, sources, plan, gaps, recipes, approval, result, *
                     and artifact
                     and artifact["prediction_id"] == assigned["prediction_id"]
                     and artifact["fingerprint"] == profile["fingerprint"]
-                    and (not (recipes or {}).get(sid) or artifact["execution_recipe_id"] == recipes[sid]),
+                    and (
+                        not (recipes or {}).get(sid)
+                        or pixai_compat.retains_assignment(
+                            profile["fingerprint"], recipes[sid], artifact["execution_recipe_id"]
+                        )
+                        or pixai_compat.accepts(profile["fingerprint"], recipes[sid], artifact["execution_recipe_id"])
+                    ),
                     "ASSIGNMENT_CHANGED",
                 )
                 bindings.append([aid, profile["profile_id"], artifact["prediction_id"]])

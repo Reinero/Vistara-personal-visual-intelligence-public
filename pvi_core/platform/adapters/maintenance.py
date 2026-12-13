@@ -62,6 +62,7 @@ def _validate_prediction_outputs(database_path: Path, root: Path, files, *, prog
     """Validate immutable outputs; return whether registered v2 input evidence exists."""
     from pvi_core.kernel.execution_recipes import validate_recipe
     from pvi_core.kernel.model_inputs import validate_evidence
+    from pvi_core.kernel.pixai_compat import input_fingerprint
     from pvi_core.vision.tagging import content_identity
 
     requires_v4 = False
@@ -163,7 +164,8 @@ def _validate_prediction_outputs(database_path: Path, root: Path, files, *, prog
                     or any(type(v) not in (int, float) or not 0 <= v <= 1 for v in output["scores"])
                 ):
                     raise ValueError("prediction input/output ownership mismatch")
-                validate_evidence(output["input_provenance"], row["asset_sha256"], row["fingerprint"], manifest)
+                validate_evidence(output["input_provenance"], row["asset_sha256"],
+                                  input_fingerprint(row["fingerprint"], recipe_id), manifest)
         return requires_v4
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.DatabaseError, PVIError) as exc:
         raise PVIError("BACKUP_CORRUPT", "Required prediction output is missing or corrupt", 409) from exc

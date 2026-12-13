@@ -46,7 +46,7 @@ try {
     $icon = Join-Path $build 'prototype/tauri/icons/icon.ico'
     $common = Join-Path $build 'scripts/WindowsInstallState.cs'
     & $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$manager" "/win32icon:$icon" `
-        @references $common (Join-Path $build 'scripts/WindowsManager.cs')
+        @references $common (Join-Path $build 'scripts/WindowsManager.cs') (Join-Path $build 'scripts/WindowsSetupProgress.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the maintenance launcher.' }
 
     if ($WebViewBootstrapper) { Copy-Item -LiteralPath $WebViewBootstrapper -Destination $bootstrapper }

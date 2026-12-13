@@ -811,7 +811,15 @@ function attach(layout,panel,state,go){
             const short=/pixai/i.test(name)?"PixAI":/wd[-_]/i.test(name)?"WD":name;
             const label=element("label","",{title:name});label.append(ck,short);modelBox.append(label);
         });
-        if(opts.installed_pixai_action && opts.installed_pixai_projection){
+        if(opts.installed_pixai_action==="upgraded"){
+            modelBox.append(element("p","PixAI 已兼容升级 · 保留历史预测和搜索结果"));
+        }else if(opts.installed_pixai_action==="upgrade"){
+            modelBox.append(safe("兼容升级 PixAI",async()=>{
+                if(!window.confirm("请先暂停后台并等待当前步骤结束。新任务将使用新版 PixAI。已排队的任务仍使用原配方，请保留旧环境。现有搜索、待审核结果和补扫检查点将保留。继续？"))return;
+                await call("installed_pixai",null,{expected_projection:opts.installed_pixai_projection,upgrade_runtime:true});
+                status.textContent="已兼容升级。新推理将使用新版 PixAI，后台继续保持暂停。";
+            },status));
+        }else if(opts.installed_pixai_action && opts.installed_pixai_projection){
             const replacing=opts.installed_pixai_action==="replace";
             modelBox.append(safe(replacing?"切换到新版 PixAI":"启用已安装的 PixAI",async()=>{
                 const prompt=replacing?

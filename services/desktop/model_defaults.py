@@ -6,6 +6,7 @@ from pathlib import Path
 
 from sqlalchemy import text
 
+from pvi_core.kernel import pixai_compat
 from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.config import Settings
@@ -116,6 +117,11 @@ def pixai_activation_option(c, tx, fingerprint):
             and old["tagger_id"] == "pixai-tagger-v1.0"
             and old["runtime_versions"].get("Pillow") == "12.3.0"
             and profiles[index]["fingerprint"] != fingerprint):
+        if profiles[index]["fingerprint"] == pixai_compat.SOURCE and fingerprint == pixai_compat.RUNTIME:
+            selected = tx.connection.exec_driver_sql(
+                "SELECT value FROM app_state WHERE name=?", (pixai_compat.KEY,)
+            ).scalar()
+            return ("upgraded" if selected == fingerprint else "upgrade"), profiles[index]
         return "replace", profiles[index]
     return None, None
 
@@ -152,6 +158,35 @@ def pixai_activation_members(c, tx, fingerprint, expected_projection=None, repla
     ), new)
     return [m if m["profile_id"] != old["profile_id"] else
             dict(source_id=m["source_id"], profile_id=profile["profile_id"]) for m in members]
+
+
+def upgrade_pixai_runtime(c, tx, fingerprint, expected_projection):
+    pointer = c.tags.sources.pointer(tx)
+    require(pointer["projection_id"] == expected_projection, "SOURCE_SET_CONFLICT")
+    action, profile = pixai_activation_option(c, tx, fingerprint)
+    require(action in {"upgrade", "upgraded"}, "MODEL_RUNTIME_MISMATCH")
+    if action == "upgrade":
+        require(fingerprint == pixai_compat.RUNTIME and profile["fingerprint"] == pixai_compat.SOURCE,
+                "MODEL_RUNTIME_MISMATCH")
+        require(c.jobs.background_paused(tx) and not tx.connection.exec_driver_sql(
+            "SELECT 1 FROM jobs WHERE state='RUNNING' UNION ALL "
+            "SELECT 1 FROM app_state WHERE name='paused-worker-permit' LIMIT 1"
+        ).first(), "SOURCE_ACTIVATION_BUSY", "请先暂停后台并等待在途任务结算。")
+        from pvi_core.vision.device_policy import build_pixai_recipe
+
+        runtime = c.taggers.manifest(tx, fingerprint)
+        from pvi_core.vision.pixai_devices import effective_policy, selected_device
+
+        device = selected_device()
+        mode = effective_policy(c.settings.model_device_policy, device)
+        capability = None if mode == "CPU_ONLY" else device.get("capability")
+        actual = build_pixai_recipe(runtime, fingerprint, "gpu" if capability else "cpu", capability=capability)
+        recipe = pixai_compat.compatible_recipe(actual, device_verified=True)
+        c.taggers.register_execution_recipe(tx, recipe, profile["fingerprint"])
+        tx.connection.exec_driver_sql("INSERT INTO app_state(name,value) VALUES(?,?)",
+                                      (pixai_compat.KEY, fingerprint))
+        c.store.audit(tx, "pixai.runtime.upgrade", fingerprint, {"source": profile["fingerprint"]})
+    return {"source": profile["fingerprint"], "runtime": fingerprint, "projection": expected_projection}
 
 
 def activate_managed_pixai(c, tx, fingerprint, expected_projection=None, replace_legacy=False):

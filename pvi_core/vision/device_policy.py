@@ -113,11 +113,11 @@ def plan_execution(policy: DevicePolicy, manifest: dict, *, wd_allow_mixed_cuda:
     }
 
 
-def build_pixai_recipe(manifest: dict, fingerprint: str, device: str) -> dict:
+def build_pixai_recipe(manifest: dict, fingerprint: str, device: str, *, capability=None) -> dict:
     gpu = device == "gpu"
     params = {"threads": 4}
     if gpu:
-        params["compute_capability"] = ".".join(map(str, manifest["cuda_capability"]))
+        params["compute_capability"] = capability or ".".join(map(str, manifest["cuda_capability"]))
     return {
         "version": 1,
         "fingerprint": fingerprint,

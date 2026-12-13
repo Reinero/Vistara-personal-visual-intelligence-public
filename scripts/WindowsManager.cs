@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Drawing;
 using System.Windows.Forms;
@@ -34,6 +34,16 @@ internal static class WindowsManager
         {
             var state = new WindowsInstallState(Path.GetDirectoryName(exe));
             string action = args[0];
+            if (action == "--components" || action == "--pixai")
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                using (var wizard = new SetupProgress(null, state))
+                {
+                    Application.Run(wizard);
+                    return wizard.ExitCode;
+                }
+            }
             if (action == "--maintenance")
             {
                 var choice = MessageBox.Show(
@@ -50,18 +60,6 @@ internal static class WindowsManager
                     case "--desktop":
                     case "--web":
                         state.Launch(action == "--web");
-                        break;
-                    case "--pixai":
-                        var active = state.Read()[0];
-                        if (!state.Ready(active)) throw new IOException("请先安装 Vistara-pvi。");
-                        var app = state.App(active);
-                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo {
-                            FileName = WindowsInstallState.Python(app, true),
-                            Arguments = "-m scripts.install_pixai",
-                            WorkingDirectory = app,
-                            UseShellExecute = false,
-                            CreateNoWindow = true
-                        });
                         break;
                     case "--rollback":
                         var versions = state.Read();

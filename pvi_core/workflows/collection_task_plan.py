@@ -10,6 +10,7 @@ from time import perf_counter as monotonic
 
 from sqlalchemy.exc import DBAPIError
 
+from pvi_core.kernel import pixai_compat
 from pvi_core.kernel.tag_types import checked
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.file_safety import has_link
@@ -371,8 +372,16 @@ def preview(
                             and r["execution_recipe_id"]
                         }
                     )
+                    if fp == pixai_compat.SOURCE and recipe == pixai_compat.NEW_GPU:
+                        allowed.add(pixai_compat.OLD_GPU)
+                    # Device selection constrains new work, never relabel existing results.
+                    allowed.update(
+                        r["execution_recipe_id"] for r in candidates
+                        if r["state"] == "READY" and r["assigned"] == r["prediction_id"]
+                        and pixai_compat.retains_assignment(fp, recipe, r["execution_recipe_id"])
+                    )
                     verified = set()
-                    for identity in sorted(allowed)[:4]:
+                    for identity in sorted(allowed)[:8 if fp in (pixai_compat.SOURCE, pixai_compat.RUNTIME) else 4]:
                         try:
                             c.ingest_tagging.vision.execution_recipe(tx, identity, fp)
                         except PVIError:
@@ -442,7 +451,11 @@ def preview(
                             candidate["state"] == "READY"
                             and candidate["assigned"] == candidate["prediction_id"]
                         )
-                        if candidate["execution_recipe_id"] not in verified or (not recipe and not assigned):
+                        if candidate["execution_recipe_id"] not in verified or (
+                            not assigned and (not recipe or not pixai_compat.accepts(
+                                fp, recipe, candidate["execution_recipe_id"]
+                            ))
+                        ):
                             reason = "RECIPE_UNKNOWN"
                             continue
                         if candidate["asset_sha256"] != asset["sha256"] or candidate["cleaned"]:

@@ -7,8 +7,8 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机用 WD SwinV2 和 PixAI 预测标签，按动漫人脸聚类整理角色插画。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.3.0/PVI-0.3.0-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.3.0" title="v0.3.0 Early Access · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Early_Access-v0.3.0-8250DF" alt="v0.3.0 Early Access · 版本说明、源码与 SHA-256"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.3.1/PVI-0.3.1-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.3.1" title="v0.3.1 Early Access · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Early_Access-v0.3.1-8250DF" alt="v0.3.1 Early Access · 版本说明、源码与 SHA-256"></a>
   <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml" title="Public CI · main"><img src="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml/badge.svg?branch=main" alt="Public CI · main"></a>
   <a href="LICENSE" title="许可证 GPL-3.0-only"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0--only-0969DA" alt="许可证 GPL-3.0-only"></a>
 </p>
@@ -47,11 +47,14 @@ Windows 11 x64 安装器包含 Faiss，并联网准备 WD 和人物模型。WD �
 
 **可选安装 PixAI**
 
-1. 从开始菜单打开 **Vistara-pvi 安装 PixAI**。安装需要联网，模型约 1.95 GB，运行依赖约 3.5 GB，请预留 20 GiB。取消或失败后可重新打开并重试，已下载的模型分片可续传。
-2. 显示「已就绪」后，从托盘安全退出并重新打开 PVI。打开「标签」→「扫描范围」→「设置」，点击 **启用已安装的 PixAI**，确认添加搜索来源。当前入库或标签任务须先结束。
-3. 已有兼容旧来源时，可明确确认切换。历史预测继续保存，旧 PixAI 标签会退出当前搜索，直到新版预测按需生成并发布。旧 Pillow 12.3.0 独立环境仅限可信图库，处理不可信图片时请关闭该来源预测。新版安装使用 Pillow 13.0.0。
+1. 在 **Windows Setup** 选择 PixAI。已安装的用户也可从开始菜单打开 **Vistara-pvi AI 组件**。选择自动、CPU 兼容模式、NVIDIA GPU 加速或指定显卡。Windows 11 x64，需 8 GiB 可用内存、20 GiB 可用磁盘及联网。各模式共用同一份运行包，下载约 3.5 GB，另有约 1.95 GB 模型。中断后可重试并续传模型。
+2. 安装器将实际加载模型并验证预测。自动模式先按空闲显存尝试 GPU，再验证 CPU。只有通过自检的设备会登记。CPU FP32 无需 NVIDIA 驱动，单图可能需要数十秒。验证失败可重试或重新选择设备，WD 可以单独使用。
+3. 新建默认图库可在 Setup 勾选启用。已有图库请在打开客户端后，到「标签」→「扫描范围」→「设置」查看兼容升级或启用选项。更改设备前建议先结算当前作业，重新打开安装工具自检即可。
+4. 如果看到 **兼容升级 PixAI**，先暂停后台并等待当前步骤结束。该入口保留已发布的旧结果、待审核结果和补扫检查点。已排队作业使用冻结的配方，请保留旧环境。若显示 **切换到新版 PixAI**，则无法证明来源兼容，切换可能使旧标签退出搜索。旧 Pillow 12.3.0 环境仅限可信图库，新环境使用 Pillow 13.0.0。
 
-本版实测 RTX 5080。安装器只检查首块 NVIDIA GPU，要求计算能力 12.0、显存至少 15,000 MiB、驱动 572.61 或更新，并通过 BF16 实际推理。该范围是 Early Access 的保守准入条件。其他符合条件的型号仍待实机验证。RTX 4090、4080、3090 及 CPU 路径暂未开放 PixAI 安装。模型来自 [PixAI Labs 固定修订](https://huggingface.co/pixai-labs/pixai-tagger-v1.0/tree/9fe10addf9326e292da8a85a98ea74cd91b41771)，许可为 Apache-2.0。
+实测 RTX 5080 BF16 和 CPU FP32。RTX 30、40 系列及其他 50 系列开放实验性自检，含具备足够余量的 8、12 GiB 设备。GPU 需驱动 572.61 或更新，固定运行包支持对应架构且原生支持 BF16。加载前需至少 4,864 MiB 空闲显存，加载后另检查 1,024 MiB 推理预算及 768 MiB 桌面余量。RTX 20 系列暂用 CPU。不会更新系统驱动。
+
+模型来自 [PixAI Labs 固定修订](https://huggingface.co/pixai-labs/pixai-tagger-v1.0/tree/9fe10addf9326e292da8a85a98ea74cd91b41771)，许可为 Apache-2.0。
 
 从 0.2.22 升级时，请按维护提示将图库从 0046 升级到 0047。升级前请保留可恢复的图库备份。旧程序无法直接读取 0047，回退程序时需要同时恢复兼容的图库副本。首次升级到 0046 会保留已有的人物距离方阵，后续精确扫描追加距离行。返回 0045 需要恢复升级前的备份。
 

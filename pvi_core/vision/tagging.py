@@ -13,6 +13,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from pvi_core.kernel import pixai_compat
 from pvi_core.kernel.execution_recipes import validate_recipe
 from pvi_core.kernel.model_inputs import validate_evidence
 from pvi_core.kernel.tag_types import canonical, checked, checksum, require
@@ -331,6 +332,12 @@ class TaggerRegistry:
         )
         return rows[0] if rows else None
 
+    def reusable_prediction(self, tx, sha, fp, recipe_id):
+        row = self.cached(tx, sha, fp, recipe_id)
+        if row is None and fp == pixai_compat.SOURCE and recipe_id == pixai_compat.NEW_GPU:
+            row = self.cached(tx, sha, fp, pixai_compat.OLD_GPU)
+        return row
+
     def pack_readers(self):
         return PredictionPackReaders(self.root)
 
@@ -466,7 +473,7 @@ class TaggerRegistry:
                 | ({"execution_recipe_id"} if recipe_id is not None else set()),
                 "TAG_ARTIFACT_INVALID",
             )
-            validate_evidence(output["input_provenance"], asset["sha256"], fp, manifest)
+            validate_evidence(output["input_provenance"], asset["sha256"], pixai_compat.input_fingerprint(fp, recipe_id), manifest)
         return output
 
     def prepare_output(self, asset, fp, m, scores, input_evidence=None, *, execution_recipe_id=None):
@@ -486,7 +493,9 @@ class TaggerRegistry:
             "scores": scores,
         }
         if input_evidence is not None:
-            output["input_provenance"] = validate_evidence(input_evidence, asset["sha256"], fp, m)
+            output["input_provenance"] = validate_evidence(
+                input_evidence, asset["sha256"], pixai_compat.input_fingerprint(fp, execution_recipe_id), m
+            )
         if execution_recipe_id is not None:
             require(input_evidence is not None, "MODEL_INPUT_EVIDENCE_INVALID")
             output.update(format_version=3, execution_recipe_id=execution_recipe_id)

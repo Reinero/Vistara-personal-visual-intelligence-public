@@ -16,6 +16,7 @@ from pvi_core.vision.model_process import managed_pixai
 class EnablePixai(StrictModel):
     expected_projection: str = Field(min_length=1, max_length=128)
     replace_legacy: bool = False
+    upgrade_runtime: bool = False
 
 
 class Browse(StrictModel):
@@ -104,7 +105,7 @@ def register_scoped_ingest(app, c, mutate):
             except PVIError as exc:
                 reason = exc.code
             action = None
-            if installed_pixai and c.tagging.model_processes and c.settings.model_device_policy != "CPU_ONLY":
+            if installed_pixai and c.tagging.model_processes:
                 action, _ = pixai_activation_option(c, tx, installed_pixai[2])
             return {
                 "auto_process_new": c.tag_governance.settings(tx)["auto_process_new"],
@@ -129,20 +130,27 @@ def register_scoped_ingest(app, c, mutate):
 
     @app.post("/api/ingest/installed-pixai")
     def enable_installed_pixai(body: EnablePixai, request: Request):
-        from services.desktop.model_defaults import activate_managed_pixai
+        from services.desktop.model_defaults import activate_managed_pixai, upgrade_pixai_runtime
 
         replay = c.store.replay(request.method, request.url.path, request.headers.get("idempotency-key", ""),
                                 request.state.payload)
         if replay:
             return JSONResponse(replay[1], status_code=replay[0])
         ready = managed_pixai()
-        require(c.settings.modules.vision_tagger and ready and c.tagging.model_processes
-                and c.settings.model_device_policy != "CPU_ONLY",
+        require(c.settings.modules.vision_tagger and ready and c.tagging.model_processes,
                 "MODELS_UNAVAILABLE", "请先完成 PixAI 安装并安全退出后重新打开 PVI。")
+        from pvi_core.vision.pixai_devices import effective_policy, selected_device
+
+        effective_policy(c.settings.model_device_policy, selected_device())
         # Registration verifies weights, declared runtime identity and labels.
         # The transaction below rechecks source compatibility before activation.
         manifest = c.taggers.register(ready[0])
         require(manifest["fingerprint"] == ready[2], "MODEL_MANIFEST_CHANGED")
+        if body.upgrade_runtime:
+            require(not body.replace_legacy, "VALIDATION_ERROR", status=422)
+            return mutate(request, lambda tx: (200, upgrade_pixai_runtime(
+                c, tx, ready[2], body.expected_projection
+            )))
         return mutate(request, lambda tx: (202, activate_managed_pixai(
             c, tx, ready[2], body.expected_projection, body.replace_legacy
         )))

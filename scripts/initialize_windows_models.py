@@ -33,7 +33,7 @@ def tagger_config(destination, manifest):
         temporary.unlink(missing_ok=True)
 
 
-def default_library():
+def default_library(enable_pixai=False):
     if os.environ.get("PVI_CONFIG") or (Onboarding().preferences / "last-profile.json").exists():
         print("Existing PVI project selection preserved.")
         return
@@ -78,6 +78,19 @@ def default_library():
                 active = c.tags.sources.pointer(tx)["source_set_id"]
             if not active:
                 models = register_installed(c)
+                if enable_pixai:
+                    from pvi_core.vision.model_process import managed_pixai
+                    from pvi_core.vision.pixai_devices import selected_device
+
+                    ready = managed_pixai()
+                    if not ready:
+                        raise RuntimeError("PixAI 尚未通过安装验证，可先完成 WD 配置。")
+                    selected_device()
+                    runtime = c.taggers.register(ready[0])
+                    if runtime["fingerprint"] != ready[2]:
+                        raise RuntimeError("PixAI 模型身份已变化，请重新验证。")
+                    if runtime["fingerprint"] not in models:
+                        models.append(runtime["fingerprint"])
                 with c.store.write() as tx:
                     activate_installed(c, tx, models)
         finally:
@@ -88,11 +101,14 @@ def default_library():
         if not active:
             run_worker(c, once=True)
         with c.store.read() as tx:
-            if not c.tags.sources.pointer(tx)["source_set_id"]:
+            pointer = c.tags.sources.pointer(tx)
+            if not pointer["source_set_id"]:
                 raise RuntimeError("WD activation did not finish. Close PVI and run the installer again.")
     finally:
         c.store.engine.dispose()
     pending.unlink(missing_ok=True)
+    if enable_pixai and not active and len(models) == len(pointer["members"]) == 2:
+        print("PVI_SETUP_PIXAI_ENABLED")
     print("WD is active in the default PVI library.")
 
 
@@ -102,12 +118,13 @@ def main():
     tagger = commands.add_parser("tagger-config")
     tagger.add_argument("destination", type=Path)
     tagger.add_argument("manifest", type=Path)
-    commands.add_parser("default-library")
+    library = commands.add_parser("default-library")
+    library.add_argument("--enable-pixai", action="store_true")
     args = parser.parse_args()
     if args.command == "tagger-config":
         tagger_config(args.destination, args.manifest)
     else:
-        default_library()
+        default_library(args.enable_pixai)
 
 
 if __name__ == "__main__":

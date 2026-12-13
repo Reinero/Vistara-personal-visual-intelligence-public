@@ -3,6 +3,7 @@
 import sqlite3
 from contextlib import closing
 
+from pvi_core.kernel import pixai_compat
 from pvi_core.kernel.execution_recipes import validate_device_state
 from pvi_core.kernel.tag_types import checked
 from pvi_core.kernel.types import PVIError
@@ -63,7 +64,8 @@ def validate_device_runs(path):
                         ref["asset_id"] != ref["expected_asset"]
                         or ref["asset_sha256"] != assets.get(ref["asset_id"])
                         or ref["fingerprint"] != frozen["fingerprint"]
-                        or ref["execution_recipe_id"] not in recipes.values()
+                        or not any(pixai_compat.accepts(frozen["fingerprint"], r, ref["execution_recipe_id"])
+                                   for r in recipes.values())
                     ):
                         raise ValueError("execution reference ownership mismatch")
     except (ValueError, TypeError, KeyError, sqlite3.DatabaseError, PVIError) as exc:

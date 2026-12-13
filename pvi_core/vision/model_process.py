@@ -13,9 +13,11 @@ from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
+from pvi_core.kernel import pixai_compat
 from pvi_core.kernel.tag_types import checksum, require
 from pvi_core.kernel.types import PVIError
 from pvi_core.platform.process_owner import WindowsOwner
+from pvi_core.vision.pixai_devices import selected_device, effective_policy, LOAD_MIB, INFER_MIB, DESKTOP_MIB
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -50,7 +52,9 @@ def start_reason(error):
 
 
 class ModelProcesses:
-    def __init__(self, settings):
+    def __init__(self, settings, *, store=None, taggers=None):
+        self.store = store
+        self.taggers = taggers
         self.settings = settings
         self.options = settings.model_processes.model_dump()
         self.cache = {}
@@ -64,8 +68,26 @@ class ModelProcesses:
         managed = managed_pixai()
         return managed is not None and managed[2] == checksum(content_identity(manifest))
 
+    def upgraded_manifest(self, manifest):
+        from pvi_core.vision.tagging import content_identity
+
+        if (self.store is None or manifest["adapter_id"] != "pixai-local-v1"
+                or checksum(content_identity(manifest)) != pixai_compat.SOURCE):
+            return None
+        with self.store.read() as tx:
+            selected = tx.connection.exec_driver_sql(
+                "SELECT value FROM app_state WHERE name=?", (pixai_compat.KEY,)
+            ).scalar()
+            if selected is None:
+                return None
+            require(selected == pixai_compat.RUNTIME, "MODEL_RUNTIME_MISMATCH")
+            runtime = self.taggers.manifest(tx, selected)
+            require(self.uses_managed_pixai(runtime), "MODEL_RUNTIME_MISMATCH")
+            return runtime
+
     def applies(self, manifest):
-        return self.options["enabled"] or self.uses_managed_pixai(manifest)
+        return (self.options["enabled"] or self.uses_managed_pixai(manifest)
+                or self.upgraded_manifest(manifest) is not None)
 
     def command(self, adapter=None, *, managed=False):
         # Launch the actual interpreter, avoiding the Windows venv redirector
@@ -118,8 +140,20 @@ class ModelProcesses:
         env["PATH"] = os.pathsep.join([*overlay, *baseline])
         managed = request.pop("managed_pixai", False)
         if managed:
-            # The desktop installer validates the first NVIDIA device only.
-            env["CUDA_VISIBLE_DEVICES"] = "0"
+            selected = selected_device()
+            env["CUDA_VISIBLE_DEVICES"] = selected.get("uuid", "-1")
+            if request["action"] == "plan":
+                request["managed_capability"] = selected.get("capability")
+            elif selected.get("total"):
+                settings = request["settings"]["model_processes"]
+                budget = settings.get("gpu_budget")
+                if budget and budget["uuid"] != selected["uuid"]:
+                    raise PVIError("MODEL_GPU_UNAVAILABLE", "显卡与图库资源预算绑定不一致", 503)
+                if not budget:
+                    settings["gpu_budget"] = dict(
+                        uuid=selected["uuid"], hard_used_mib=selected["total"] - DESKTOP_MIB,
+                        load_reserve_mib=LOAD_MIB, inference_reserve_mib=INFER_MIB,
+                    )
         elif options["gpu_budget"] is not None:
             env["CUDA_VISIBLE_DEVICES"] = options["gpu_budget"]["uuid"]
         process = subprocess.Popen(
@@ -152,11 +186,19 @@ class ModelProcesses:
     def plan(self, manifest, *, stopping=None):
         from pvi_core.vision.tagging import content_identity
 
+        upgraded = self.upgraded_manifest(manifest)
+        if upgraded:
+            decision = self.plan(upgraded, stopping=stopping)
+            recipes = {d: pixai_compat.compatible_recipe(r, device_verified=True)
+                       for d, r in decision["recipes"].items()}
+            return decision | {"recipes": recipes}
         managed = self.uses_managed_pixai(manifest)
-        require(not managed or self.settings.model_device_policy != "CPU_ONLY",
-                "MODEL_GPU_UNAVAILABLE", "此 PixAI 环境只支持 GPU。当前图库设置为仅使用 CPU。", 503)
-        policy = "GPU_ONLY" if managed else self.settings.model_device_policy
+        policy = self.settings.model_device_policy
         key = checksum(content_identity(manifest))
+        if managed:
+            device = selected_device()
+            policy = effective_policy(policy, device)
+            key = checksum([key, device, policy])
         # Bound a single native admission check, coalesce overlapping previews, and bound the cache.
         with self.admitted_probe():
             self.guard_plan_stop(stopping)
