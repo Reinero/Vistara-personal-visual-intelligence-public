@@ -566,6 +566,25 @@ class SQLJobs:
                 AND j.state IN ('CANCELLED','FAILED','PARTIAL')
                 AND l.enabled=1 AND l.retired_at IS NULL
                 AND NOT EXISTS (SELECT 1 FROM jobs child WHERE child.retry_of=j.job_id)
+                -- Retire a stale desktop prompt only for an unstarted routine scan.
+                -- A later sync is not evidence that specific failed files were repaired.
+                AND NOT (
+                    j.state='CANCELLED' AND j.cancel_requested=1 AND j.attempts=0
+                    AND j.retry_of IS NULL AND j.checkpoint_json='{}'
+                    AND json_extract(j.payload_json, '$.catalog_only') IS 1
+                    AND json_extract(j.payload_json, '$.force_verify') IS 0
+                    AND json_type(j.payload_json, '$.changes') IS NULL
+                    AND json_extract(j.payload_json, '$.digikam_materialize') IS NOT 1
+                    AND NOT EXISTS (SELECT 1 FROM job_items i WHERE i.job_id=j.job_id)
+                    AND EXISTS (
+                        SELECT 1 FROM jobs later
+                        WHERE later.library_id=j.library_id AND later.kind=j.kind
+                            AND later.created_at>=j.updated_at AND later.rowid>j.rowid
+                            AND later.state='SUCCEEDED'
+                            AND later.retry_of IS NULL
+                            AND json_extract(later.payload_json, '$.catalog_only')=1
+                    )
+                )
             ORDER BY j.created_at DESC, j.job_id DESC
         """)).mappings().all()
         items = []

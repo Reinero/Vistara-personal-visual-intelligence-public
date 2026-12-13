@@ -381,6 +381,7 @@ function render(layout,panel,expand,ctx,galleryState){
             return;
         }
         contextMenu(event,node,[
+            ["扩充人物组",()=>openExpansion(g.key)],
             ["重命名聚类组",()=>nameGroup(g)],
             ["按聚类组移动文件",()=>moveFiles(g,null).catch(msg)],
         ]);
@@ -478,12 +479,14 @@ function render(layout,panel,expand,ctx,galleryState){
         const input=element("input","",{type:"text",maxlength:"120","aria-label":"组名"});
         const note=element("p","",{role:"status"});
         const choices={};
+        let suggestedGroup=null;
         const fields=element("div","",{class:"people-photo-face-choices"});
         const cancel=button("取消",()=>dialog.close());
         const confirm=button(target?"确认并入":"保存",async()=>{
             confirm.disabled=true;cancel.disabled=true;
             try{
-                const options=target?{target_group:target.key}:{name:input.value.trim()};
+                const group=target||suggestedGroup;
+                const options=group?{target_group:group.key}:{name:input.value.trim()};
                 await save(Object.assign(options,{choices}));
             }catch(error){
                 note.textContent=error.message;
@@ -509,10 +512,35 @@ function render(layout,panel,expand,ctx,galleryState){
             });
             field.append(legend,original,buttons);fields.append(field);
         }
-        input.oninput=check;
+        const matches=element("div","",{class:"people-group-name-matches","aria-label":"已保存人物组候选"});
+        input.autocomplete="off";
+        let request=0;
+        input.oninput=async()=>{
+            suggestedGroup=null;
+            check();
+            const ticket=++request,q=input.value.trim();
+            matches.replaceChildren();
+            note.textContent="";
+            if(!q||target)return;
+            try{
+                const {items}=await get("pvi/people-group-names",{q,identities:true},{noProgress:true});
+                if(ticket!==request||!input.isConnected)return;
+                const duplicateNames=new Set(items.filter((group,i)=>items.findIndex(g=>g.name===group.name)!==i).map(g=>g.name));
+                matches.replaceChildren(...items.map(group=>button(
+                    duplicateNames.has(group.name)?group.name+" · "+group.key.slice(0,8):group.name,()=>{
+                    request++;
+                    suggestedGroup=group;
+                    input.value=group.name;
+                    matches.replaceChildren();
+                    note.textContent="保存后并入「"+group.name+"」";
+                    input.focus();check();
+                })));
+                if(items.some(group=>group.name===q))note.textContent="保存后并入「"+q+"」";
+            }catch(error){if(ticket===request)note.textContent=error.message;}
+        };
         dialog.replaceChildren(element("h2",target?"并入「"+title(target)+"」":"命名并保存人物组"),
             element("p","已选 "+selection.assets.length+" 张原图。"));
-        if(!target)dialog.append(input);
+        if(!target)dialog.append(input,matches);
         dialog.append(fields,note,confirm,cancel);
         check();dialog.showModal();
         if(!target)input.focus();
@@ -749,6 +777,9 @@ function render(layout,panel,expand,ctx,galleryState){
                 });
                 b.dataset.group=group.key;
                 groupDrop(b,group);
+                const menu=e=>contextMenu(e,b,[["扩充人物组",()=>openExpansion(group.key)]]);
+                b.addEventListener("contextmenu",menu);
+                b.addEventListener("keydown",menu);
                 return b;
             }));
             if(data.after!==pageAfter)pageHistory.length=0;
@@ -774,9 +805,14 @@ function render(layout,panel,expand,ctx,galleryState){
                         b.append(element("img","",{alt:""}),element("span",title(g)),element("small",String(g.items.length)));
                         if(g.rep||g.items.length===1)observePortrait(b,g.rep||g.items[0]);
                         else previews.push([g.key,b]);
-                        if(!g.saved||(g.saved&&g.name)){
+                        if(!g.saved||g.name){
                             b.addEventListener("contextmenu",e=>groupMenu(e,b,g));
                             b.addEventListener("keydown",e=>groupMenu(e,b,g));
+                        }
+                        if(g.saved&&!g.name){
+                            const menu=e=>contextMenu(e,b,[["扩充人物组",()=>openExpansion(g.key)]]);
+                            b.addEventListener("contextmenu",menu);
+                            b.addEventListener("keydown",menu);
                         }
                         if(g.saved)groupDrop(b,g);
                         b.setAttribute("aria-pressed",String(g.key===selected));
@@ -871,7 +907,7 @@ function render(layout,panel,expand,ctx,galleryState){
         }else if(job){
             status.textContent=job.state==="SUCCEEDED"?"最近扫描 "+(job.counts.scanned||0)+" 张 · 新增 "+(job.counts.faces||0)+" 个人物 · 复用 "+(job.counts.reused||0)+" 张":
                 (job.error&&job.error.message)||("扫描 "+job.state);
-        }else status.textContent=state.faces.length?"":"从「新图入组」选择原图，或扫描已入库图片。";
+        }else status.textContent=state.faces.length?"":"从「导入并扫描图片」选择原图，或扫描已入库图片。";
         batchButton.disabled=Boolean(importing||running);
     }
     function drawOrbits(selectedGroup){
@@ -1443,7 +1479,14 @@ function render(layout,panel,expand,ctx,galleryState){
     const display=button("聚类分布",()=>switchView("distribution"));
     const batchButton=button("整理新人",batchList);
     const undo=button("撤销",()=>edit("undo",{},state.version).catch(msg));
-    const add=button("新图入组",()=>require("./pvi_people_import.js").choose(dialog,refresh).catch(msg));
+    function openExpansion(key){
+        require("./pvi_people_expansion.js").openExpansion(layout,portrait,key,galleryState,()=>refresh(),()=>{
+            if(panel.hidden)expand.click();
+            scanPanel.open=true;tabs(false);scan.focus();scanPanel.scrollIntoView({block:"nearest"});
+        });
+    }
+    const add=button("扩充人物组",()=>openExpansion(null));
+    const importImages=button("导入并扫描图片",()=>choose(dialog,refresh).catch(msg));
     const pager=element("nav","",{"aria-label":"人物分页"});pager.hidden=true;
     async function switchPage(target, direction){
         const previous=after;
@@ -1509,7 +1552,7 @@ function render(layout,panel,expand,ctx,galleryState){
         scopeTab.setAttribute("aria-pressed",String(!settings));configTab.setAttribute("aria-pressed",String(settings));
     }
     tabs(false);
-    scanPanel.append(element("summary","扫描人脸"),scopeTab,configTab,albums.host,config,scan);
+    scanPanel.append(element("summary","扫描人脸"),scopeTab,configTab,albums.host,config,scan,importImages);
     albums.load().catch(msg);
     controls.append(algo.wrapper,grain,scanPanel);panel.append(tree,controls);
     header.append(expand,heading,showPhotos,showFaces,display,saveSelected,photoControls,add,batchButton,undo);center.append(search,header,status,newResults,pager,photoWall,wall,orbits);

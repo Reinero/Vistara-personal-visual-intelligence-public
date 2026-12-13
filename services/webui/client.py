@@ -541,8 +541,8 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         return pvi.read(f"/api/people/asset/{aid}")
 
     @app.get("/api/pvi/people-group-names")
-    def people_group_names(q: str = Query(min_length=1, max_length=120)):
-        return pvi.read("/api/people/group-names?" + urlencode({"q":q}))
+    def people_group_names(q: str = Query(min_length=1, max_length=120), identities: bool = False):
+        return pvi.read("/api/people/group-names?" + urlencode({"q": q, "identities": str(identities).lower()}))
 
     @app.get("/api/pvi/people-preflight/{identity}")
     def people_preflight(identity: UUID):
@@ -683,6 +683,19 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             "area": "people", **home_rule(scope),
             "mode": mode, "group": group, "limit": PAGE_SIZE, **position,
         })
+
+    @app.post("/api/pvi/people-expand")
+    def expand_people(body: dict, request: BrowserRequest):
+        if request.headers.get("origin") != f"http://{host}":
+            raise PreviewError(403, "只允许在本机图库筛选人物。")
+        if body.get("action") == "search":
+            try:
+                scope = HomeState.model_validate(body.pop("scope", {}))
+            except ValueError:
+                raise PreviewError(422, "请核对人物筛选条件。") from None
+            body["rule"] = home_rule(scope) if (scope.terms not in ("", "[]") or scope.presence or
+                scope.folder_scopes or scope.library or scope.folder_scope_empty or scope.file_format) else None
+        return pvi.read("/api/people/expand", body, timeout=90)
 
     @app.post("/api/pvi/people-match")
     def people_match(body: PeopleMatch, request: BrowserRequest):

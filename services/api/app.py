@@ -187,7 +187,7 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
                 parts = request.url.path.strip("/").split("/")
                 selection_route = request.url.path in {
                     "/api/asset-selections", "/api/people/organize-photos", "/api/people/organize-photos/preview",
-                    "/api/people/newcomers/organize", "/api/people/organize-photos/remove",
+                    "/api/people/expand", "/api/people/expand/confirm", "/api/people/newcomers/organize", "/api/people/organize-photos/remove",
                 } or (
                     len(parts) == 4
                     and parts[:2] == ["api", "manual-albums"]
