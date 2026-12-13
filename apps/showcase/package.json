@@ -1,0 +1,41 @@
+{
+  "name": "showcase",
+  "version": "1.0.0",
+  "description": "",
+  "scripts": {
+    "test": "node node_modules/vitest/vitest.mjs run tests/model.test.ts",
+    "dev": "node node_modules/vite/bin/vite.js --mode public",
+    "typecheck": "node node_modules/typescript/bin/tsc",
+    "build": "node node_modules/vite/bin/vite.js build --mode public --base=/Vistara-personal-visual-intelligence-public/",
+    "public": "npm run build",
+    "preview": "node node_modules/vite/bin/vite.js preview --mode public --base=/Vistara-personal-visual-intelligence-public/ --host 127.0.0.1 --port 4174 --strictPort",
+    "e2e": "node node_modules/@playwright/test/cli.js test",
+    "lint": "node node_modules/eslint/bin/eslint.js src tests scripts",
+    "audit:dist": "node scripts/audit.mjs",
+    "internal": "node node_modules/vite/bin/vite.js build --mode internal",
+    "preview:internal": "node node_modules/vite/bin/vite.js preview --mode internal --host 127.0.0.1 --port 4175 --strictPort"
+  },
+  "keywords": [],
+  "author": "",
+  "type": "module",
+  "dependencies": {
+    "lucide-react": "^1.91.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.56.1",
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^4.7.0",
+    "eslint": "^10.17.0",
+    "prettier": "^3.10.2",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.75.0",
+    "vite": "^6.4.6",
+    "vitest": "^3.2.7"
+  },
+  "private": true
+}

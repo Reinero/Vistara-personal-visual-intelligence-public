@@ -1,0 +1,56 @@
+name: Showcase Pages
+on:
+  pull_request:
+    branches: [main]
+    paths: ['apps/showcase/**', '.github/workflows/showcase-deploy.yml']
+  push:
+    branches: [main]
+    paths: ['apps/showcase/**', '.github/workflows/showcase-deploy.yml']
+  workflow_dispatch:
+    inputs:
+      approved_sha:
+        description: 'Full approved public main SHA'
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/showcase
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.14.1'
+      - run: npm ci --ignore-scripts
+      - run: npm run lint && npm run typecheck && npm test
+      - run: npm run build && npm run audit:dist
+      - run: npm run e2e
+      - run: cd dist-public && sha256sum -c ../public.sha256
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'Reinero/Vistara-personal-visual-intelligence-public' && inputs.approved_sha == github.sha
+        with:
+          path: apps/showcase/dist-public
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'Reinero/Vistara-personal-visual-intelligence-public' && inputs.approved_sha == github.sha
+    needs: verify
+    permissions:
+      pages: write
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: showcase-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e

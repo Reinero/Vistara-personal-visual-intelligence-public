@@ -1,0 +1,3 @@
+Vistara Showcase demo illustrations
+Generated with OpenAI ImageGen for this Showcase.
+The repository owner authorizes display on the official Showcase and distribution in its official source archive. No separate license for downstream reuse is granted here. The GPL-3.0-only license for the Showcase code does not apply to approved/media/*.jpg.
