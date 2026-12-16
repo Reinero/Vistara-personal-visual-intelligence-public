@@ -9,8 +9,8 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机用 WD SwinV2 和 PixAI 预测标签，按动漫人脸聚类整理角色插画。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.3.2/PVI-0.3.2-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.3.2" title="v0.3.2 Early Access · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Early_Access-v0.3.2-8250DF" alt="v0.3.2 Early Access · 版本说明、源码与 SHA-256"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.3.4/PVI-0.3.4-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.3.4" title="v0.3.4 Stable · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Stable-v0.3.4-8250DF" alt="v0.3.4 Stable · 版本说明、源码与 SHA-256"></a>
   <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml" title="Public CI · main"><img src="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml/badge.svg?branch=main" alt="Public CI · main"></a>
   <a href="LICENSE" title="许可证 GPL-3.0-only"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0--only-0969DA" alt="许可证 GPL-3.0-only"></a>
 </p>
@@ -27,7 +27,7 @@
 
 ## 快速上手
 
-1. 点击上方下载徽章获取 Setup。Early Access 徽章链接到版本说明、对应源码和 SHA-256。首次安装需联网准备 Python、WebView2 和模型。
+1. 点击上方下载徽章获取 Setup。Stable 徽章链接到版本说明、对应源码和 SHA-256。首次安装需联网准备 Python、WebView2 和模型。
 2. 从开始菜单打开 **Vistara-pvi** 桌面版，或选择 **Vistara-pvi Web** 在浏览器里使用同一个图库。
 3. 在左栏 **合集** 添加本机图片目录，开始浏览。合集页可以分别开启新图片的自动打标和人脸扫描，也可以手动发起补扫。
 
@@ -35,9 +35,9 @@
 
 在 **人物 → 扩充人物组** 选择已保存组，按整组或指定参考检索相似人脸。可以用高级筛选缩小范围，在人脸和原图之间切换，比较多个参考距离，再跨页选择并确认归组。召回范围有限，相似度供人工判断。人物组命名支持输入部分文字查找已有组。原图片导入入口位于 **扫描人脸 → 导入并扫描图片**。
 
-## v0.3.4 稳定版候选说明
+## v0.3.4 稳定版说明
 
-当前下载徽章指向已发布的 v0.3.2 Early Access。v0.3.4 正在私有验收，可从 v0.3.2 直接升级，无需先安装 v0.3.3，正式安装包和版本校验值以 Releases 为准。
+可从 v0.3.2 直接升级，无需先安装 v0.3.3。请从上方下载 Windows 安装包，并用发布页的 SHA256SUMS.txt 核对文件。
 
 - **合集补扫**会接续有明确归属的过期任务，按可用原图统计。小范围补扫会复用已发布结果。终轮仅新增本合集核验结果时自动更新搜索索引，超出范围仍需确认。
 - **日志**显示本地日期与时间、模型、设备和批次，折叠记录可展开并追溯所属补扫。
