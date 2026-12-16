@@ -655,7 +655,13 @@ class TaggingWorkflows:
                 if callable(getattr(predictor, "close", None)):
                     predictor.close()
                 predictor = None
-                require(not manual, "MANUAL_REPLAN_REQUIRED")
+                if manual:
+                    raise PVIError(
+                        "MANUAL_REPLAN_REQUIRED", "补扫需重新选择执行设备", 409,
+                        reason=exc.code, stage=stage,
+                        gpu_budget={k: exc.details[k] for k in ("free_mib", "used_mib", "reserve_mib")
+                                    if k in exc.details},
+                    ) from exc
                 cpu_id = execution["recipes"]["cpu"]
                 with self.store.write() as tx:
                     guard(tx)
@@ -1068,9 +1074,11 @@ class TaggingWorkflows:
                         "message": "标签任务未完成，已完成结果保留",
                         **(
                             {"gpu_reason": e.details["reason"]}
-                            if e.code == "MODEL_CPU_FALLBACK_LIMIT"
+                            if e.code in {"MODEL_CPU_FALLBACK_LIMIT", "MANUAL_REPLAN_REQUIRED"}
                             else {}
                         ),
+                        **({"gpu_stage": e.details["stage"], "gpu_budget": e.details["gpu_budget"]}
+                           if e.code == "MANUAL_REPLAN_REQUIRED" else {}),
                         **({"gpu_budget": e.details} if e.code == "MODEL_GPU_PRESSURE" else {}),
                     },
                 )

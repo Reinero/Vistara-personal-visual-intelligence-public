@@ -65,12 +65,13 @@ def collection_progress(db, identity, cp, created, state):
             ), ready AS (
                 SELECT m.sid,x.asset_id FROM members m JOIN tag_prediction_assignments x USING(profile_id)
                 WHERE x.state='READY' AND EXISTS (
-                    SELECT 1 FROM asset_files f WHERE f.library_id=m.library_id AND f.asset_id=x.asset_id)
+                    SELECT 1 FROM asset_files f WHERE f.library_id=m.library_id AND f.asset_id=x.asset_id
+                        AND (?=0 OR f.status='AVAILABLE'))
             )
             SELECT sid,count(*) FROM ready GROUP BY sid
             UNION ALL SELECT 'all',count(*) FROM (SELECT asset_id FROM ready GROUP BY asset_id
                 HAVING count(*)=(SELECT count(*) FROM members))
-        """, (identity,)).all())
+        """, (identity, int(cp.get("available_only", False)))).all())
         ready_assets = coverage.pop('all')
         counts.append({"label": "合集各来源均已就绪（账本）", "value": ready_assets})
     initial = cp.get("initial_ready_estimate", {})

@@ -6,6 +6,8 @@ const phases={PLAN:"按来源规划与处理",VERIFY:"核对预测与发布缺�
     SUBMIT:"复核已确认的发布摘要",PUBLISHING:"发布中",CONFIRM_COVERAGE:"确认搜索覆盖",COVERED:"搜索覆盖已确认",
     NO_WORK:"无工作",PARTIAL:"部分完成",INTERRUPTED:"操作中断，剩余范围未完成",REVIEW_FAILED:"发布未完成，需重新审核"};
 const reasons={PROTECTED_EVALUATION_ASSET:"受保护资产",PROTECTION_UNAVAILABLE:"保护状态待核",SOURCE_CONTEXT_STALE:"活动来源或投影已变化",
+    MANUAL_REPLAN_REQUIRED:"GPU 执行受阻，重新补扫可接续未完成图片",TAG_ITEMS_FAILED:"部分图片处理失败，请查看日志中的批次原因",
+    BYTE_BUDGET:"单页预测文件超出校验上限",ASSET_UNAVAILABLE:"原图不可用或已隐藏",PENDING_OWNERSHIP_UNKNOWN:"待处理记录的归属无法核实",
     SELECTION_STALE:"冻结范围或水位已变化",ARTIFACT_INVALID:"预测工件损坏",RECIPE_UNKNOWN:"配方待核",ASSET_NOT_AVAILABLE:"资产不可用",
     PAGE_INTERRUPTED:"上次补扫在保存进度前中断",RESULT_CHANGED:"已保存的结果发生变化，需要重新核对",ACTIVE_RUN:"已有预测运行",MODEL_GPU_PRESSURE:"模型资源不足"};
 Object.assign(reasons,{STAGE_BASELINE_UNAVAILABLE:"上一代冻结输入不可核验，请保留预测并返回补扫",PUBLICATION_BUSY:"另一个索引构建正在进行，请在完成后重新审核"});
@@ -133,7 +135,8 @@ function showTagOperation(id,kind="auto",changed=()=>{}){
             const cp=r.progress,phase=cp.phase||"PLAN",live=["RUNNING","QUEUED"].includes(r.state);
             const reviewing=kind!=="details" && live && (["REVIEW","AWAITING_REVIEW","REVIEW_FAILED","SUBMIT","PUBLISHING","CONFIRM_COVERAGE"].includes(phase) ||
                 (r.summary && r.summary.overview.preparing));
-            title.textContent=reviewing?"阶段审核与发布":"合集进度与执行详情";
+            const automatic=r.auto_publish&&!cp.stage_id;
+            title.textContent=reviewing?(automatic?"补扫与发布":"阶段审核与发布"):"合集进度与执行详情";
             sub.textContent=r.name;
             const waiting=cp.waiting_job_ids&&cp.waiting_job_ids.length;
             status.textContent=operationStatus(r,phase,live);
@@ -148,6 +151,7 @@ function showTagOperation(id,kind="auto",changed=()=>{}){
                 const back=button("放弃审核，返回补扫",()=>control("return_to_scan"),"放弃审核并返回补扫");
                 if(reviewing){
                     if(phase==="AWAITING_REVIEW" && cp.review){
+                        if(cp.review.auto_verified===false)body.append(element("p","无法确认整代索引仅新增本合集已核验的结果，请核对发布范围。"));
                         const summary=frozenSummary(cp.review,cp);
                         summary.querySelector("details:last-child").append(element("p","操作 "+id));
                         body.append(summary);
@@ -166,6 +170,9 @@ function showTagOperation(id,kind="auto",changed=()=>{}){
                     }else if(["SUBMIT","PUBLISHING","CONFIRM_COVERAGE"].includes(phase)){
                         body.append(element("div",phase==="CONFIRM_COVERAGE"?"正在确认搜索覆盖。":"正在构建新一代索引。旧索引仍可搜索。完成时间以实际构建状态为准，当前不可重复确认。",{class:"notice"}));
                         footer.append(closeView);
+                    }else if(automatic){
+                        body.append(element("p","正在核对发布范围。仅新增本合集已核验的标签时，将自动更新搜索索引。"));
+                        footer.append(closeView);
                     }else{
                         body.append(element("div","正在准备冻结摘要。停止本任务新派发，等待在途步骤结算并核对整代范围。尚无有效发布确认。",{class:"notice"}));
                         const pending=element("button","等待摘要",{disabled:"",type:"button"});
@@ -181,6 +188,7 @@ function showTagOperation(id,kind="auto",changed=()=>{}){
                         ["定向许可",r.paused_execution?"有效":"无"]
                     ]));
                     footer.append(closeView);
+                    if(automatic&&live)body.append(element("p","补扫完成后，仅新增本合集已核验的标签时将自动发布。"));
                     const details=element("details","");
                     details.open=Boolean(expanded);
                     details.append(element("summary","执行详情 · 技术信息与历史任务"),element("small","操作 "+id));

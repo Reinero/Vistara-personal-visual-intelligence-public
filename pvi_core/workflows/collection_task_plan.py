@@ -33,17 +33,14 @@ WHERE f.library_id=? AND f.asset_id>? AND a.retired_at IS NULL
 """
 _PAGE_ORDER = " GROUP BY f.asset_id ORDER BY f.asset_id LIMIT ?"
 PAGE = _PAGE_ROWS + _PAGE_ORDER
-PENDING_PAGE = (
-    _PAGE_ROWS
-    + """
+_PENDING_FILTER = """
 AND f.asset_id<=? AND f.asset_id IN (
     SELECT asset_id FROM tag_prediction_assignments
     WHERE profile_id IN (SELECT value FROM json_each(?))
       AND state='PENDING' AND prediction_id IS NULL AND asset_id>? AND asset_id<=?
 )
 """
-    + _PAGE_ORDER
-)
+PENDING_PAGE = _PAGE_ROWS + _PENDING_FILTER + _PAGE_ORDER
 PAIRS = """
 WITH ids AS MATERIALIZED (SELECT value aid FROM json_each(?)),
 page_artifacts AS MATERIALIZED (
@@ -193,6 +190,8 @@ def preview(
     byte_limit=1024 * 1024,
     pending_through=None,
     through=None,
+    available_only=False,
+    candidate_ids=None,
 ):
     """recipes maps source IDs to caller-selected exact registered recipe IDs.
 
@@ -274,9 +273,15 @@ def preview(
                     return incomplete("SNAPSHOT_CHANGED") | {
                         "publication": "STALE_CONTEXT" if stale else "UNKNOWN"
                     }
-                if pending_through:
+                page_rows = _PAGE_ROWS + (" AND f.status='AVAILABLE'" if available_only else "")
+                if candidate_ids is not None:
                     page = rows(
-                        PENDING_PAGE,
+                        page_rows + " AND f.asset_id IN (SELECT value FROM json_each(?))" + _PAGE_ORDER,
+                        (library_id, after, json.dumps(candidate_ids), limit + 1),
+                    )
+                elif pending_through:
+                    page = rows(
+                        page_rows + _PENDING_FILTER + _PAGE_ORDER,
                         (
                             library_id,
                             after,
@@ -288,9 +293,9 @@ def preview(
                         ),
                     )
                 elif through is not None:
-                    page = rows(_PAGE_ROWS + " AND f.asset_id<=?" + _PAGE_ORDER, (library_id, after, through, limit + 1))
+                    page = rows(page_rows + " AND f.asset_id<=?" + _PAGE_ORDER, (library_id, after, through, limit + 1))
                 else:
-                    page = rows(PAGE, (library_id, after, limit + 1))
+                    page = rows(page_rows + _PAGE_ORDER, (library_id, after, limit + 1))
                 more = len(page) > limit
                 page = page[:limit]
                 assets = {r["asset_id"]: r for r in page}

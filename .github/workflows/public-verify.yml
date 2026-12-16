@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Check source manifest and revision
@@ -41,10 +41,11 @@ jobs:
           uv run --no-sync python -c "import faiss, onnxruntime; from services.api.app import create_app; from services.webui.delivery import ready; from services.api.collection_tag_operations import register_tag_operations; assert ready()"
           uv run --no-sync python -m pytest -q --junitxml=people.xml tests/test_people_ann.py tests/test_people_capacity.py tests/test_people_recovery.py
           python -c "import xml.etree.ElementTree as ET; assert not ET.parse('people.xml').findall('.//skipped')"
+          uv run --no-sync python -m pytest -q tests/test_security_maintenance.py
           uv run --no-sync ruff check --select E9,F63,F7,F82 scripts/ci scripts/public_delivery
           uv run --no-sync python -m pytest -q -rs --junitxml=python-results.xml tests/test_api.py tests/test_people_home.py tests/test_job_queue_schedule.py tests/test_tag_query_pages.py tests/test_collection_task_plan.py tests/test_system_logs.py::test_activity_distinguishes_publication_review_and_thumbnail_work
           python scripts/public_delivery/check_required.py python python-results.xml
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: failure() && hashFiles('python-results.xml') != ''
         with:
           name: python-failure-${{ github.run_attempt }}
@@ -54,10 +55,10 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24.14.1'
           cache: npm
@@ -67,7 +68,7 @@ jobs:
       - run: ./apps/client/build.ps1 -Install
       - run: python scripts/ci/check_client_build.py
       - run: cargo check --locked --manifest-path prototype/tauri/Cargo.toml
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: failure() && hashFiles('node-results.xml') != ''
         with:
           name: node-failure-${{ github.run_attempt }}

@@ -3,29 +3,47 @@ on:
   schedule:
     - cron: '21 3 * * 2'
   workflow_dispatch:
+    inputs:
+      release_check:
+        description: Run the release gate and retain the raw scan results
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      release_check:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   dependencies:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932
-        with:
-          scan-args: |-
-            scan
-            source
-            --format=json
-            --output=osv-results.json
-            --lockfile=uv.lock
-            --lockfile=apps/client/package-lock.json
-            --lockfile=prototype/tauri/Cargo.lock
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always() && hashFiles('osv-results.json') != ''
+      - name: Verify scanner and assess locked inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee "$RUNNER_TEMP/security.log") 2>&1
+          bin="$RUNNER_TEMP/osv-scanner"
+          curl --fail --silent --show-error --location --proto '=https' --retry 2 --max-time 180 https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 -o "$bin"
+          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $bin" | sha256sum -c -
+          chmod +x "$bin"
+          python3 scripts/ci/security_scan.py "$bin" "$RUNNER_TEMP/osv-results"
+      - name: Preserve scan evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: osv-results
-          path: osv-results.json
+          path: |
+            ${{ runner.temp }}/security.log
+            ${{ runner.temp }}/osv-results/
+          if-no-files-found: error
           retention-days: 14
+      - name: Report raw findings on independent scans
+        if: always() && !inputs.release_check
+        run: |
+          python3 -c 'import json,os,pathlib,sys; r=json.loads((pathlib.Path(os.environ["RUNNER_TEMP"])/"osv-results/assessment.json").read_bytes()); sys.exit(int(bool(r["errors"]) or any(r["exit_codes"].values())))'

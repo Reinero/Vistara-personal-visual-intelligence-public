@@ -1,5 +1,8 @@
 """SQL-owned manual album facts and rebuildable membership projection."""
 
+import hashlib
+from types import MappingProxyType
+
 from sqlalchemy import text
 
 from pvi_core.kernel.manual_albums import MAX_MEMBERS, MAX_ORDINAL, move_order, read_event, replay
@@ -10,6 +13,32 @@ from pvi_core.kernel.types import now, uid
 class ManualAlbumRecords:
     def __init__(self, store):
         self.store = store
+        self._last_read = None
+
+    def read_members(self, tx, identity):
+        """Reuse one verified order, never a visibility or availability decision."""
+        current = self.current(tx, identity)
+        # A revision alone cannot detect modified event payloads or projections.
+        # Hash every persisted column in the caller's snapshot, streaming rather
+        # than retaining large historical MOVE payloads between requests.
+        prior = self._last_read
+        digest = hashlib.sha256()
+        for table, order in (("manual_album_events", "revision"), ("manual_album_members", "ordinal")):
+            digest.update(table.encode())
+            rows = tx.connection.exec_driver_sql(
+                f"SELECT * FROM {table} WHERE album_id=? ORDER BY {order}", (identity,)
+            )
+            for row in rows:
+                digest.update(repr(tuple(row)).encode("utf8"))
+                digest.update(b"\n")
+        key = (current, digest.digest())
+        if prior and prior[0] == key:
+            return current, prior[1]
+        history = self.history(tx, identity)
+        ordered = sorted(history["members"].values(), key=lambda m: m["ordinal"])
+        members = tuple(MappingProxyType(m) for m in ordered)
+        self._last_read = (key, members)
+        return current, members
 
     def current(self, tx, identity):
         row = (

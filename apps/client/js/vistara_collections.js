@@ -322,7 +322,8 @@ function collections({history,status,showPreview,cleanup,digikam,location,scan,h
                     <div class="bar green"><i style="width:${facePct}%"></i></div>
                     <strong>${facePct}%</strong>
                   </div>
-                  ${col.gapCount > 0 ? `<span class="tiny muted">标签待补 ${nf(col.gapCount)} 张</span>` : `<span class="tiny" style="color:var(--green)">标签无已知缺口</span>`}
+                  ${state.checkStatus==="stale" ? `<span class="tiny muted">上次统计待补 ${nf(col.gapCount)} 张</span>` :
+                      col.gapCount > 0 ? `<span class="tiny muted">标签待补 ${nf(col.gapCount)} 张</span>` : `<span class="tiny" style="color:var(--green)">标签无已知缺口</span>`}
                 ` : `<span class="tiny muted">覆盖率待核验 · 使用完成度检查</span>`}
               </div>
 
@@ -611,6 +612,8 @@ function collections({history,status,showPreview,cleanup,digikam,location,scan,h
             revision=[sync.catalog_revision,sync.prediction_revision,sync.people_revision,
                 items.map(l=>[l.library_id,l.revision]).join()].join("/");
             const cached=statistics.get(coverageKey);
+            const finished=state.collections.some(c=>c.tasks.some(t=>t.overview&&t.state!=="PARTIAL"&&
+                !active.items.some(next=>next.id===t.id)));
             if((cached||{}).data&&!["checking","failed"].includes(state.checkStatus)){
                 state.coverage=cached.data;state.when=cached.time;
                 state.checkStatus=cached.revision===revision?"checked":"stale";
@@ -639,6 +642,7 @@ function collections({history,status,showPreview,cleanup,digikam,location,scan,h
                 status.textContent="合集已变化，请重新选择并核对路径。";
             }
             state.loaded=true;
+            if(finished&&state.checkStatus==="stale")void check();
         }catch(e){
             if(current!==serial)return;
             state.online=false;
