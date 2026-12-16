@@ -913,6 +913,7 @@ def create_app(container, token: str, *, request_shutdown=None, external_mcp=Non
 
     app.add_middleware(
         DesktopFrontend, port=c.settings.api.port, token=token, sessions=ui_sessions, request_shutdown=request_shutdown,
+        read_detail=detail, navigation=app.state.browse_navigation,
         read_thumbnail=lambda asset_id: gallery_thumbnail_bytes(c.assets, asset_id),
         gif_playback=app.state.browse_navigation.gif_playback,
     )

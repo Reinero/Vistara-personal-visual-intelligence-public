@@ -13,8 +13,10 @@ from alembic.config import Config
 from sqlalchemy import Connection, create_engine, event, text
 from sqlalchemy.exc import OperationalError
 
+from pvi_core.kernel.browse_timing import elapsed, measure
 from pvi_core.kernel.time_bounds import iso_utc_nanoseconds
 from pvi_core.kernel.types import PVIError, now, uid
+from pvi_core.platform.adapters.write_samples import samples
 
 SCHEMA_HEAD = "0047_prediction_run_lookup"
 
@@ -214,16 +216,26 @@ class Database:
 
     @contextmanager
     def read(self):
+        start = time.perf_counter()
         with self.engine.connect() as conn:
-            conn.exec_driver_sql("BEGIN")
+            elapsed("connect", start)
+            with measure("begin"):
+                conn.exec_driver_sql("BEGIN")
             try:
-                yield SQLTransaction(conn)
+                with measure("read"):
+                    yield SQLTransaction(conn)
             finally:
-                conn.rollback()
+                with measure("rollback"):
+                    conn.rollback()
 
     @contextmanager
     def write(self):
+        trace = samples.remaining
+        if trace:
+            wall, start = time.time(), time.perf_counter()
         with self.engine.connect() as conn:
+            if trace:
+                connected = time.perf_counter()
             try:
                 conn.exec_driver_sql("BEGIN IMMEDIATE")
             except OperationalError as exc:
@@ -231,12 +243,18 @@ class Database:
                 if code & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
                     raise PVIError("DATABASE_BUSY", "Database write lock is temporarily busy", 503) from exc
                 raise
+            if trace:
+                acquired = time.perf_counter()
             try:
                 yield SQLTransaction(conn)
+                if trace:
+                    ready = time.perf_counter()
                 conn.commit()
             except BaseException:
                 conn.rollback()
                 raise
+            if trace:
+                samples.record(wall, start, connected, acquired, ready, time.perf_counter())
 
     def revision(self, tx, name="catalog"):
         value = tx.connection.execute(

@@ -1,6 +1,7 @@
 "use strict";
 
 const router = require("../router.js");
+const preview = require("../pvi_detail_preview.js");
 const views = require("../util/views.js");
 const uri = require("../util/uri.js");
 const keyboard = require("../util/keyboard.js");
@@ -16,6 +17,8 @@ const template = views.getTemplate("post-main");
 const pvi = require("../pvi_browse.js");
 const personalLibrary = require("../pvi_library.js");
 const detailWorkspace = require("../vistara_detail.js");
+
+let lastDisplay = -Infinity;
 
 class PostMainView {
     constructor(ctx) {
@@ -54,11 +57,38 @@ class PostMainView {
 
         if (ctx.loadedImage.dataset.pviPreviewPlaceholder) {
             const fallback = ctx.loadedImage;
-            ctx.image.then(image => this._postContentControl.replacePrepared(fallback, image)).catch(() => {
-                if (!sourceNode.isConnected) return;
+            ctx.image.then(image => {
+                if (!ctx.isSelected()) return preview.release(image);
+                this._postContentControl.replacePrepared(fallback, image);
+                if (image.dataset.pviPsdFit) {
+                    // Superseded pages never start an upgrade. The authorized
+                    // fit remains usable when a larger composite is unsupported.
+                    let high;
+                    const timer = setTimeout(() => {
+                        if (!ctx.isSelected() || !image.isConnected) return;
+                        high = preview.prepare(ctx.post.id, false, true, true);
+                        high.promise.then(frame => {
+                            if (!ctx.isSelected()) return preview.release(frame);
+                            this._postContentControl.replacePrepared(image, frame);
+                        }).catch(() => {
+                            if (ctx.isSelected() && image.isConnected) {
+                                const message = sourceNode.querySelector(".pvi-image-error");
+                                message.hidden = false;
+                                message.textContent = "高清合成图暂不可用，当前显示适屏预览。";
+                            }
+                        });
+                    }, 650);
+                    views.monitorNodeRemoval(image, () => {
+                        clearTimeout(timer);
+                        if (high) high.abort.abort();
+                    });
+                }
+            }).catch(error => {
+                if (!ctx.isSelected() || !sourceNode.isConnected || error.name === "AbortError") return;
                 const message = sourceNode.querySelector(".pvi-image-error");
                 message.hidden = false;
-                message.textContent = fallback.naturalWidth ? "清晰预览暂不可读，当前显示缩略图。" : "图片暂不可读。";
+                message.textContent = (error.message || "图片暂不可读。")
+                    + (fallback.naturalWidth ? "当前显示缩略图。" : "");
             });
         }
         this._postNotesOverlayControl = new PostNotesOverlayControl(
@@ -71,7 +101,29 @@ class PostMainView {
         }
 
         this._installSidebar(ctx);
-        pvi.postTags(sidebarNode, ctx.parameters, ctx.post.id, ctx.navigation, detailWorkspace.fileInfo(ctx.post));
+        // File metadata, people, feedback and tag reads are independent of the
+        // visible frame. Superseded pages must never start those fan-outs.
+        let inspectorMounted = false;
+        const loadInspector = () => {
+            if (!inspectorMounted && ctx.isSelected() && sidebarNode.isConnected) {
+                inspectorMounted = true;
+                pvi.postTags(sidebarNode, ctx.parameters, ctx.post.id, ctx.navigation, detailWorkspace.fileInfo(ctx.post));
+            }
+        };
+        if (ctx.editMode) loadInspector();
+        else {
+            // A sequence of short visits otherwise launches four competing
+            // library reads per frame. Explicit interaction always wins.
+            const now = performance.now();
+            const delay = now - lastDisplay < 750 ? 650 : 210;
+            lastDisplay = now;
+            const timer = setTimeout(loadInspector, delay);
+            views.monitorNodeRemoval(sidebarNode, () => clearTimeout(timer));
+            sidebarNode.addEventListener("pointerdown", loadInspector, {once:true});
+            sidebarNode.addEventListener("focusin", loadInspector, {once:true});
+            detailLayout.inspectorToggle.addEventListener("click", loadInspector, {once:true});
+            ctx.ensureInspector = loadInspector;
+        }
         this._installCommentForm();
         this._installComments(ctx.post.comments);
 

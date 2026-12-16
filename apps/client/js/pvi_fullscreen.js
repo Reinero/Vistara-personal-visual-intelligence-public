@@ -48,8 +48,8 @@ function register() {
             }
             return frame;
         }
-        function preview(asset) {
-            const entry = prepare(asset);
+        function preview(asset, background = false) {
+            const entry = prepare(asset, false, false, false, background);
             entry.ready = false;
             entry.promise.then(() => {entry.ready = true;}, () => {});
             return entry;
@@ -148,6 +148,7 @@ function register() {
             if (loadingThumbnail && loadingThumbnail !== image) loadingThumbnail.removeAttribute("src");
             loadingThumbnail = null;
             let entry = cache.get(asset);
+            if (entry) entry.background = false;
             cache.delete(asset);
             activePreview = entry;
             function paint(replacement) {
@@ -181,7 +182,7 @@ function register() {
                     if (!keep.includes(id)) { cache.delete(id); discard(old); }
                 }
                 for (const id of keep) if (!cache.has(id)) {
-                    const warm = preview(id);
+                    const warm = preview(id, true);
                     cache.set(id,warm);
                     warm.promise.catch(() => { if (cache.get(id) === warm) cache.delete(id); });
                 }
@@ -284,7 +285,7 @@ function register() {
             const home = tile.dataset.home;
             return [tile.dataset.assetId, tile, {home,source:home ? JSON.parse(home).source : undefined}];
         }
-        const detail = document.querySelector(".post-view [data-asset-id]");
+        const detail = document.querySelector(".post-view:not([inert]) [data-asset-id]");
         if (detail)
             return [
                 detail.dataset.assetId,

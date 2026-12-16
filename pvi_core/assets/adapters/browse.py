@@ -41,11 +41,15 @@ class CatalogBrowse:
             if key in self._import_pages:
                 self._import_pages.move_to_end(key)
                 return self._import_pages[key]
-            ids = tuple(tx.connection.execute(keys_query, args | {"size": IMPORTED_ID_CACHE_LIMIT + 1}).scalars())
-            total = len(ids)
-            if total > IMPORTED_ID_CACHE_LIMIT:
-                total = tx.connection.execute(count_query, args).scalar_one()
-                ids = ids[:IMPORTED_ID_CACHE_LIMIT]
+        ids = tuple(tx.connection.execute(keys_query, args | {"size": IMPORTED_ID_CACHE_LIMIT + 1}).scalars())
+        total = len(ids)
+        if total > IMPORTED_ID_CACHE_LIMIT:
+            total = tx.connection.execute(count_query, args).scalar_one()
+            ids = ids[:IMPORTED_ID_CACHE_LIMIT]
+        # Never block a cached navigation behind a different scope's SQL.
+        with self._import_pages_lock:
+            if key in self._import_pages:
+                return self._import_pages[key]
             while self._import_pages and (
                 len(self._import_pages) >= 3
                 or len(ids) + sum(len(entry[0]) for entry in self._import_pages.values()) > PAGE_ID_CACHE_LIMIT
@@ -268,12 +272,26 @@ class CatalogBrowse:
                 for clause in normalized["catalog_clauses"]
             ]
         store_id = self.store.local_user(tx)
+        key_revisions = revisions
+        if ids and navigation and navigation.get("ids_only") and not candidate_ids:
+            # Scope only the internal identity cache. Public cursors, visibility
+            # and media tickets keep their independent revision checks.
+            names = ["catalog-files:all", *("catalog-files:" + lib for lib in sorted(set(ids)))]
+            counts = dict(tx.connection.exec_driver_sql(
+                "SELECT name,CAST(value AS INTEGER) FROM app_state WHERE name IN (SELECT value FROM json_each(?))",
+                (json.dumps(names),),
+            ).all())
+            key_revisions = {
+                **revisions,
+                "catalog": revisions["catalog"] - counts.get(names[0], 0),
+                "files": [counts.get(name, 0) for name in names[1:]],
+            }
         signature = checksum(
             {
                 "read_version": 3,
                 "store_id": store_id,
                 "filters": normalized,
-                "revisions": revisions,
+                "revisions": key_revisions,
                 "candidate_ids": candidate_ids,
                 **({"people": people_revision} if people_revision is not None else {}),
             }
@@ -353,7 +371,8 @@ class CatalogBrowse:
                 WHERE f.asset_id=a.asset_id AND f.status='AVAILABLE' AND l.enabled=1{library_filter}
             )"""
         simple_modified = (
-            stream and original_scope is None and not scoped_order and grouping == "none"
+            (stream or (navigation and navigation.get("ids_only")))
+            and original_scope is None and not scoped_order and grouping == "none"
             and len(where) == unscoped + len(directory_where) + len(date_where)
             and (sort_keys == [f"modified_{direction.lower()}"] or not sort_keys and sort_name == "modified")
         )
@@ -361,17 +380,37 @@ class CatalogBrowse:
             directory_filters = "".join(" AND " + predicate for predicate in directory_where)
             # Resolve the same available file as the full browse query, without sorting
             # the wide per-copy records or looking up organization events.
-            ordered = f"""SELECT a.asset_id FROM assets a JOIN asset_visibility v USING(asset_id)
-                JOIN asset_files chosen ON chosen.file_id = (
-                    SELECT f.file_id FROM asset_files f JOIN libraries l USING(library_id)
-                    WHERE f.asset_id=a.asset_id AND f.status='AVAILABLE' AND l.enabled=1
-                    {library_filter}{directory_filters}
-                    ORDER BY f.normalized_path,f.file_id LIMIT 1
+            # Drive from the matching files. A correlated lookup can scan the
+            # same library once per asset on a single-library HDD catalog.
+            ordered = f"""WITH ordered_files AS (
+                SELECT f.asset_id, f.mtime_ns,
+                    row_number() OVER (PARTITION BY f.asset_id ORDER BY f.normalized_path,f.file_id) AS choice
+                FROM asset_files f JOIN libraries l USING(library_id)
+                JOIN assets a USING(asset_id) JOIN asset_visibility v USING(asset_id)
+                WHERE f.status='AVAILABLE' AND l.enabled=1 AND v.hidden=0
+                    {library_filter}{directory_filters}{dates}
                 )
-                WHERE v.hidden=0{dates}
-                ORDER BY chosen.mtime_ns {direction} NULLS LAST,a.asset_id {direction}"""
-            ids_in_order = tx.connection.execute(statement(ordered), args).scalars()
-            return ({"asset_id": identity} for identity in ids_in_order)
+                SELECT asset_id FROM ordered_files WHERE choice=1
+                ORDER BY mtime_ns {direction} NULLS LAST,asset_id {direction}"""
+            if stream:
+                ids_in_order = tx.connection.execute(statement(ordered), args).scalars()
+                return ({"asset_id": identity} for identity in ids_in_order)
+            # Same authorized scope and total ordering as stream_browse. Reuse
+            # the bounded, revision-keyed cache only for identity-only adjacency.
+            from pvi_core.kernel.navigation import film_window
+            ordered_ids, count = self.imported_ids(
+                tx, ("adjacent-modified", signature), statement(ordered + " LIMIT :size"),
+                statement("SELECT count(*) FROM (" + ordered + ")"), args,
+            )
+            if count == len(ordered_ids):
+                current = navigation["current_asset_id"]
+                require(current in ordered_ids, "NAVIGATION_CURRENT_UNAVAILABLE")
+                position = ordered_ids.index(current)
+                start, size = film_window(count, position)
+                span_start = max(0, min(position - 48, count - 96))
+                return {"items": [{"asset_id": i} for i in ordered_ids[start:start + size]],
+                        "position": position, "total_count": count, "window_start": start,
+                        "span": {"start": span_start, "ids": list(ordered_ids[span_start:span_start + 96])}}
         page_index = None
         fast_home = paged_imports and not body["formats"] and not date_where and navigation is None and not stream and (
             not ids or not tx.connection.execute(statement("""

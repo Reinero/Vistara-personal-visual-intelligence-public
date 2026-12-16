@@ -32,8 +32,8 @@ class Assets:
     def rendition_content(self, sha, name):
         return self.files.rendition_content(sha, name)
 
-    def generate_rendition(self, raw, sha, name, guard, *, frozen=None):
-        return self.files.generate_rendition(raw, sha, name, guard, frozen=frozen)
+    def generate_rendition(self, raw, sha, name, guard, *, frozen=None, on_preview=None):
+        return self.files.generate_rendition(raw, sha, name, guard, frozen=frozen, on_preview=on_preview)
 
     def navigation_file(self, tx, item, sha256):
         from pvi_core.kernel.tag_types import require

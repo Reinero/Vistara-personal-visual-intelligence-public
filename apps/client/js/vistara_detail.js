@@ -248,10 +248,54 @@ function structure(root, ctx) {
 
 let relativeNavigation = null;
 let relativeView = null;
+let opening = null;
+
+function beginNavigation(route, editMode) {
+    const old = document.querySelector(".post-view");
+    if (old) old.inert = true;
+    if (!editMode && !relativeView) opening = {route, steps: []};
+}
+
+function commitNavigation(route) {
+    const target = new URL(route.canonicalPath, location.href);
+    const matches = () => location.pathname === target.pathname && location.search === target.search;
+    // Never present a new editable view when history writes are being
+    // throttled. Only a still-current intent may retry or replace a route.
+    const push = route.pendingPost || (relativeNavigation && relativeNavigation.route === route);
+    function commit() {
+        if (router.ctx !== route) return false;
+        if (!matches()) {
+            try {
+                if (push) route.pushState();
+                else route.replaceState();
+            } catch (error) {
+                if (error.name !== "SecurityError") throw error;
+            }
+        }
+        return matches();
+    }
+    if (commit()) return true;
+    return new Promise(resolve => {
+        let remaining = 40;
+        function retry() {
+            if (router.ctx !== route) return resolve(false);
+            if (commit()) return resolve(true);
+            if (--remaining) setTimeout(retry, 250);
+            else {
+                resolve(false);
+                location.replace(route.canonicalPath);
+            }
+        }
+        setTimeout(retry, 100);
+    });
+}
+
 let filmWheelAt = -Infinity;
 
 router.exit(null, (_, next) => {
+    opening = null;
     if (!relativeNavigation || !relativeNavigation.dispatching) {
+        if (relativeNavigation) clearTimeout(relativeNavigation.timer);
         relativeNavigation = null;
         relativeView = null;
     }
@@ -259,19 +303,34 @@ router.exit(null, (_, next) => {
 });
 
 document.addEventListener("keydown", event => {
-    if (!relativeView || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey
+    if ((!relativeView && (!opening || opening.route !== router.ctx)) || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey
         || !settings.get().keyboardShortcuts || document.querySelector("dialog[open]")
         || (event.target instanceof Element
             && event.target.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])"))) return;
     const backward = event.key === "ArrowLeft" || event.key === "a";
     if (!backward && event.key !== "ArrowRight" && event.key !== "d") return;
     event.preventDefault();
-    stepRelative(relativeView, backward ? -1 : 1);
+    const step = backward ? -1 : 1;
+    if (relativeView) stepRelative(relativeView, step, event.repeat);
+    else if (opening.steps.length < 2048) opening.steps.push(step);
 }, true);
 
-function advanceRelative(intent) {
+function skipIntermediate(route, around, id) {
+    const intent = relativeNavigation;
+    if (!around || !intent || intent.route !== route || !intent.loading || !intent.pending) return false;
+    // Use the checked adjacent result to fold key repeats. Never build a page
+    // or issue media requests for a target the user has already passed.
+    intent.loading = false;
+    intent.position = around.position;
+    advanceRelative(intent, {post: {id}, parameters: route.parameters, filmstrip: around.filmstrip,
+        nextPostId: around.next && around.next.id, prevPostId: around.prev && around.prev.id,
+        getPostUrl: intent.view.getPostUrl});
+    return router.ctx !== route;
+}
+
+function advanceRelative(intent, view = intent.view) {
     if (relativeNavigation !== intent || intent.loading || router.ctx !== intent.route) return;
-    const view = intent.view;
+    if (intent.timer) return;
     const direction = Math.sign(intent.pending);
     const strip = view.filmstrip || [];
     const current = strip.indexOf(view.post.id);
@@ -287,13 +346,14 @@ function advanceRelative(intent) {
     if (Number.isInteger(intent.position)) intent.position += steps;
     intent.loading = intent.dispatching = true;
     try {
-        intent.route = router.show(view.getPostUrl(id, view.parameters));
+        // History follows a committed view, never an intermediate intent.
+        intent.route = router.show(view.getPostUrl(id, view.parameters), undefined, false);
     } finally {
         intent.dispatching = false;
     }
 }
 
-function stepRelative(view, direction) {
+function stepRelative(view, direction, repeated = false) {
     const route = router.ctx;
     if (!relativeNavigation || relativeNavigation.route !== route || relativeNavigation.view !== view) {
         relativeNavigation = {view, route, loading: false, dispatching: false, position: view.position, pending: 0};
@@ -304,11 +364,22 @@ function stepRelative(view, direction) {
         const target = Math.max(0, Math.min(view.totalCount - 1, intent.position + intent.pending));
         intent.pending = target - intent.position;
     }
-    advanceRelative(intent);
+    if (repeated && !intent.loading && !intent.timer) {
+        // Bound dispatch frequency during OS key repeat. Retain every step
+        // in the clamped target and flush the last one even after key-up.
+        intent.timer = setTimeout(() => {
+            intent.timer = null;
+            advanceRelative(intent);
+        }, 135);
+    } else advanceRelative(intent);
 }
 
 function cancelRelative() {
-    if (relativeNavigation && relativeNavigation.route === router.ctx) relativeNavigation = null;
+    opening = null;
+    if (relativeNavigation && relativeNavigation.route === router.ctx) {
+        clearTimeout(relativeNavigation.timer);
+        relativeNavigation = null;
+    }
 }
 
 function connect(root, layout, control, ctx, previous, next) {
@@ -351,8 +422,18 @@ function connect(root, layout, control, ctx, previous, next) {
 
     const filmToggle = withIcon(button("底片条", () => showFilm(film.hidden)), "film");
     filmToggle.setAttribute("aria-controls", film.id);
+    // The strip owns no access rights. Only the current, visible strip
+    // requests its thumbnails. Keep the buttons usable during key repeat.
+    const thumbnails = [];
+    function loadFilm() {
+        if (film.hidden || !root.isConnected || router.ctx !== route) return;
+        for (const [image, src] of thumbnails.splice(0)) image.src = src;
+    }
+    film.addEventListener("pointerenter", loadFilm);
+    film.addEventListener("focusin", loadFilm);
     function showFilm(open) {
         film.hidden = !open;
+        if (open) loadFilm();
         filmToggle.setAttribute("aria-expanded", String(open));
         sessionStorage.setItem("pvi-detail-film", open ? "open" : "closed");
     }
@@ -371,7 +452,8 @@ function connect(root, layout, control, ctx, previous, next) {
             const navigate = ctx.editMode ? ctx.getPostEditUrl : ctx.getPostUrl;
             const item = current ? element("div", "", {"aria-current":"true", title:label})
                 : button("", () => router.show(navigate(id, ctx.parameters)), "底片 · " + label);
-            const thumbnail = element("img", "", {src:"/media/" + encodeURIComponent(id) + "/thumbnail", alt:"", decoding:"async"});
+            const thumbnail = element("img", "", {alt:"", decoding:"async", fetchpriority:"low"});
+            thumbnails.push([thumbnail, "/media/" + encodeURIComponent(id) + "/thumbnail"]);
             thumbnail.addEventListener("load", () => {
                 const ratio = thumbnail.naturalWidth / thumbnail.naturalHeight;
                 item.style.setProperty("--film-width", Math.round(51 * Math.max(.78, Math.min(1.8, ratio))) + "px");
@@ -427,7 +509,23 @@ function connect(root, layout, control, ctx, previous, next) {
         left.disabled = !ctx.prevPostId;
         right.disabled = !ctx.nextPostId;
         showNeighbors();
+        if (!film.hidden) {
+            const timer = setTimeout(loadFilm, 360);
+            monitorNodeRemoval(film, () => clearTimeout(timer));
+        }
         relativeView = ctx.editMode ? null : ctx;
+        if (opening && opening.route === route && relativeView) {
+            const steps = opening.steps;
+            opening = null;
+            // Replay boundary clamps in order, then move once to the final
+            // target. A left press at the start cannot eat a later right press.
+            let target = ctx.position;
+            for (const step of steps) target = Math.max(0, Math.min(ctx.totalCount - 1, target + step));
+            if (target !== ctx.position) {
+                stepRelative(ctx, target - ctx.position);
+                return;
+            }
+        }
         const intent = relativeNavigation;
         if (intent && intent.route === route && intent.loading) {
             intent.view = ctx;
@@ -523,12 +621,13 @@ function connect(root, layout, control, ctx, previous, next) {
         ["i", () => inspectorToggle.click()],
         ["b", () => changeBackdrop(backgrounds[(backgrounds.indexOf(background) + 1) % backgrounds.length])],
         ["f", () => {
+            if (ctx.ensureInspector) ctx.ensureInspector();
             const favorite = root.querySelector(".vistara-rating-favorite");
             if (favorite) favorite.click();
         }],
     ]);
     function onShortcut(event) {
-        if (!root.isConnected || !settings.get().keyboardShortcuts || event.defaultPrevented
+        if (router.ctx !== route || root.inert || !root.isConnected || !settings.get().keyboardShortcuts || event.defaultPrevented
             || event.ctrlKey || event.altKey || event.metaKey || event.isComposing
             || document.querySelector("dialog[open]")
             || (event.target instanceof HTMLElement && (event.target.isContentEditable
@@ -544,4 +643,4 @@ function connect(root, layout, control, ctx, previous, next) {
     applyFit(fit);
 }
 
-module.exports = {structure, connect, fileInfo, stepRelative, cancelRelative};
+module.exports = {structure, connect, fileInfo, stepRelative, cancelRelative, skipIntermediate, beginNavigation, commitNavigation};

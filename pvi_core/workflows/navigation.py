@@ -1,5 +1,6 @@
 """Read-only continuous navigation composed from catalog and collection ports."""
 
+from collections import OrderedDict
 import hashlib
 import io
 import time
@@ -13,13 +14,16 @@ from pvi_core.assets.raster import (
     BROWSER_ORIGINAL_FORMATS,
     MIME,
     animated_webp,
+    preview_guard,
     psd_display_composite,
     raster_source,
 )
 from pvi_core.collections.mixed_rule import base_only
+from pvi_core.kernel.browse_timing import measure
 from pvi_core.kernel.navigation import NavigationTokens, film_neighbors
 from pvi_core.kernel.tag_types import canonical, checksum, require
 from pvi_core.kernel.types import PVIError
+from pvi_core.workflows.detail_scheduler import DetailScheduler
 
 MEDIA_BUDGET = 128 * 1024**2
 ORIGINAL_SUPPORTED_BYTES = 32 * 1024**2
@@ -33,8 +37,9 @@ class BrowseNavigation:
         self.store, self.assets, self.manual, self.albums = store, assets, manual, albums
         self.tokens = NavigationTokens()
         self.slots = BoundedSemaphore(2)
+        self.details = DetailScheduler(self.slots)
         self.psd_lock = Lock()
-        self.psd_cached = None
+        self.psd_cached = OrderedDict()
 
     def stamp(self, tx, origin, *, detail=False):
         value = {k: self.store.revision(tx, k) for k in ("catalog", "asset_user", "capability")}
@@ -102,6 +107,8 @@ class BrowseNavigation:
         filters = BrowseFilters().model_dump() | {"cursor": None, "limit": 3}
         if origin["kind"] == "CATALOG":
             filters.update(BrowseFilters.model_validate(origin["filters"]).model_dump())
+            if filmstrip and body["action"] == "OPEN":
+                navigation["ids_only"] = True
             return self.assets.browse_navigation(tx, filters, navigation)
         if origin["kind"] == "QUERY":
             result = self.albums.catalog_query.execute(
@@ -234,7 +241,7 @@ class BrowseNavigation:
             "total_count": result["total_count"],
         }
 
-    def adjacent(self, body):
+    def adjacent(self, body, *, include_span=False):
         origin = body["origin"]
         with self.store.read() as tx:
             stamp = self.stamp(tx, origin, detail=True)
@@ -244,9 +251,24 @@ class BrowseNavigation:
         ids = [item["asset_id"] for item in result["items"]]
         return film_neighbors(ids, result["position"], result["total_count"], result["window_start"]) | {
             "projection": stamp.get("projection"), "sourceSet": stamp.get("source_set"),
+            **({"span": result["span"]} if include_span and "span" in result else {}),
         }
 
-    def present(self, item, origin, stamp, expires, original_allowed=False):
+    def desktop_ticket(self, asset_id, variant):
+        """Same catalog qualification as asset-only detail, scoped to one display variant."""
+        require(variant in {"detail", "psd-composite"}, "NAVIGATION_CONTEXT_INVALID", status=403)
+        origin = {"kind": "CATALOG", "filters": {}}
+        filters = BrowseFilters().model_dump() | {"cursor": None, "limit": 1}
+        with self.store.read() as tx:
+            stamp = self.detail_stamp(tx, False)
+            rows = self.assets.browse_candidates(tx, filters, [asset_id])["items"]
+            require(rows, "NAVIGATION_CURRENT_UNAVAILABLE", "当前原图不可用。", 404)
+        item = self.present(rows[0], origin, stamp, time.time() + 1800, display=variant)
+        with self.store.read() as tx:
+            self.assert_stamp(tx, origin, stamp)
+        return item
+
+    def present(self, item, origin, stamp, expires, original_allowed=False, *, display=None):
         public = {
             k: item[k]
             for k in (
@@ -279,10 +301,14 @@ class BrowseNavigation:
             and item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES
             and item["size"] <= 32 * 1024**2
         )
-        preview, digest = self.preview(item["asset_id"])
-        public["renditions"] = {
-            name: self.assets.rendition_metadata(item["sha256"], name) for name in ("fit1600", "fit2560")
-        }
+        # Private display tickets cannot read thumbnails, originals or fit2560.
+        # Do not read a second derivative from the HDD just to discard it.
+        preview, digest = self.preview(item["asset_id"]) if display is None else ({}, None)
+        recipes = ("fit1600", "fit2560") if display is None else (("fit1600",) if display == "detail" else ())
+        with measure("manifest"):
+            public["renditions"] = {
+                name: self.assets.rendition_metadata(item["sha256"], name) for name in recipes
+            }
         if digest:
             preview["content_hash"] = digest
         public.update(anchor=item["asset_id"], preview=preview)
@@ -337,6 +363,10 @@ class BrowseNavigation:
             if original_allowed
             else ["preview", "fit1600", "fit2560"],
         }
+        if display:
+            require(display != "psd-composite" or item["format"] == "PSD",
+                    "NAVIGATION_CONTEXT_INVALID", status=403)
+            ticket["variants"] = [display]
         public["media_ticket"] = self.tokens.seal("media", ticket)
         return public
 
@@ -408,16 +438,21 @@ class BrowseNavigation:
         return value["file"], value["sha256"]
 
     def _psd_composite(self, binding, digest):
-        # Retain one verified encoded frame in memory for repeated detail/fullscreen visits.
-        with self.psd_lock:
-            if self.psd_cached is not None and self.psd_cached[0] == digest:
-                self.assets.verify_navigation_source(binding)
-                return self.psd_cached[1]
-            with self.assets.navigation_source(binding) as source:
-                data = psd_display_composite(source, 32 * 1024**2)
-            self.describe(data)
-            self.psd_cached = digest, data
-            return data
+        # Several small composites can share the previous single-frame byte budget.
+        budget = 32 * 1024**2
+        if digest in self.psd_cached:
+            self.assets.verify_navigation_source(binding)
+            self.psd_cached.move_to_end(digest)
+            return self.psd_cached[digest]
+        with self.assets.navigation_source(binding) as source:
+            data = psd_display_composite(source, 32 * 1024**2)
+        self.describe(data)
+        while self.psd_cached and (len(self.psd_cached) >= 8 or
+                len(data) + sum(map(len, self.psd_cached.values())) > budget):
+            self.psd_cached.popitem(last=False)
+        if len(data) <= budget:
+            self.psd_cached[digest] = data
+        return data
 
     @contextmanager
     def gif_playback(self, ticket):
@@ -445,7 +480,37 @@ class BrowseNavigation:
         finally:
             self.slots.release()
 
-    def media(self, ticket, variant):
+    def _needs_fit(self, value):
+        item = value["file"]
+        # Preserve animation/original semantics. Small images keep the inexpensive
+        # transient path. The persistent codec does substantially more work.
+        pixels = item["width"] * item["height"]
+        if item["format"] in {"GIF", "PSD", "PSB"}:
+            return False
+        return (pixels > self.max_pixels or pixels >= 16_000_000
+                or (item["format"] not in {"JPEG", "WEBP"} and pixels >= 8_000_000))
+
+    def _prepare_fit(self, value, priority):
+        with self.store.read() as tx:
+            self.assert_stamp(tx, value["origin"], value["stamp"])
+            binding = self.assets.navigation_file(tx, value["file"], value["sha256"])
+        if priority == "prefetch":
+            return  # Initial speculative probe: wait for dwell or foreground promotion.
+        sha = value["sha256"]
+        spec = self.assets.rendition_recipe("fit1600")
+
+        def generate(guard, on_preview):
+            guard()
+            with self.assets.navigation_source(binding) as source, preview_guard(guard):
+                self.assets.generate_rendition(source, sha, "fit1600", guard, frozen=spec, on_preview=on_preview)
+
+        item = value["file"]
+        return self.details.prepare(
+            (sha, checksum(spec)), generate, foreground=priority == "foreground",
+            defer_encoding=item["width"] * item["height"] <= self.max_pixels,
+        )
+
+    def media(self, ticket, variant, *, priority="legacy"):
         value = self.open_media(ticket)
         item = value["file"]
         detail = variant == "detail" or (variant == "psd-composite" and item["format"] == "PSD")
@@ -454,103 +519,163 @@ class BrowseNavigation:
         require(not value["stamp"].get("detail") or detail
                 or (variant == "original" and value["stamp"].get("allow_original")),
                 "NAVIGATION_CONTEXT_INVALID", status=403)
-        require(self.slots.acquire(blocking=False), "MEDIA_BUSY", status=429)
-        try:
-            with self.store.read() as tx:
-                self.assert_stamp(tx, value["origin"], value["stamp"])
-                binding = self.assets.navigation_file(tx, item, value["sha256"])
-            if variant == "original":
-                require(
-                    item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES, "MEDIA_RESOURCE_LIMIT"
+        if variant != "detail":
+            # A second composite must not hold the last foreground slot
+            # while waiting for the first one to finish decoding.
+            composite = variant == "psd-composite"
+            if composite:
+                with measure("psdqueue"):
+                    require(self.psd_lock.acquire(timeout=0.12), "MEDIA_BUSY", status=429)
+            try:
+                with measure("slot"):
+                    require(self.slots.acquire(timeout=0.12 if composite else 0), "MEDIA_BUSY", status=429)
+                try:
+                    return self._render(value, variant)
+                finally:
+                    self.slots.release()
+            finally:
+                if composite:
+                    self.psd_lock.release()
+
+        if (priority != "legacy" and self._needs_fit(value)
+                and value["renditions"]["fit1600"]["state"] != "READY"):
+            try:
+                raw = self._prepare_fit(value, priority)
+            except PVIError as exc:
+                # Optional persistence must not block this foreground image
+                # behind a different image's encoder or quota lock. Only use
+                # the bounded in-memory path; never duplicate external decodes.
+                if (exc.code != "MEDIA_BUSY" or priority != "foreground"
+                        or item["format"] not in {"PNG", "JPEG"}
+                        or item["width"] * item["height"] > self.max_pixels):
+                    raise
+            else:
+                if raw is None:
+                    return None  # Reissue the ticket before reading committed bytes.
+                description = self.describe(raw)
+                self._validate_join(ticket)
+                metadata = canonical(
+                    {"asset_id": item["asset_id"], "file_id": item["file_id"], "variant": variant, **description}
                 )
-            small_detail_source = (variant == "detail" and item["format"] in {"GIF", "WEBP"}
-                                   and item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES
-                                   and binding["size"] <= ORIGINAL_SUPPORTED_BYTES)
-            raw = description = webp_source = None
-            # Verify precisely this source copy even for a cached thumbnail. No invalidation writes.
-            if variant == "original" or (small_detail_source and item["format"] == "GIF"):
-                raw = self.assets.navigation_content(binding)
-            elif small_detail_source:
-                webp_source = self.assets.navigation_content(binding)
-                if animated_webp(webp_source):
-                    try:
-                        description = self.describe(webp_source, allow_animation=True)
-                    except PVIError as exc:
-                        if exc.code != "MEDIA_RESOURCE_LIMIT":
-                            raise
-                    else:
-                        raw = webp_source
-            elif variant == "psd-composite":
-                raw = self._psd_composite(binding, value["sha256"])
-            elif variant != "detail":
-                self.assets.verify_navigation_source(binding)
-            if variant == "preview":
-                raw = self.preview_content(item["asset_id"])
-                require(hashlib.sha256(raw).hexdigest() == value["preview_sha256"], "NAVIGATION_STALE")
-            if variant == "detail" and raw is None and value["renditions"]["fit1600"]["state"] == "READY":
-                try:
-                    cached, current = self.assets.rendition_content(value["sha256"], "fit1600")
-                    if checksum(current) == value["renditions"]["fit1600"]["meta_hash"]:
-                        if webp_source is None:
-                            self.assets.verify_navigation_source(binding)
-                        raw = cached
-                except (OSError, PVIError) as exc:
-                    if isinstance(exc, PVIError) and exc.code not in {"RENDITION_NOT_READY", "RENDITION_CORRUPT"}:
-                        raise
-            if variant == "detail" and raw is None:
-                source_context = (nullcontext(webp_source) if webp_source is not None
-                                  else self.assets.navigation_source(binding))
-                try:
-                    with (
-                        source_context as original_bytes,
-                        raster_source(original_bytes, self.max_pixels, 1600) as (source, _, original_size),
-                    ):
-                        if original_size is None:
-                            source.draft("RGB", (1600, 1600))
-                        image = ImageOps.exif_transpose(source)
-                        image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-                        alpha = "A" in image.getbands() or "transparency" in image.info
-                        output = io.BytesIO()
-                        if alpha:
-                            image.convert("RGBA").save(output, "PNG", compress_level=1,
-                                                       icc_profile=image.info.get("icc_profile"))
-                        else:
-                            image.convert("RGB").save(output, "JPEG", quality=92, subsampling=0,
-                                                      icc_profile=image.info.get("icc_profile"))
-                        raw = output.getvalue()
-                except (OSError, ValueError, Image.DecompressionBombError) as exc:
-                    raise PVIError("MEDIA_DESCRIPTION_INVALID", "详情预览无法解码", 409) from exc
-            if variant in {"fit1600", "fit2560"}:
-                meta = value["renditions"][variant]
-                require(meta["state"] == "READY", "RENDITION_NOT_READY", "屏幕预览尚未准备", 409)
-                raw, current = self.assets.rendition_content(value["sha256"], variant)
-                require(checksum(current) == meta["meta_hash"], "NAVIGATION_STALE")
-            require(len(raw) <= 32 * 1024**2, "MEDIA_RESOURCE_LIMIT")
-            description = description or self.describe(
-                raw, allow_animation=variant == "original" or (small_detail_source and item["format"] == "GIF"),
-            )
-            expected = (
-                current
-                if variant in {"fit1600", "fit2560"}
-                else description  # preview bytes already matched the signed digest
-                if variant in {"preview", "detail", "psd-composite"}
-                else item
-            )
-            # Original EXIF orientation can swap display dimensions; pixel count remains identical.
+                return raw, MIME[description["format"]], metadata
+
+        # Never hand out another ticket's result on the strength of the key.
+        key = (value["sha256"], checksum(item), value["renditions"]["fit1600"]["meta_hash"])
+        result, joined = self.details.run(
+            key, lambda: self._render(value, variant), prefetch=priority in {"prefetch", "adjacent"},
+        )
+        if joined:
+            self._validate_join(ticket)
+        return result
+
+    def _validate_join(self, ticket):
+        value = self.open_media(ticket)
+        with self.store.read() as tx:
+            self.assert_stamp(tx, value["origin"], value["stamp"])
+            binding = self.assets.navigation_file(tx, value["file"], value["sha256"])
+        self.assets.verify_navigation_source(binding)
+        with self.store.read() as tx:
+            self.assert_stamp(tx, value["origin"], value["stamp"])
+            self.assets.navigation_file(tx, value["file"], value["sha256"])
+
+    def _render(self, value, variant):
+        item = value["file"]
+        with self.store.read() as tx:
+            self.assert_stamp(tx, value["origin"], value["stamp"])
+            binding = self.assets.navigation_file(tx, item, value["sha256"])
+        if variant == "original":
             require(
-                description["format"] == expected["format"]
-                and (description["width"], description["height"])
-                in {(expected["width"], expected["height"]), (expected["height"], expected["width"])}
-                if variant == "original"
-                else all(description[k] == expected[k] for k in description),
-                "MEDIA_DESCRIPTION_INVALID",
+                item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES, "MEDIA_RESOURCE_LIMIT"
             )
-            with self.store.read() as tx:
-                self.assert_stamp(tx, value["origin"], value["stamp"])
-                self.assets.navigation_file(tx, item, value["sha256"])
-            metadata = canonical(
-                {"asset_id": item["asset_id"], "file_id": item["file_id"], "variant": variant, **description}
-            )
-            return raw, MIME[description["format"]], metadata
-        finally:
-            self.slots.release()
+        small_detail_source = (variant == "detail" and item["format"] in {"GIF", "WEBP"}
+                               and item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES
+                               and binding["size"] <= ORIGINAL_SUPPORTED_BYTES)
+        raw = description = webp_source = None
+        # Verify precisely this source copy even for a cached thumbnail. No invalidation writes.
+        if variant == "original" or (small_detail_source and item["format"] == "GIF"):
+            raw = self.assets.navigation_content(binding)
+        elif small_detail_source:
+            webp_source = self.assets.navigation_content(binding)
+            if animated_webp(webp_source):
+                try:
+                    description = self.describe(webp_source, allow_animation=True)
+                except PVIError as exc:
+                    if exc.code != "MEDIA_RESOURCE_LIMIT":
+                        raise
+                else:
+                    raw = webp_source
+        elif variant == "psd-composite":
+            with measure("composite"):
+                raw = self._psd_composite(binding, value["sha256"])
+        elif variant != "detail":
+            self.assets.verify_navigation_source(binding)
+        if variant == "preview":
+            raw = self.preview_content(item["asset_id"])
+            require(hashlib.sha256(raw).hexdigest() == value["preview_sha256"], "NAVIGATION_STALE")
+        if variant == "detail" and raw is None and value["renditions"]["fit1600"]["state"] == "READY":
+            try:
+                with measure("cached"):
+                    cached, current = self.assets.rendition_content(value["sha256"], "fit1600")
+                if checksum(current) == value["renditions"]["fit1600"]["meta_hash"]:
+                    if webp_source is None:
+                        with measure("verify"):
+                            self.assets.verify_navigation_source(binding)
+                    raw = cached
+            except (OSError, PVIError) as exc:
+                if isinstance(exc, PVIError) and exc.code not in {"RENDITION_NOT_READY", "RENDITION_CORRUPT"}:
+                    raise
+        if variant == "detail" and raw is None:
+            source_context = (nullcontext(webp_source) if webp_source is not None
+                              else self.assets.navigation_source(binding))
+            try:
+                with (
+                    source_context as original_bytes,
+                    raster_source(original_bytes, self.max_pixels, 1600) as (source, _, original_size),
+                ):
+                    if original_size is None:
+                        source.draft("RGB", (1600, 1600))
+                    image = ImageOps.exif_transpose(source)
+                    image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                    alpha = "A" in image.getbands() or "transparency" in image.info
+                    output = io.BytesIO()
+                    if alpha:
+                        image.convert("RGBA").save(output, "PNG", compress_level=1,
+                                                   icc_profile=image.info.get("icc_profile"))
+                    else:
+                        image.convert("RGB").save(output, "JPEG", quality=92, subsampling=0,
+                                                  icc_profile=image.info.get("icc_profile"))
+                    raw = output.getvalue()
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                raise PVIError("MEDIA_DESCRIPTION_INVALID", "详情预览无法解码", 409) from exc
+        if variant in {"fit1600", "fit2560"}:
+            meta = value["renditions"][variant]
+            require(meta["state"] == "READY", "RENDITION_NOT_READY", "屏幕预览尚未准备", 409)
+            raw, current = self.assets.rendition_content(value["sha256"], variant)
+            require(checksum(current) == meta["meta_hash"], "NAVIGATION_STALE")
+        require(len(raw) <= 32 * 1024**2, "MEDIA_RESOURCE_LIMIT")
+        description = description or self.describe(
+            raw, allow_animation=variant == "original" or (small_detail_source and item["format"] == "GIF"),
+        )
+        expected = (
+            current
+            if variant in {"fit1600", "fit2560"}
+            else description  # preview bytes already matched the signed digest
+            if variant in {"preview", "detail", "psd-composite"}
+            else item
+        )
+        # Original EXIF orientation can swap display dimensions; pixel count remains identical.
+        require(
+            description["format"] == expected["format"]
+            and (description["width"], description["height"])
+            in {(expected["width"], expected["height"]), (expected["height"], expected["width"])}
+            if variant == "original"
+            else all(description[k] == expected[k] for k in description),
+            "MEDIA_DESCRIPTION_INVALID",
+        )
+        with self.store.read() as tx:
+            self.assert_stamp(tx, value["origin"], value["stamp"])
+            self.assets.navigation_file(tx, item, value["sha256"])
+        metadata = canonical(
+            {"asset_id": item["asset_id"], "file_id": item["file_id"], "variant": variant, **description}
+        )
+        return raw, MIME[description["format"]], metadata

@@ -566,9 +566,9 @@
     "pvi_core/vision/tagging.py": "0e64dae5218125185842f1f66814b9060d95cab8dc482817a5673052fe6ed9a3",
     "configs/pixai-windows.json": "dd4c653b69480e6698de49185bf0f18e89ddf3f074c505d368a06ede6a2aec2c",
     "configs/pixai-windows.lock": "a80f6c31a8bab2e63c93acdd111902f324250bcacea79fc3a0d0f319b33fc684",
-    "uv.lock": "875bab716be4aac0525302bb50d9c7dcf6cbde554e711488b2486121a12fd049",
+    "uv.lock": "c52b4889ed14070707970fa0b8a82bb34e541c79b7cdd353ad24cac212791ed2",
     "prototype/tauri/Cargo.lock": "180f66b9c84c7b3bc274b54ef626393f2825be44acfd73a2e30167e18123637b",
-    "pyproject.toml": "2edca2449928d258c6632e4425fee4560145948f04f7b999d852f5192ef96c89",
+    "pyproject.toml": "2f04404dc25fff70baea23bed9fd0c195675ff306140d770607623c2170867e4",
     "scripts/install_pixai.py": "2cadb72bacbcad4488434cbaa1dd2c7f87cace8ad3021d00d118fd52a73bc0da"
   },
   "package_counts": {

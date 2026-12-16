@@ -33,11 +33,13 @@ New libraries created by the installer store data under **library-data** in the 
 
 ## Release status and upgrades
 
-The installer above is **v0.3.2 Early Access**. **v0.3.3** is a stable-release candidate under acceptance testing. Check [GitHub Releases](https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases) for published installers and checksums.
+The installer above is **v0.3.2 Early Access**. **v0.3.4** is a stable-release candidate under acceptance testing. Check [GitHub Releases](https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases) for published installers and checksums.
 
-The v0.3.3 candidate improves collection backfills and result reuse, adds local timestamps and model, device, and batch details to logs, and strengthens local model weight verification and temporary-file cleanup.
+The v0.3.4 candidate improves collection backfills and result reuse, adds local timestamps and model, device, and batch details to logs, and strengthens local model weight verification and temporary-file cleanup.
 
-For upgrade and rollback instructions, including the migration from library format 0046 to 0047, see the [Chinese README](./README.md). v0.3.2 and the v0.3.3 candidate use library format 0047.
+The candidate also fixes the Windows icon on first launch, improves navigation and filtered browsing, and reuses verified previews for large images and PSD files. The first advanced search after launch and cold disk reads can still take several seconds. You can upgrade directly from v0.3.2.
+
+For upgrade and rollback instructions, including the migration from library format 0046 to 0047, see the [Chinese README](./README.md). v0.3.2 and the v0.3.4 candidate use library format 0047.
 
 ## Core workflows
 

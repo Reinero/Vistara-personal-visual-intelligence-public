@@ -7,6 +7,7 @@ import os
 import stat
 import re
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from threading import BoundedSemaphore
 
@@ -206,8 +207,9 @@ class RenditionFiles:
                     continue
         return files
 
-    def _cache_pairs(self, files):
-        for name, stat in files.items():
+    def _cache_pairs(self, files, names=None):
+        for name in files if names is None else names:
+            stat = files[name]
             key = Path(name).stem
             if not name.endswith(".json") or not _CACHE_KEY.fullmatch(key) or stat.st_size > 16384:
                 continue
@@ -286,13 +288,26 @@ class RenditionFiles:
         remaining = sum(self.cache_charge(stat.st_size) for stat in entries.values()) + needed - self.cache_bytes
         if remaining <= 0:
             return 0
-        candidates = [pair for pair in self._cache_pairs(entries) if Path(pair[1]).stem != key]
-        require(
-            sum(self.cache_charge(pair[3]) + self.cache_charge(pair[4]) for pair in candidates) >= remaining,
-            "RENDITION_CACHE_FULL", "预览缓存容量已达配置上限；仍可使用已有低档预览", 409,
+        # Sort cheap directory metadata first. Opening every manifest under
+        # the writer lock can block the next frame for minutes on a full disk.
+        names = sorted(
+            (name for name in entries if name.endswith(".json") and name[:-5] != key),
+            key=lambda name: (entries[name].st_mtime_ns, name),
         )
+        candidates = self._cache_pairs(entries, names)
+        verified = []
+        available = 0
+        for pair in candidates:
+            verified.append(pair)
+            available += self.cache_charge(pair[3]) + self.cache_charge(pair[4])
+            if available >= remaining:
+                break
+        require(available >= remaining, "RENDITION_CACHE_FULL",
+                "预览缓存容量已达配置上限；仍可使用已有低档预览", 409)
         released = 0
-        for pair in sorted(candidates, key=lambda record: (entries[record[1]].st_mtime_ns, record[1])):
+        # If a verified file is in use, validate the next candidate on demand.
+        from itertools import chain
+        for pair in chain(verified, candidates):
             size, charge = self._remove_pair(pair)
             released += size
             remaining -= charge
@@ -300,13 +315,24 @@ class RenditionFiles:
                 return released
         require(False, "RENDITION_CACHE_FULL", "预览文件正被读取，请稍后重试", 409)
 
-    def generate(self, raw, sha, name, guard=lambda: None, *, frozen=None):
+    def generate(self, raw, sha, name, guard=lambda: None, *, frozen=None, on_preview=None):
         from pvi_core.assets.raster import raster_source, source_digest
         require(source_digest(raw) == sha, "ASSET_CONTENT_CHANGED")
-        with raster_source(raw, self.limits.max_pixels, recipe(name)["edge"]) as (image, _, __):
-            return self.generate_image(image, sha, name, guard, frozen=frozen or recipe(name))
+        current = recipe(name)
+        spec = frozen or current
+        require(compatible_recipe(spec, current), "RENDITION_REPREPARE_REQUIRED")
+        guard()
+        # Another process may already have committed this exact recipe.
+        # Recheck after obtaining the source and again under the key lock.
+        if (self.root / (self.key(sha, name, frozen=spec) + ".json")).is_file():
+            try:
+                return self.read(sha, name, frozen=spec)[1]
+            except (OSError, ValueError, PVIError):
+                pass
+        with raster_source(raw, self.limits.max_pixels, current["edge"]) as (image, _, __):
+            return self.generate_image(image, sha, name, guard, frozen=spec, on_preview=on_preview)
 
-    def generate_image(self, source, sha, name, guard=lambda: None, *, frozen=None):
+    def generate_image(self, source, sha, name, guard=lambda: None, *, frozen=None, on_preview=None):
         current = recipe(name)
         spec = frozen or current
         require(compatible_recipe(spec, current), "RENDITION_REPREPARE_REQUIRED")
@@ -355,6 +381,13 @@ class RenditionFiles:
                         image.save(buffer, format=fmt, **options)
                         return buffer.getvalue(), fmt
 
+                # The viewer may consume the corrected, downsampled frame now.
+                # Keep these transient bytes out of the versioned codec selection.
+                if on_preview is not None:
+                    frame = (encode("PNG", compress_level=1) if alpha else
+                             encode("JPEG", quality=92, subsampling=0))
+                    on_preview(frame[0])
+                    del frame
                 png = encode("PNG")
                 jpeg = None if alpha else encode("JPEG", quality=90, subsampling=0)
                 candidates = [png]
@@ -385,26 +418,39 @@ class RenditionFiles:
                 }
                 lock = self.root / ".cache.lock"
                 require(not has_link(lock), "ROOT_POLICY_VIOLATION")
-                with FileLock(str(lock), timeout=10):
-                    guard()
-                    self._reserve_cache(self.cache_charge(len(encoded)) + self.cache_charge(16384), key)
-                    guard()
-                    for target, content in [
-                        (self.root / filename, encoded),
-                        (
-                            self.root / (key + ".json"),
-                            canonical({"data": data, "checksum": checksum(data)}).encode(),
-                        ),
-                    ]:
-                        temporary = self.root / (uid() + ".tmp")
+                @contextmanager
+                def stage(content):
+                    temp = self.root / (uid() + ".tmp")
+                    with temp.open("xb") as stream:
                         try:
-                            require(not has_link(target), "ROOT_POLICY_VIOLATION")
-                            with temporary.open("xb") as stream:
-                                stream.write(content)
-                                stream.flush()
-                                os.fsync(stream.fileno())
-                            guard()
-                            os.replace(temporary, target)
-                        finally:
-                            temporary.unlink(missing_ok=True)
-                    return self.metadata(sha, name, frozen=spec)
+                            stream.write(content)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        except BaseException:
+                            stream.close()
+                            temp.unlink(missing_ok=True)
+                            raise
+                    try:
+                        yield temp
+                    finally:
+                        temp.unlink(missing_ok=True)
+
+                # The expensive payload flush doesn't need global exclusion.
+                # Inventory already charges staged payloads and crash remnants.
+                guard()
+                manifest = canonical({"data": data, "checksum": checksum(data)}).encode()
+                with stage(encoded) as payload, FileLock(str(lock), timeout=10):
+                    guard()
+                    destination = self.root / filename
+                    require(not has_link(payload) and not has_link(destination), "ROOT_POLICY_VIOLATION")
+                    self._reserve_cache(self.cache_charge(16384), key)
+                    guard()
+                    os.replace(payload, destination)
+                    # Keep the single-temp crash boundary. An incomplete write
+                    # must never be visible through a READY manifest.
+                    with stage(manifest) as description:
+                        target = self.root / (key + ".json")
+                        require(not has_link(target), "ROOT_POLICY_VIOLATION")
+                        guard()
+                        os.replace(description, target)
+                return self.metadata(sha, name, frozen=spec)

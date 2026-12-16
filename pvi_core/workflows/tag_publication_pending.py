@@ -13,6 +13,7 @@ ASSET_END = KEY + ";"
 PURPOSE = "collection_tag_publication"
 WAIT_SECONDS = 30
 PAIR_WAIT_SECONDS = 300
+MAX_PAIR_SECONDS = 3600
 RETRY_SECONDS = 30
 RESULT_THRESHOLD = 2048
 
@@ -71,6 +72,10 @@ def record_pending(tx, frozen, revision, *, count=1, recover=False, asset_ids=()
         pending["tracks_all_assets"] = False
     if pending.get("queued_revision", revision) < revision:
         pending.setdefault("next_first", time.time())
+    # A long first pass must not consume its companion's entire wait
+    # window. Recovery observations do not count as fresh predictions.
+    if not recover and asset_ids:
+        pending["last_progress"] = time.time()
     pending.update(revision=revision, count=pending["count"] + count)
     save_pending(tx, pending)
 
@@ -104,10 +109,11 @@ def ready_state(sources, tx):
         """)).scalar()
         if busy:
             return None
-    # The first model can run longer than the coalescing window. Give its
-    # companion a turn before publication takes priority over prediction.
-    if (pending.get("tracks_all_assets") and pending["count"] < RESULT_THRESHOLD
-            and now < pending["first"] + PAIR_WAIT_SECONDS):
+    # Coalesce only overlapping automatic work on the same active source
+    # set. Bound deferral both after a stall and under continuous arrivals.
+    if (pending.get("tracks_all_assets")
+            and now < pending.get("last_progress", pending["first"]) + PAIR_WAIT_SECONDS
+            and now < pending["first"] + MAX_PAIR_SECONDS):
         paired = tx.connection.exec_driver_sql("""
             SELECT 1 FROM jobs j CROSS JOIN tag_prediction_runs r USING(job_id)
             WHERE j.state IN ('QUEUED','RUNNING') AND j.kind='workflows.tags.predict'

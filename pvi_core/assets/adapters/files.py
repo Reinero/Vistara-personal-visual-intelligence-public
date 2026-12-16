@@ -56,8 +56,8 @@ class LocalImageFiles:
     def rendition_content(self, sha, name):
         return self.renditions.read(sha, name)
 
-    def generate_rendition(self, raw, sha, name, guard, *, frozen=None):
-        return self.renditions.generate(raw, sha, name, guard, frozen=frozen)
+    def generate_rendition(self, raw, sha, name, guard, *, frozen=None, on_preview=None):
+        return self.renditions.generate(raw, sha, name, guard, frozen=frozen, on_preview=on_preview)
 
     def validate_root(self, root: str) -> Path:
         p = Path(root).expanduser()

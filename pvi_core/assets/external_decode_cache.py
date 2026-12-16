@@ -71,9 +71,12 @@ def _make_key(decode, source_digest, fmt, edge, max_pixels, size):
     info = Path(binary).stat()
     converter = _binary_digest(binary, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
     implementation = hashlib.sha256(inspect.getsource(decode).encode()).hexdigest()
-    # The certified T01 converter differs only in the heap-cache budget.
-    # Keep the prior pixel cache identity for this exact implementation.
-    if implementation == "0a0f627c36953d86e9625d7a8d6b3260b4e38555d2ecba230e69dfcac12f3cc0":
+    # The desktop cancellation callback is inactive in the model cache.
+    # Only these exact implementations share the verified pixel identity.
+    if implementation in {
+        "0a0f627c36953d86e9625d7a8d6b3260b4e38555d2ecba230e69dfcac12f3cc0",  # T01
+        "3823ad91dd18d907043423345bc76b7b5a0b5fca1c9849a8e31d941581ba0e72",  # browse P1
+    }:
         implementation = "cea87ae320751d40cadb3ebf1bd1faa8ada9b4bc1da9f852241581e30733964e"
     return checksum([1, source_digest, fmt, edge, max_pixels, size, converter, implementation])
 
