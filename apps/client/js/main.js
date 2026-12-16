@@ -25,7 +25,14 @@ history.scrollRestoration = "manual";
 router.exit(null, (ctx, next) => {
     ctx.state.scrollX = window.scrollX;
     ctx.state.scrollY = window.scrollY;
-    if (router.url === ctx.canonicalPath) ctx.replaceState();
+    // Chromium budgets replaceState and pushState together. A detail with
+    // unchanged scroll coordinates has nothing to save on exit.
+    const saved = history.state;
+    if (router.url === ctx.canonicalPath && (!ctx.path.startsWith("/post/") ||
+            !saved || saved.path !== ctx.canonicalPath ||
+            (saved.scrollX || 0) !== window.scrollX || (saved.scrollY || 0) !== window.scrollY)) {
+        ctx.replaceState();
+    }
     if (misc.confirmPageExit()) {
         next();
     }

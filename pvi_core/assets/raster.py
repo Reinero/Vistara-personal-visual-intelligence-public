@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from threading import BoundedSemaphore
+from time import monotonic
 from typing import Literal
 
 from PIL import Image, UnidentifiedImageError
@@ -250,6 +251,43 @@ def source_pixel_limit(max_pixels):
     return max_pixels if max_pixels < MODEL_PIXELS else LARGE_JPEG_MAX_SOURCE_PIXELS
 
 
+_preview_guard = ContextVar("preview_guard", default=None)
+
+
+@contextmanager
+def preview_guard(guard):
+    """Only leased desktop previews are interruptible. Model and import jobs are unchanged."""
+    token = _preview_guard.set(guard)
+    try:
+        yield
+    finally:
+        _preview_guard.reset(token)
+
+
+def _run_preview(command, guard, **options):
+    guard()
+    deadline = monotonic() + 90
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as child:
+        try:
+            while True:
+                guard()
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, 90)
+                try:
+                    output, _ = child.communicate(timeout=min(0.2, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            child.kill()
+            child.communicate()
+            raise
+        if child.returncode:
+            raise subprocess.CalledProcessError(child.returncode, command)
+        return output
+
+
 def _convert(raw, fmt, edge, max_pixels, known_size, *, source_limit=None, lossless_webp=False):
     if source_limit is None:
         source_limit = source_pixel_limit(max_pixels)
@@ -292,6 +330,10 @@ def _convert(raw, fmt, edge, max_pixels, known_size, *, source_limit=None, lossl
 
         def run(args):
             try:
+                guard = _preview_guard.get()
+                if guard is not None:
+                    return _run_preview([binary, *args], guard, env=environment,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 return subprocess.run(
                     [binary, *args], env=environment, check=True, capture_output=True, timeout=90,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

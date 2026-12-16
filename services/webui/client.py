@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from pvi_core.assets.query_types import BrowseFolder, BrowseSortKey, CatalogClause, GalleryGroup
 from pvi_core.assets.raster import MIME, RasterFormat
+from pvi_core.kernel.browse_timing import capture, elapsed, measure
 from pvi_core.kernel.navigation import MAX_CATALOG_OFFSET
 from pvi_core.kernel.types import PVIError
 
@@ -215,6 +216,10 @@ class PVI:
                 with connection.getresponse() as reply:
                     status, mime, raw = reply.status, reply.headers.get_content_type(), reply.read()
                     timing = reply.getheader("Server-Timing", "") if timed else ""
+            except TimeoutError:
+                connection.close()
+                self.connections.connection = None
+                raise PreviewError(504, "请求超时，请稍后重试。", "MEDIA_TIMEOUT") from None
             except (OSError, http.client.HTTPException) as error:
                 connection.close()
                 self.connections.connection = None
@@ -224,6 +229,8 @@ class PVI:
             self.connections.used = monotonic()
             break
         if 200 <= status < 300:
+            if timed and image and status == 202:
+                return None, None, ""
             if timed and image:
                 return raw, mime, timing
             return (raw, mime) if image else json.loads(raw)
@@ -244,6 +251,11 @@ class PVI:
             elif code == "NAVIGATION_STALE":
                 message = "当前图片或浏览范围已更新，请重新打开图片。"
         raise PreviewError(status, message, code, details)
+
+
+def preview_binding(file):
+    # Public identities only. This is a client-side invalidation hint, never a ticket.
+    return f"{file['file_id']}:{file.get('file_revision', file.get('revision'))}"
 
 
 def post_record(asset, file_size=None):
@@ -302,7 +314,7 @@ class GifPlaybackResponse(Response):
             self.snapshot.__exit__(None, None, None)
 
 
-def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read_thumbnail=None, gif_playback=None):
+def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read_thumbnail=None, gif_playback=None, read_detail=None, navigation=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     session = secrets.token_urlsafe(32)
     def valid_cookie(request):
@@ -422,7 +434,12 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         return page, identity
 
     def asset(aid):
-        result = pvi.read(f"/api/assets/{aid}")
+        # Authenticated same-process desktop requests can use the identical
+        # asset reader without another loopback request and JSON round trip.
+        try:
+            result = read_detail(str(aid)) if read_detail else pvi.read(f"/api/assets/{aid}")
+        except PVIError as exc:
+            raise PreviewError(exc.status, exc.message, exc.code) from exc
         files = [file for file in result["files"] if file["enabled"] and file["status"] == "AVAILABLE"]
         if result["hidden"] or not files:
             raise PreviewError(404, "图像不在当前图库。")
@@ -435,6 +452,8 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                                        "NAVIGATION_SCOPE_CHANGED", "NAVIGATION_STALE"}
             or status == 503 and code == "TAG_PROJECTION_VALIDATING"
             or status == 404 and code == "NAVIGATION_FILE_UNAVAILABLE"
+            or code in {"MEDIA_BUSY", "MEDIA_TIMEOUT", "RASTER_DECODE_TIMEOUT", "ASSET_FILE_MISSING",
+                        "ASSET_CONTENT_CHANGED", "IMAGE_DECODE_FAILED", "MEDIA_DESCRIPTION_INVALID"}
         ):
             body["code"] = code
         if details:
@@ -456,7 +475,19 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
             or not valid_cookie(request)
         ):
             return error_response(401, "会话无效，请重新打开项目。")
-        if protected:
+        if protected and request.url.path.startswith(("/api/post/", "/media/")):
+            with capture() as timing:
+                started = perf_counter()
+                async with capacity:
+                    elapsed("admission", started)
+                    request.state.admitted = perf_counter()
+                    response = await call_next(request)
+                    elapsed("service", request.state.admitted)
+                values = [f"{k};dur={v:.2f}" for k, v in timing.items()]
+                if response.headers.get("Server-Timing"):
+                    values.insert(0, response.headers["Server-Timing"])
+                response.headers["Server-Timing"] = ", ".join(values)
+        elif protected:
             async with capacity:
                 if request.method == "GET" and request.url.path in {
                     "/api/pvi/library-items", "/api/pvi/home-view", "/api/pvi/people", "/api/pvi/people-ordered",
@@ -835,9 +866,13 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         }
 
     @app.get("/api/post/{aid}")
-    def post(aid: UUID):
-        detail, file = asset(aid)
-        return post_record(detail, file["size"])
+    def post(aid: UUID, request: BrowserRequest):
+        elapsed("dispatch", request.state.admitted)
+        with measure("lookup"):
+            detail, file = asset(aid)
+        record = post_record(detail, file["size"])
+        record["previewBinding"] = preview_binding(file)
+        return record
 
     @app.get("/api/pvi/feedback/{aid}")
     def read_feedback(aid: UUID):
@@ -934,7 +969,7 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 } if page is not None else {}),
             }
         result = pvi.read(
-            "/api/browse/navigation/adjacent",
+            "/api/browse/navigation/adjacent?include_span=true",
             {"version": 1, "action": "OPEN", "origin": origin, "current_asset_id": str(aid)},
         )
         if snapshot:
@@ -1036,7 +1071,12 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
         return Response(raw, media_type=mime, headers={"Cache-Control": "no-store"})
 
     @app.get("/media/{aid}/{variant}")
-    def media(aid: UUID, variant: Literal["thumbnail", "original", "detail", "psd-composite", "animation"]):
+    def media(
+        browser_request: BrowserRequest, aid: UUID, variant: Literal["thumbnail", "original", "detail", "psd-composite", "animation"],
+        priority: Literal["legacy", "foreground", "prefetch", "adjacent"] = "legacy",
+        cached_only: bool = False,
+    ):
+        elapsed("dispatch", browser_request.state.admitted)
         headers = {}
         if variant == "thumbnail":
             try:
@@ -1044,6 +1084,34 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                              pvi.read(f"/api/browse/assets/{aid}/thumbnail", image=True))
             except PVIError as exc:
                 raise PreviewError(exc.status, exc.message, exc.code) from exc
+        elif navigation and variant in {"detail", "psd-composite"}:
+            # The normal browser host/cookie checks have already run here.
+            # Keep signed tickets and all source / stamp checks in the same Core.
+            for attempt in range(2):
+                try:
+                    start = perf_counter()
+                    current = navigation.desktop_ticket(str(aid), variant)
+                    if variant == "detail":
+                        if cached_only and current["renditions"]["fit1600"]["state"] != "READY":
+                            return Response(status_code=204)
+                        if priority in {"prefetch", "adjacent"} and current["format"] in {"PSD", "GIF", "WEBP"}:
+                            return Response(status_code=204)
+                    issued = perf_counter()
+                    response = navigation.media(current["media_ticket"], variant, priority=priority)
+                    if response is None:
+                        return Response(status_code=202)
+                    raw, mime, _ = response
+                    media_ms = (perf_counter() - issued) * 1000
+                    headers["Server-Timing"] = f"ticket;dur={(issued-start)*1000:.2f}, media;dur={media_ms:.2f}"
+                    headers["X-PVI-Preview-Binding"] = preview_binding(current)
+                    headers["X-PVI-Image-Name"] = quote(current["display_name"], safe="")
+                    headers["X-PVI-Image-Format"] = current["format"]
+                    break
+                except PVIError as exc:
+                    if attempt or exc.code != "NAVIGATION_STALE":
+                        raise PreviewError(exc.status, exc.message, exc.code) from exc
+        elif cached_only:
+            return Response(status_code=204)
         else:
             request = {
                 "version": 1,
@@ -1056,17 +1124,27 @@ def create_client(pvi, dist, port, *, sessions=None, request_shutdown=None, read
                 try:
                     start = perf_counter()
                     result = pvi.read(path, request)
+                    if (variant == "detail" and priority in {"prefetch", "adjacent"}
+                            and result["current"]["format"] in {"PSD", "GIF", "WEBP"}):
+                        # A speculative detail would run the wrong decoder for
+                        # composites, or consume the animation budget.
+                        return Response(status_code=204)
                     if variant == "animation":
                         if gif_playback is None:
                             raise PreviewError(503, "动画播放暂不可用")
                         return GifPlaybackResponse(gif_playback(result["current"]["media_ticket"]))
                     token_ready = perf_counter()
                     params = urlencode({"ticket": result["current"]["media_ticket"], "variant": variant})
+                    if variant == "detail" and priority != "legacy":
+                        params += "&priority=" + priority
                     raw, mime, timing = pvi.read(f"/api/browse/media?{params}", image=True, timed=True)
+                    if raw is None:
+                        return Response(status_code=202)
                     headers["Server-Timing"] = (
                         f"ticket;dur={(token_ready-start)*1000:.2f}, "
                         f"media;dur={(perf_counter()-token_ready)*1000:.2f}" + (", " + timing if timing else "")
                     )
+                    headers["X-PVI-Preview-Binding"] = preview_binding(result["current"])
                     headers["X-PVI-Image-Name"] = quote(result["current"]["display_name"], safe="")
                     headers["X-PVI-Image-Format"] = result["current"]["format"]
                     break

@@ -21,7 +21,8 @@ class PostMainController extends BasePostController {
         const parameters = ctx.parameters;
         const scope = JSON.stringify([parameters.home, parameters.query, parameters.terms,
             parameters.source, parameters.mode, parameters.sort, parameters.snapshot, parameters.people]);
-        const currentImage = document.querySelector(".post-view .post-content img");
+        detailWorkspace.beginNavigation(ctx, editMode);
+        preview.selecting(scope, parameters.id);
         const preferOriginal = settings.get().fitMode === "fit-original";
         let original = false;
         const loading = preview.opening("正在打开图片…");
@@ -35,11 +36,15 @@ class PostMainController extends BasePostController {
         const postRequest = measure("visibility", Post.get(parameters.id, {noProgress: true}));
         const navigation = measure("adjacent", preview.neighbors(scope, parameters.id, id => PostList.getAround(id, parameters, {noProgress: true})))
             .catch(() => null);
-        let decoded;
+        let decoded, neighbors, skipped = false;
+        navigation.then(value => { neighbors = value; });
         const image = measure("image", postRequest.then(post => {
             if (router.ctx !== ctx) throw new Error("预览加载已取消");
+            skipped = !editMode && detailWorkspace.skipIntermediate(ctx, neighbors, parameters.id);
+            if (skipped) throw new Error("预览加载已取消");
             original = preferOriginal && preview.originalSupported(post);
-            return preview.take(scope, parameters.id, original, post.assetFormat === "PSD", preview.largeGif(post));
+            return preview.take(scope, parameters.id, original, post.assetFormat === "PSD", preview.largeGif(post),
+                post.previewBinding, ready => { decoded = ready; });
         })).then(ready => {
             if (router.ctx !== ctx) {
                 preview.release(ready);
@@ -51,13 +56,26 @@ class PostMainController extends BasePostController {
         });
         image.catch(() => {});
         postRequest.then(
-            post => {
-                if (router.ctx !== ctx) return;
+            async post => {
+                if (skipped || router.ctx !== ctx) return;
+                const committed = detailWorkspace.commitNavigation(ctx);
+                if (committed !== true && (!await committed || router.ctx !== ctx)) {
+                    image.then(preview.release, () => {});
+                    return;
+                }
                 const loadedImage = decoded || new Image();
                 if (!decoded) {
                     loadedImage.dataset.pviPreviewPlaceholder = "true";
                     loadedImage.alt = "";
-                    loadedImage.src = post.thumbnailUrl;
+                    // Most fits arrive before a second disk read for a
+                    // thumbnail would finish. Keep feedback for slow sources.
+                    const fallback = setTimeout(() => {
+                        if (router.ctx === ctx && loadedImage.isConnected) loadedImage.src = post.thumbnailUrl;
+                    }, 110);
+                    image.then(() => clearTimeout(fallback), () => {
+                        clearTimeout(fallback);
+                        if (router.ctx === ctx && !loadedImage.src) loadedImage.src = post.thumbnailUrl;
+                    });
                     loading.update("正在加载清晰预览…");
                 }
                 this._post = post;
@@ -65,6 +83,7 @@ class PostMainController extends BasePostController {
                 this._view = new PostMainView({
                     post: post,
                     loadedImage,
+                    isSelected: () => router.ctx === ctx,
                     editMode: editMode,
                     image,
                     navigation,
@@ -81,7 +100,7 @@ class PostMainController extends BasePostController {
                 image.finally(loading.done).catch(() => {});
                 Promise.all([navigation, image]).then(([around]) => {
                     if (router.ctx !== ctx) return;
-                    if (!original && around) preview.warm(scope, [around.prev && around.prev.id, around.next && around.next.id]);
+                    if (!original && around) preview.warm(scope, around);
                     else preview.clear();
                 }).catch(() => {});
 
@@ -148,12 +167,11 @@ class PostMainController extends BasePostController {
                 loading.done();
                 if (router.ctx !== ctx) return;
                 detailWorkspace.cancelRelative();
-                if (currentImage && currentImage.isConnected) {
-                    const message = document.querySelector(".pvi-image-error");
-                    message.hidden = false;
-                    message.textContent = error.message;
-                    return;
-                }
+                // Capturing the previous image in the constructor context links
+                // each live view to every detached view in the browsing session.
+                // A failed visibility check must not re-enable the previous
+                // asset's edit controls under a different route.
+                if (!history.state || history.state.path !== ctx.canonicalPath) ctx.pushState();
                 this._view = new EmptyView();
                 this._view.showError(error.message);
             }

@@ -113,7 +113,7 @@ async function paste(target) {
 }
 
 function editing(node) {
-    return node.closest("input,textarea,select,[contenteditable]:not([contenteditable=false])");
+    return !(node instanceof Element) || node.closest("[inert],input,textarea,select,[contenteditable]:not([contenteditable=false])");
 }
 
 document.addEventListener("keydown", event => {

@@ -127,6 +127,8 @@ class Route {
     }
 }
 
+const detailRoute = new Route(["post", ":id"]);
+
 class Router {
     constructor() {
         this._callbacks = [];
@@ -180,7 +182,11 @@ class Router {
         const ctx = new Context(path, state);
         const oldPath = this.ctx ? this.ctx.path : ctx.path;
         this.dispatch(ctx, () => {
-            if (ctx.path !== oldPath && push !== false) {
+            // A direct detail link can be superseded before its visibility
+            // check finishes. Commit it at the same boundary as arrow keys.
+            if (push !== false && detailRoute.match(ctx.path, {})) {
+                ctx.pendingPost = true;
+            } else if (ctx.path !== oldPath && push !== false) {
                 ctx.pushState();
             }
         });

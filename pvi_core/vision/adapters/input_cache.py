@@ -46,9 +46,15 @@ def implementation_hash(adapter):
         source = inspect.getsource(preprocess_image) + inspect.getsource(_preprocess_image)
     source += inspect.getsource(raster) + inspect.getsource(jpeg_preview)
     digest = hashlib.sha256(source.encode()).hexdigest()
-    # T01 changes the converter heap budget only. Pin compatibility to the
-    # exact sources tested for pixel and tensor equality.
+    # Pin only byte-equivalent implementations. The P1 guard runs in a
+    # desktop rendition thread, never in WD/PixAI model preprocessing.
+    # Unknown edits must still mint a new identity (see test_large_jpeg_preview).
     return {
+        "0c41038a1134cd0db61072d7ed6f28e025209d46a435dc42d877949341ccee35":
+            "813b8e249d66257b12ea531cfd4c00965f6ff265a1fffa19a8140704c03359a8",
+        "39f727ec80b970b7c0edd19ecee46582098a3655a2f62e161392fcbacb57ccc7":
+            "6a52c4eca872d876ceb1ddccb803767e8598220515341532c110d2ef473b6ad8",
+        # T01 only changed the converter heap budget.
         "f5f4acb73440c67f48754cce4b9483ecf1843761bb42cbe16f3e604dbf7df2e8":
             "813b8e249d66257b12ea531cfd4c00965f6ff265a1fffa19a8140704c03359a8",
         "2d10af2faa181fb4529c967688728912cb322ec54a93767d5f07ba5b6b03a55d":

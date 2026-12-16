@@ -134,10 +134,10 @@ def register_navigation(app, c, mutate):
         return mutate(request, action)
 
     @app.post("/api/browse/navigation/adjacent")
-    def adjacent(body: NavigationRequest):
+    def adjacent(body: NavigationRequest, include_span: bool = False):
         if body.action != "OPEN" or body.origin.kind not in {"CATALOG", "QUERY"}:
             raise PVIError("NAVIGATION_CONTEXT_INVALID", "无效的相邻图片查询", 422)
-        return navigation.adjacent(body.model_dump(mode="json"))
+        return navigation.adjacent(body.model_dump(mode="json"), include_span=include_span)
 
     @app.post("/api/browse/navigation/detail")
     def detail(body: NavigationRequest, original: bool = False, asset_only: bool = False):
@@ -157,10 +157,14 @@ def register_navigation(app, c, mutate):
     @app.head("/api/browse/media", include_in_schema=False)
     def media(
         ticket: str = Query(max_length=16384),
+        priority: Literal["legacy", "foreground", "prefetch", "adjacent"] = "legacy",
         variant: Literal["preview", "fit1600", "fit2560", "original", "detail", "psd-composite"] = "preview",
     ):
         started = perf_counter()
-        raw, mime, metadata = navigation.media(ticket, variant)
+        result = navigation.media(ticket, variant, priority=priority)
+        if result is None:
+            return Response(status_code=202, headers={"Cache-Control": "no-store"})
+        raw, mime, metadata = result
         return Response(
             raw,
             media_type=mime,

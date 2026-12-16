@@ -10,6 +10,10 @@ def _bit_mask(positions):
     return int.from_bytes(result, "little")
 
 
+def posting_bits(value):
+    return value if type(value) is int else _bit_mask(value)
+
+
 class CompactMasks:
     def __init__(self):
         self.entries = {}
@@ -30,7 +34,7 @@ class CompactMasks:
         value = self.entries.get(key)
         if value is None:
             return default
-        return value if type(value) is int else _bit_mask(value)
+        return posting_bits(value)
 
     def items(self):
         return ((key, self.get(key)) for key in self.entries)

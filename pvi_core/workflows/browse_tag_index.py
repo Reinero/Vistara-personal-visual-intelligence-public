@@ -24,6 +24,18 @@ def _match_kind(needle, names):
     return None
 
 
+def _candidate(raw, cid, needle, concept, aliases, raw_names, fingerprints):
+    """Cheap superset only. A match still needs visible sources and exact ranking."""
+    if not needle:
+        return True
+    names = [raw, *aliases.get(cid, ())]
+    if concept:
+        names.extend((concept["display_name"], *concept["aliases"]))
+    for fingerprint in fingerprints:
+        names.extend(raw_names.get((fingerprint, raw), ()))
+    return any(needle in unicodedata.normalize("NFC", name).casefold() for name in names)
+
+
 def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, category=None, *, first_paint=False):
     pointer = c.tags.sources.pointer(tx)
     require(pointer["projection_id"] == projection_id, "QUERY_CONTEXT_CHANGED")
@@ -95,6 +107,7 @@ def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, c
         aliases[row["concept_id"]].append(row["alias"])
 
     counts = index.scoped(prediction, ids) if index is not None else None
+    needle = unicodedata.normalize("NFC", q.strip()).casefold()
     if asset_id and observed_mask and projection.get("load_assets"):
         # Point-read the selected picture, preserving cross-model suppression and conflicts.
         data = projection["load_assets"]([asset_id])
@@ -105,12 +118,17 @@ def browse_tag_index(c, tx, projection_id, source, asset_id, q, cursor, limit, c
                 key = (unicodedata.normalize("NFC", tag["raw_tag"]), tag["category"], tag["concept_id"] or "")
                 observed[key].add(sid)
     else:
+        # Segmented masks assemble library-wide bitsets. Do not assemble
+        # thousands of them for names that cannot match this suggestion.
+        fingerprints = tuple(source["fingerprint"] for source in view["source_views"].values())
         observed = {} if not observed_mask else {
             key: sources
             for key, masks in index.observed.items()
-            if observed_mask and (sources := [sid for sid, bits in masks.items() if bits & observed_mask])
+            if (asset_id or not category or key[1] == category)
+            and (asset_id or _candidate(key[0], key[2], needle, concepts.get(key[2]), aliases,
+                                        raw_names, fingerprints))
+            and (sources := [sid for sid, bits in masks.items() if bits & observed_mask])
         }
-    needle = unicodedata.normalize("NFC", q.strip()).casefold()
     items = []
     for (raw, row_category, cid), sources in observed.items():
         if category and row_category != category:

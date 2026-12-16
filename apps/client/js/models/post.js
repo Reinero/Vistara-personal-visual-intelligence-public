@@ -476,6 +476,7 @@ class Post extends events.EventTarget {
             _type: response.type,
             _displayName: response.displayName,
             _assetFormat: response.format,
+            previewBinding: response.previewBinding,
             _mimeType: response.mimeType,
             _checksumSHA1: response.checksum,
             _checksumMD5: response.checksumMD5,

@@ -7,7 +7,7 @@ from unicodedata import normalize
 
 from pvi_core.kernel.tag_types import require
 from pvi_core.taxonomy.candidate_counts import CandidateCounts
-from pvi_core.taxonomy.compact_masks import CompactMasks
+from pvi_core.taxonomy.compact_masks import CompactMasks, posting_bits
 from pvi_core.taxonomy.multi_source_query import prepare
 
 MASK_FIELDS = ("raw", "concept", "suppressed", "conflicts_raw", "conflicts_concept")
@@ -20,23 +20,33 @@ class SegmentedPostings:
         self.parts = defaultdict(list)
 
     def append(self, postings, offset):
-        for key in postings.entries:
-            self.parts[key].append((offset, postings))
+        # Segments are sealed. Keep just the local mask (or sparse positions)
+        # and its offset, not a reference to every source dictionary. One
+        # flat list per key avoids millions of GC-tracked pairs in large sets.
+        for key, value in postings.entries.items():
+            parts = self.parts[key]
+            parts.append(offset)
+            parts.append(value)
+
+    @staticmethod
+    def _pairs(parts):
+        it = iter(parts)
+        return zip(it, it, strict=True)
 
     def get(self, key, default=0):
         if key not in self.parts:
             return default
         mask = 0
-        for offset, postings in self.parts[key]:
-            mask |= postings.get(key) << offset
+        for offset, value in self._pairs(self.parts[key]):
+            mask |= posting_bits(value) << offset
         return mask
 
     def items(self):
         return ((key, self.get(key)) for key in self.parts)
 
     def groups(self):
-        return ((key, offset, postings.entries[key])
-                for key, parts in self.parts.items() for offset, postings in parts)
+        return ((key, offset, value)
+                for key, parts in self.parts.items() for offset, value in self._pairs(parts))
 
 
 class SegmentMasks:

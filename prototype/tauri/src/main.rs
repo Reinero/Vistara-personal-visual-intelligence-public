@@ -14,6 +14,27 @@ use tauri::{
 
 const CAPTION_HEIGHT: f64 = 29.0;
 
+fn set_taskbar_icon(window: &Window) -> tauri::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, LoadImageW, SendMessageW, GWLP_HINSTANCE, ICON_BIG, IDI_APPLICATION,
+        IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, WM_SETICON,
+    };
+    let hwnd = window.hwnd()?.0;
+    // Tauri owns ICON_SMALL. Its Windows build embeds our .ico at resource 32512.
+    // Use the executable's instance (never the system default icon). LR_SHARED
+    // keeps the resource alive across hide/show without transferring ownership.
+    unsafe {
+        let module = GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+        if module != 0 {
+            let icon = LoadImageW(module as _, IDI_APPLICATION, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+            if !icon.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn local_page(url: &Url, path: &str) -> bool {
     matches!(
         (url.scheme(), url.host_str()),
@@ -154,10 +175,13 @@ fn run() -> Result<(), String> {
             let origin = url.origin();
             let window = WindowBuilder::new(app, "desktop")
                 .title("Vistara-pvi")
+                .visible(false)
+                .icon(app.default_window_icon().ok_or("Missing desktop icon")?.clone())?
                 .decorations(false)
                 .inner_size(1280.0, 850.0)
                 .min_inner_size(400.0, 300.0)
                 .build()?;
+            set_taskbar_icon(&window)?;
             let data = data.unwrap_or(app.path().local_data_dir()?.join("local.pvi.desktop").join("webview"));
             let caption = WebviewBuilder::new("caption", WebviewUrl::App("index.html".into()))
                 .data_directory(data.clone())
@@ -190,6 +214,7 @@ fn run() -> Result<(), String> {
             window.add_child(caption, PhysicalPosition::new(0, 0), PhysicalSize::new(size.width, 29))?;
             window.add_child(library, PhysicalPosition::new(0, 29), size)?;
             layout(&window, false)?;
+            window.show()?;
 
             let runtime = WebviewWindowBuilder::new(app, "runtime", WebviewUrl::App("runtime.html".into()))
                 .title("Vistara-pvi · 后台")
