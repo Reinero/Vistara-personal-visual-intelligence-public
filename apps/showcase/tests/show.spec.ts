@@ -215,6 +215,12 @@ test("Pages cold direct routes and refresh", async ({ page }) => {
 });
 
 test("language links preserve route and demo state", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.goto("./?lang=en#overview");
+  await expect(page.getByRole("link", { name: "Try the demo" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("./#demo");
   await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");

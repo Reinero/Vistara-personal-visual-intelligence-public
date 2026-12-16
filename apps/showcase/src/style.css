@@ -1081,3 +1081,7 @@ dialog::backdrop {
     gap: 4px;
   }
 }
+
+html[lang="en"] .hero .actions {
+  flex-wrap: wrap;
+}
