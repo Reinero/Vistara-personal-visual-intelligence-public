@@ -13,7 +13,10 @@ const number = new Intl.NumberFormat("zh-CN");
 
 function localTime(value) {
     const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+    if(Number.isNaN(date.getTime()))return value;
+    const two=n=>String(n).padStart(2,"0");
+    return [date.getFullYear(),two(date.getMonth()+1),two(date.getDate())].join("-")+" "+
+        [date.getHours(),date.getMinutes(),date.getSeconds()].map(two).join(":");
 }
 
 function metrics(row) {
@@ -386,7 +389,7 @@ function systemLogs() {
     const refresh = button("刷新记录", () => load());
     const dedupe=element("input","",{type:"checkbox",checked:""});
     const duplicates=element("label");
-    duplicates.append(dedupe,"折叠连续重复项");
+    duplicates.append(dedupe,"折叠连续同类记录");
     const density=button("舒适 / 紧凑",()=>{
         panel.dataset.density=panel.dataset.density==="compact"?"comfortable":"compact";
         density.setAttribute("aria-pressed",String(panel.dataset.density==="compact"));
@@ -451,7 +454,7 @@ function systemLogs() {
             heading.append(badge);
         }
         const cell=(...nodes)=>{const td=element("td");td.append(...nodes);return td;};
-        const when=element("time",new Date(row.at).toLocaleTimeString("zh-CN",{hour12:false}),{datetime:row.at,title:localTime(row.at)});
+        const when=element("time",localTime(row.at),{datetime:row.at});
         const tone={WARNING:"amber",ERROR:"red"}[row.level]||"";
         item.append(cell(when),cell(chip(levels[row.level]||row.level,tone)),cell(modules[row.module]||row.module),cell(body));
         body.append(heading);
@@ -459,12 +462,20 @@ function systemLogs() {
             body.append(button("查看补扫操作",()=>require("./pvi_tag_operation.js").showTagOperation(row.id)));
         }
         if (row.collection && !row.title.includes(row.collection)) body.append(element("small",row.collection));
+        const batch=row.prediction_batch;
+        const batchLabel=batch?["补扫子任务",batch.model,batch.device&&batch.device.toUpperCase(),
+            batch.images!=null?"本批 "+number.format(batch.images)+" 张":""].filter(Boolean).join(" · "):"";
+        if(batch){
+            body.append(element("p",batchLabel),button("查看所属补扫",()=>
+                require("./pvi_tag_operation.js").showTagOperation(batch.operation_id)));
+        }
         if (row.phase) body.append(element("p",row.phase));
         const numbers = metrics(row);
         if (numbers.childElementCount) body.append(numbers);
         if (row.outcome) body.append(element("p",row.outcome));
         for (const error of row.errors) {
-            body.append(element("p", (error.count ? number.format(error.count) + " 项 · " : "") + error.message));
+            body.append(element("p", (error.count ? number.format(error.count) + " 项 · " : "") + error.message+
+                (error.message==="请查看关联任务和错误码。"?" "+error.code:"")));
         }
         if (row.action === "workflows.library_ingest" && (row.progress || row.import_resolution || row.ingest_failures)) {
             body.append(button("查看跳过格式与支持格式", async () => {
@@ -494,6 +505,7 @@ function systemLogs() {
         if (row.id) {
             const details = element("details");
             details.append(element("summary", "技术详情"), element("code", row.action + " · " + row.id));
+            if(batch)details.append(element("div","所属补扫 "+batch.operation_id),element("div","预测运行 "+batch.run_id));
             for (const error of row.errors) details.append(element("div", error.code));
             details.open=openDetails.has(key);
             details.addEventListener("toggle",()=>{if(details.open)openDetails.add(key);else openDetails.delete(key);});
@@ -502,6 +514,7 @@ function systemLogs() {
         item.append(cell(button("复制",async()=>{
             try{
                 await navigator.clipboard.writeText([localTime(row.at),row.title,row.collection,row.action,row.id,
+                    batchLabel,batch&&batch.operation_id,batch&&batch.run_id,
                     row.phase,row.outcome, ...Array.from(numbers.children, node=>node.textContent),
                     ...row.errors.map(error=>error.code+" "+error.message)].filter(Boolean).join(" · "));
                 status.textContent="已复制日志。";
@@ -513,7 +526,9 @@ function systemLogs() {
     function paint(){
         const groups=[];
         for(const row of rows){
+            const batch=row.prediction_batch;
             const key=JSON.stringify([row.level,row.module,row.title,row.action,row.collection,row.outcome,row.errors,
+                batch&&[batch.operation_id,batch.model,batch.device],localTime(row.at).slice(0,10),
                 row.import_resolution,row.counts,row.phase,row.progress,row.state==="RUNNING"?row.id:null]);
             const tail=groups[groups.length-1];
             if(dedupe.checked&&tail&&tail.key===key)tail.entries.push(row);
@@ -523,7 +538,11 @@ function systemLogs() {
             const item=render(entries[0]);
             if(entries.length>1){
                 const repetitions=element("details");
-                repetitions.append(element("summary","另有 "+(entries.length-1)+" 条连续同类记录"));
+                const tasks=new Set(entries.map(row=>row.id).filter(Boolean)).size;
+                const group=entries[0].prediction_batch?"同一补扫的 "+tasks+" 个预测子任务":
+                    tasks>1?tasks+" 个关联对象":tasks?"同一关联对象":"同类事件";
+                repetitions.append(element("summary","已加载的相邻同类记录共 "+entries.length+" 条 · "+group+
+                    " · 展开其余 "+(entries.length-1)+" 条"));
                 const children=element("table");
                 children.append(...entries.slice(1).map(render));
                 repetitions.append(children);

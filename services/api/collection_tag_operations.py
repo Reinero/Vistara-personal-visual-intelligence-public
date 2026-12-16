@@ -2,11 +2,15 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import Query, Request
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 from pvi_core.jobs import paused_permit
 from pvi_core.platform.config import StrictModel
 from pvi_core.workflows.collection_tag_operation import KIND, accept, command, detail
+
+
+class Start(StrictModel):
+    auto_publish: StrictBool = False
 
 
 class Command(StrictModel):
@@ -54,8 +58,10 @@ def register_tag_operations(app, c, mutate):
             }
 
     @app.post("/api/collections/{library_id}/tag-operations")
-    def start(library_id: UUID, request: Request):
-        return mutate(request, lambda tx: (202, accept(c, tx, str(library_id))))
+    def start(library_id: UUID, request: Request, body: Start | None = None):
+        return mutate(request, lambda tx: (202, accept(
+            c, tx, str(library_id), auto_publish=bool(body and body.auto_publish),
+        )))
 
     @app.get("/api/collections/{library_id}/tag-operations/latest")
     def latest(library_id: UUID):

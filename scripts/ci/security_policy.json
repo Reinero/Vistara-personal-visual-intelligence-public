@@ -1,0 +1,579 @@
+{
+  "known": [
+    "PyPI/torch/2.7.1+cu128/GHSA-63cw-57p8-fm3p",
+    "PyPI/torch/2.7.1+cu128/GHSA-887c-mr87-cxwp",
+    "PyPI/torch/2.7.1+cu128/GHSA-qfhq-4f3w-5fph",
+    "PyPI/torch/2.7.1+cu128/GHSA-rrmf-rvhw-rf47",
+    "PyPI/torch/2.7.1+cu128/GHSA-vgrw-7cvw-pwgx",
+    "PyPI/torch/2.7.1+cu128/PYSEC-2025-203",
+    "PyPI/torch/2.7.1+cu128/PYSEC-2025-204",
+    "PyPI/torch/2.7.1+cu128/PYSEC-2025-206",
+    "PyPI/torch/2.7.1+cu128/PYSEC-2026-139",
+    "PyPI/torch/2.7.1+cu128/PYSEC-2026-1970",
+    "PyPI/torch/2.7.1+cu128/PYSEC-2026-2286",
+    "PyPI/torch/2.7.1/GHSA-63cw-57p8-fm3p",
+    "PyPI/torch/2.7.1/GHSA-887c-mr87-cxwp",
+    "PyPI/torch/2.7.1/GHSA-qfhq-4f3w-5fph",
+    "PyPI/torch/2.7.1/GHSA-rrmf-rvhw-rf47",
+    "PyPI/torch/2.7.1/GHSA-vgrw-7cvw-pwgx",
+    "PyPI/torch/2.7.1/PYSEC-2025-203",
+    "PyPI/torch/2.7.1/PYSEC-2025-204",
+    "PyPI/torch/2.7.1/PYSEC-2025-206",
+    "PyPI/torch/2.7.1/PYSEC-2026-139",
+    "PyPI/torch/2.7.1/PYSEC-2026-1970",
+    "PyPI/torch/2.7.1/PYSEC-2026-2286",
+    "PyPI/transformers/4.57.6/GHSA-29pf-2h5f-8g72",
+    "PyPI/transformers/4.57.6/GHSA-69w3-r845-3855",
+    "PyPI/transformers/4.57.6/GHSA-fgcw-684q-jj6r",
+    "PyPI/transformers/4.57.6/GHSA-x9r9-c232-4q39",
+    "PyPI/transformers/4.57.6/GHSA-xrqw-3rrv-vx5w",
+    "PyPI/transformers/4.57.6/PYSEC-2025-217",
+    "PyPI/transformers/4.57.6/PYSEC-2026-2288",
+    "PyPI/transformers/4.57.6/PYSEC-2026-2289",
+    "PyPI/transformers/4.57.6/PYSEC-2026-2290",
+    "PyPI/transformers/4.57.6/PYSEC-2026-3929",
+    "PyPI/transformers/4.57.6/PYSEC-2026-4174",
+    "crates.io/chrono/0.4.45/RUSTSEC-2026-0543",
+    "crates.io/glib/0.18.5/GHSA-wrw7-89jp-8q8g",
+    "crates.io/glib/0.18.5/RUSTSEC-2024-0429",
+    "crates.io/proc-macro-error/1.0.4/RUSTSEC-2024-0370",
+    "crates.io/rustix/1.1.5/RUSTSEC-2026-0486",
+    "crates.io/tokio/1.53.2/RUSTSEC-2026-0386",
+    "crates.io/zbus_names/4.3.4/RUSTSEC-2026-0371",
+    "crates.io/zvariant/5.15.0/RUSTSEC-2026-0370",
+    "crates.io/zvariant_derive/5.15.0/RUSTSEC-2026-0372",
+    "npm/babel-traverse/6.26.0/GHSA-67hx-6x53-jw92",
+    "npm/browserslist/3.2.8/GHSA-73wf-gq98-2v4g",
+    "npm/browserslist/3.2.8/GHSA-c83g-rgw3-j3cx",
+    "npm/css-what/3.4.2/GHSA-2xp8-p559-r942",
+    "npm/css-what/3.4.2/GHSA-4x64-245j-54h4",
+    "npm/css-what/3.4.2/GHSA-9j36-46c5-8qff",
+    "npm/decode-uri-component/0.2.2/GHSA-qr28-fpjm-wq7f",
+    "npm/decode-uri-component/0.2.2/GHSA-vcc3-ghjq-m6fr",
+    "npm/elliptic/6.6.1/GHSA-848j-6mx2-7j84",
+    "npm/glob/7.1.7/GHSA-c6wh-w8c3-cv3g",
+    "npm/html-minifier/3.5.18/GHSA-9wmg-23wv-h297",
+    "npm/html-minifier/3.5.18/GHSA-pfq8-rq6v-vf5m",
+    "npm/json5/0.5.1/GHSA-9c47-m6qq-7p4h",
+    "npm/nth-check/1.0.2/GHSA-rp65-9cf3-cjxr",
+    "npm/phin/2.9.3/GHSA-x565-32qp-m3vf",
+    "npm/xml2js/0.4.23/GHSA-776f-qx25-q3cc"
+  ],
+  "accepted": {
+    "crates.io/chrono/0.4.45/RUSTSEC-2026-0543": {
+      "platform": "Windows x64 MSVC",
+      "reachability": "Absent from locked Windows normal/build tree",
+      "reason": "Outside shipping target (cargo tree 2026-12-16)",
+      "mitigation": "Recheck target graph before adding platforms or changing features",
+      "until": "2027-01-15"
+    },
+    "crates.io/glib/0.18.5/GHSA-wrw7-89jp-8q8g": {
+      "platform": "Windows x64 MSVC",
+      "reachability": "Absent from locked Windows normal/build tree",
+      "reason": "Outside shipping target (cargo tree 2026-12-16)",
+      "mitigation": "Recheck target graph before adding platforms or changing features",
+      "until": "2027-01-15"
+    },
+    "crates.io/glib/0.18.5/RUSTSEC-2024-0429": {
+      "platform": "Windows x64 MSVC",
+      "reachability": "Absent from locked Windows normal/build tree",
+      "reason": "Outside shipping target (cargo tree 2026-12-16)",
+      "mitigation": "Recheck target graph before adding platforms or changing features",
+      "until": "2027-01-15"
+    },
+    "crates.io/proc-macro-error/1.0.4/RUSTSEC-2024-0370": {
+      "platform": "Windows x64 MSVC",
+      "reachability": "Absent from locked Windows normal/build tree",
+      "reason": "Outside shipping target (cargo tree 2026-12-16)",
+      "mitigation": "Recheck target graph before adding platforms or changing features",
+      "until": "2027-01-15"
+    },
+    "crates.io/rustix/1.1.5/RUSTSEC-2026-0486": {
+      "platform": "Windows x64 MSVC",
+      "reachability": "Absent from locked Windows normal/build tree",
+      "reason": "Outside shipping target (cargo tree 2026-12-16)",
+      "mitigation": "Recheck target graph before adding platforms or changing features",
+      "until": "2027-01-15"
+    },
+    "crates.io/tokio/1.53.2/RUSTSEC-2026-0386": {
+      "platform": "Windows x64 MSVC",
+      "reachability": "Unix AsyncFd unavailable on Windows",
+      "reason": "Unix-only interface",
+      "mitigation": "Recheck target graph before adding platforms or changing features",
+      "until": "2027-01-15"
+    },
+    "crates.io/zbus_names/4.3.4/RUSTSEC-2026-0371": {
+      "platform": "Windows x64 MSVC",
+      "reachability": "Absent from locked Windows normal/build tree",
+      "reason": "Outside shipping target (cargo tree 2026-12-16)",
+      "mitigation": "Recheck target graph before adding platforms or changing features",
+      "until": "2027-01-15"
+    },
+    "crates.io/zvariant/5.15.0/RUSTSEC-2026-0370": {
+      "platform": "Windows x64 MSVC",
+      "reachability": "Absent from locked Windows normal/build tree",
+      "reason": "Outside shipping target (cargo tree 2026-12-16)",
+      "mitigation": "Recheck target graph before adding platforms or changing features",
+      "until": "2027-01-15"
+    },
+    "crates.io/zvariant_derive/5.15.0/RUSTSEC-2026-0372": {
+      "platform": "Windows x64 MSVC",
+      "reachability": "Absent from locked Windows normal/build tree",
+      "reason": "Outside shipping target (cargo tree 2026-12-16)",
+      "mitigation": "Recheck target graph before adding platforms or changing features",
+      "until": "2027-01-15"
+    },
+    "PyPI/transformers/4.57.6/PYSEC-2025-217": {
+      "platform": "Windows x64 Vistara 推理入口（不含用户自行编写脚本）",
+      "reachability": "仅 X-CLIP 的权重转换脚本。",
+      "reason": "发布产品只提供固定 Chinese-CLIP、SigLIP 和 PixAI 推理，转换脚本不在产品调用路径。",
+      "mitigation": "禁止向产品开放外部 checkpoint 转换，新增模型前复核。",
+      "until": "2027-01-15"
+    },
+    "PyPI/transformers/4.57.6/PYSEC-2026-2288": {
+      "platform": "Windows x64 Vistara 推理入口（不含用户自行编写脚本）",
+      "reachability": "需要 Trainer 训练或恢复入口。",
+      "reason": "Windows 客户端和后台仅执行推理，未调用 Trainer。",
+      "mitigation": "不接收训练参数、训练检查点或插件，训练功能准入前撤销。",
+      "until": "2027-01-15"
+    },
+    "PyPI/transformers/4.57.6/GHSA-69w3-r845-3855": {
+      "platform": "Windows x64 Vistara 推理入口（不含用户自行编写脚本）",
+      "reachability": "需要 Trainer 训练或恢复入口。",
+      "reason": "Windows 客户端和后台仅执行推理，未调用 Trainer。",
+      "mitigation": "不接收训练参数、训练检查点或插件，训练功能准入前撤销。",
+      "until": "2027-01-15"
+    },
+    "PyPI/transformers/4.57.6/PYSEC-2026-2290": {
+      "platform": "Windows x64 Vistara 推理入口（不含用户自行编写脚本）",
+      "reachability": "依赖 LightGlue 初始化。",
+      "reason": "仅已固定模型类型可进入编码器，PixAI 本地构造 ViTDetCls。",
+      "mitigation": "限制模型族和配置摘要，增加 LightGlue 或通用自动加载前撤销。",
+      "until": "2027-01-15"
+    },
+    "PyPI/transformers/4.57.6/GHSA-fgcw-684q-jj6r": {
+      "platform": "Windows x64 Vistara 推理入口（不含用户自行编写脚本）",
+      "reachability": "依赖 LightGlue 初始化。",
+      "reason": "仅已固定模型类型可进入编码器，PixAI 本地构造 ViTDetCls。",
+      "mitigation": "限制模型族和配置摘要，增加 LightGlue 或通用自动加载前撤销。",
+      "until": "2027-01-15"
+    },
+    "PyPI/transformers/4.57.6/PYSEC-2026-3929": {
+      "platform": "Windows x64 Vistara 推理入口（不含用户自行编写脚本）",
+      "reachability": "需要调用 save_pretrained 保存外部聊天模板。",
+      "reason": "产品只存储向量、标签和预测结果，未导出模型或处理聊天模板。",
+      "mitigation": "保持本地只读模型，新增外部模板或模型导出时撤销。",
+      "until": "2027-01-15"
+    },
+    "PyPI/transformers/4.57.6/GHSA-xrqw-3rrv-vx5w": {
+      "platform": "Windows x64 Vistara 推理入口（不含用户自行编写脚本）",
+      "reachability": "需要调用 save_pretrained 保存外部聊天模板。",
+      "reason": "产品只存储向量、标签和预测结果，未导出模型或处理聊天模板。",
+      "mitigation": "保持本地只读模型，新增外部模板或模型导出时撤销。",
+      "until": "2027-01-15"
+    },
+    "PyPI/torch/2.7.1+cu128/GHSA-63cw-57p8-fm3p": {
+      "platform": "Windows x64 托管 PixAI +cu128",
+      "reachability": "PixAI safetensors.torch.load。用户图片，固定模型结构和权重。",
+      "reason": "运行清单与权重摘要一致，读取同一份已验证字节。该入口不经过 pickle 反序列化。",
+      "mitigation": "拒绝自选权重、可写共享临时目录和第三方模型代码。若可控制已核验字节、开放模型导入或摘要变化立即复核。",
+      "until": "2027-01-15",
+      "impact": "恶意权重即使 weights_only 也可能执行代码。残余为可信主机或上游失陷。",
+      "remediation": "仅相关编码器可评估 2.10.0 或同栈 safetensors，两者都会改变身份，需迁移决定。"
+    },
+    "PyPI/torch/2.7.1+cu128/GHSA-887c-mr87-cxwp": {
+      "platform": "Windows x64 托管 PixAI +cu128",
+      "reachability": "ctc_loss 训练损失。用户图片，固定模型结构和权重。",
+      "reason": "图文匹配采用归一化向量，标签预测输出 logits，两者均走 inference_mode，无训练目标或长度参数。",
+      "mitigation": "维持仅推理入口，加入训练或 OCR 前复核。",
+      "until": "2027-01-15",
+      "impact": "异常序列长度可能导致资源耗尽。",
+      "remediation": "2.8.0，需重验推理环境和配方。"
+    },
+    "PyPI/torch/2.7.1+cu128/GHSA-qfhq-4f3w-5fph": {
+      "platform": "Windows x64 托管 PixAI +cu128",
+      "reachability": "lstm_cell。用户图片，固定模型结构和权重。",
+      "reason": "固定 ViT 与 CLIP 的视觉及文本主干为 Transformer，无循环单元或用户指定隐藏状态，轨迹吻合。",
+      "mitigation": "加入 RNN 或新主干前复核。",
+      "until": "2027-01-15",
+      "impact": "异常隐藏状态可能破坏内存。",
+      "remediation": "2.10.0，需重验运行时和配方。"
+    },
+    "PyPI/torch/2.7.1+cu128/GHSA-rrmf-rvhw-rf47": {
+      "platform": "Windows x64 托管 PixAI +cu128",
+      "reachability": "torch.jit.script。用户图片，固定模型结构和权重。",
+      "reason": "应用直接实例化本地 Python 模型，图片与文本只进入输入张量。第三方代码中的静态装饰器仅处理受信源码。",
+      "mitigation": "禁止用户脚本与自定义 JIT 编译；引入扩展前复核。",
+      "until": "2027-01-15",
+      "impact": "恶意脚本编译可导致内存破坏。",
+      "remediation": "2.13.0 涉及新 CUDA 组合，代价高。"
+    },
+    "PyPI/torch/2.7.1+cu128/GHSA-vgrw-7cvw-pwgx": {
+      "platform": "Windows x64 托管 PixAI +cu128",
+      "reachability": "RNN unpack_sequence。用户图片，固定模型结构和权重。",
+      "reason": "文本截断并填充为固定长度，图像走定长批张量；两条路径均无 PackedSequence 参数。",
+      "mitigation": "保持定长输入，新增可变序列解包前复核。",
+      "until": "2027-01-15",
+      "impact": "畸形序列可能破坏内存。",
+      "remediation": "2.9.1，需重验配方与索引。"
+    },
+    "PyPI/torch/2.7.1+cu128/PYSEC-2025-203": {
+      "platform": "Windows x64 托管 PixAI +cu128",
+      "reachability": "linalg.lu 切片。用户图片，固定模型结构和权重。",
+      "reason": "视觉输入经固定尺寸变换进入卷积和注意力，两条实机算子轨迹均无 LU 分解。",
+      "mitigation": "保持固定张量计算图，新增线性代数操作时复核。",
+      "until": "2027-01-15",
+      "impact": "特制矩阵可致拒绝服务。",
+      "remediation": "2.9.0，需重验 CUDA 配方和索引。"
+    },
+    "PyPI/torch/2.7.1+cu128/PYSEC-2025-204": {
+      "platform": "Windows x64 托管 PixAI +cu128",
+      "reachability": "rot90 与 randn_like 联用。用户图片，固定模型结构和权重。",
+      "reason": "产品按 EXIF 在解码阶段旋转，推理使用 eval 和确定性预处理，无随机张量增强。",
+      "mitigation": "引入随机增强或张量旋转前复核。",
+      "until": "2027-01-15",
+      "impact": "组合调用可能产生错误结果。",
+      "remediation": "2.9.0，需重验数值和身份。"
+    },
+    "PyPI/torch/2.7.1+cu128/PYSEC-2025-206": {
+      "platform": "Windows x64 托管 PixAI +cu128",
+      "reachability": "nan_to_num 转长整型。用户图片，固定模型结构和权重。",
+      "reason": "输入是限幅像素与受控词表，输出做有限性校验，实测无该转换链。",
+      "mitigation": "维持输入类型和输出有限性检查，新增数值清洗前复核。",
+      "until": "2027-01-15",
+      "impact": "极端浮点转型可能溢出。",
+      "remediation": "2.9.0，需重验数值和身份。"
+    },
+    "PyPI/torch/2.7.1+cu128/PYSEC-2026-139": {
+      "platform": "Windows x64 托管 PixAI +cu128",
+      "reachability": "PT2 归档加载。用户图片，固定模型结构和权重。",
+      "reason": "可选编码器固定四文件或七文件，PixAI 只读固定结构和 safetensors，用户图片不作为 PT2 输入。",
+      "mitigation": "禁止新增任意导出图或 PT2 导入，开放前复核。",
+      "until": "2027-01-15",
+      "impact": "恶意本地归档反序列化。",
+      "remediation": "公告仅给出受影响上界 2.10.0，保留入口限制。"
+    },
+    "PyPI/torch/2.7.1+cu128/PYSEC-2026-1970": {
+      "platform": "Windows x64 托管 PixAI +cu128",
+      "reachability": "ctc_loss 训练损失。用户图片，固定模型结构和权重。",
+      "reason": "图文匹配采用归一化向量，标签预测输出 logits，两者均走 inference_mode，无训练目标或长度参数。",
+      "mitigation": "维持仅推理入口，加入训练或 OCR 前复核。",
+      "until": "2027-01-15",
+      "impact": "异常序列长度可能导致资源耗尽。",
+      "remediation": "2.8.0，需重验推理环境和配方。"
+    },
+    "PyPI/torch/2.7.1+cu128/PYSEC-2026-2286": {
+      "platform": "Windows x64 托管 PixAI +cu128",
+      "reachability": "PixAI safetensors.torch.load。用户图片，固定模型结构和权重。",
+      "reason": "运行清单与权重摘要一致，读取同一份已验证字节。该入口不经过 pickle 反序列化。",
+      "mitigation": "拒绝自选权重、可写共享临时目录和第三方模型代码。若可控制已核验字节、开放模型导入或摘要变化立即复核。",
+      "until": "2027-01-15",
+      "impact": "恶意权重即使 weights_only 也可能执行代码。残余为可信主机或上游失陷。",
+      "remediation": "仅相关编码器可评估 2.10.0 或同栈 safetensors，两者都会改变身份，需迁移决定。"
+    },
+    "PyPI/torch/2.7.1/GHSA-63cw-57p8-fm3p": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "Chinese-CLIP 固定 checkpoint 与 PixAI 张量加载。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "Chinese-CLIP 只接受内置文件集和 SHA-256，重新哈希暂存字节后才加载，清单替换和替换原件测试通过。SigLIP 和 PixAI 使用 safetensors。",
+      "mitigation": "拒绝自选权重、可写共享临时目录和第三方模型代码。若可控制已核验字节、开放模型导入或摘要变化立即复核。",
+      "until": "2027-01-15",
+      "impact": "恶意权重即使 weights_only 也可能执行代码。残余为可信主机或上游失陷。",
+      "remediation": "仅相关编码器可评估 2.10.0 或同栈 safetensors，两者都会改变身份，需迁移决定。"
+    },
+    "PyPI/torch/2.7.1/GHSA-887c-mr87-cxwp": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "ctc_loss 训练损失。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "图文匹配采用归一化向量，标签预测输出 logits，两者均走 inference_mode，无训练目标或长度参数。",
+      "mitigation": "维持仅推理入口，加入训练或 OCR 前复核。",
+      "until": "2027-01-15",
+      "impact": "异常序列长度可能导致资源耗尽。",
+      "remediation": "2.8.0，需重验推理环境和配方。"
+    },
+    "PyPI/torch/2.7.1/GHSA-qfhq-4f3w-5fph": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "lstm_cell。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "固定 ViT 与 CLIP 的视觉及文本主干为 Transformer，无循环单元或用户指定隐藏状态，轨迹吻合。",
+      "mitigation": "加入 RNN 或新主干前复核。",
+      "until": "2027-01-15",
+      "impact": "异常隐藏状态可能破坏内存。",
+      "remediation": "2.10.0，需重验运行时和配方。"
+    },
+    "PyPI/torch/2.7.1/GHSA-rrmf-rvhw-rf47": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "torch.jit.script。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "应用直接实例化本地 Python 模型，图片与文本只进入输入张量。第三方代码中的静态装饰器仅处理受信源码。",
+      "mitigation": "禁止用户脚本与自定义 JIT 编译；引入扩展前复核。",
+      "until": "2027-01-15",
+      "impact": "恶意脚本编译可导致内存破坏。",
+      "remediation": "2.13.0 涉及新 CUDA 组合，代价高。"
+    },
+    "PyPI/torch/2.7.1/GHSA-vgrw-7cvw-pwgx": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "RNN unpack_sequence。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "文本截断并填充为固定长度，图像走定长批张量；两条路径均无 PackedSequence 参数。",
+      "mitigation": "保持定长输入，新增可变序列解包前复核。",
+      "until": "2027-01-15",
+      "impact": "畸形序列可能破坏内存。",
+      "remediation": "2.9.1，需重验配方与索引。"
+    },
+    "PyPI/torch/2.7.1/PYSEC-2025-203": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "linalg.lu 切片。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "视觉输入经固定尺寸变换进入卷积和注意力，两条实机算子轨迹均无 LU 分解。",
+      "mitigation": "保持固定张量计算图，新增线性代数操作时复核。",
+      "until": "2027-01-15",
+      "impact": "特制矩阵可致拒绝服务。",
+      "remediation": "2.9.0，需重验 CUDA 配方和索引。"
+    },
+    "PyPI/torch/2.7.1/PYSEC-2025-204": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "rot90 与 randn_like 联用。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "产品按 EXIF 在解码阶段旋转，推理使用 eval 和确定性预处理，无随机张量增强。",
+      "mitigation": "引入随机增强或张量旋转前复核。",
+      "until": "2027-01-15",
+      "impact": "组合调用可能产生错误结果。",
+      "remediation": "2.9.0，需重验数值和身份。"
+    },
+    "PyPI/torch/2.7.1/PYSEC-2025-206": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "nan_to_num 转长整型。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "输入是限幅像素与受控词表，输出做有限性校验，实测无该转换链。",
+      "mitigation": "维持输入类型和输出有限性检查，新增数值清洗前复核。",
+      "until": "2027-01-15",
+      "impact": "极端浮点转型可能溢出。",
+      "remediation": "2.9.0，需重验数值和身份。"
+    },
+    "PyPI/torch/2.7.1/PYSEC-2026-139": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "PT2 归档加载。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "可选编码器固定四文件或七文件，PixAI 只读固定结构和 safetensors，用户图片不作为 PT2 输入。",
+      "mitigation": "禁止新增任意导出图或 PT2 导入，开放前复核。",
+      "until": "2027-01-15",
+      "impact": "恶意本地归档反序列化。",
+      "remediation": "公告仅给出受影响上界 2.10.0，保留入口限制。"
+    },
+    "PyPI/torch/2.7.1/PYSEC-2026-1970": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "ctc_loss 训练损失。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "图文匹配采用归一化向量，标签预测输出 logits，两者均走 inference_mode，无训练目标或长度参数。",
+      "mitigation": "维持仅推理入口，加入训练或 OCR 前复核。",
+      "until": "2027-01-15",
+      "impact": "异常序列长度可能导致资源耗尽。",
+      "remediation": "2.8.0，需重验推理环境和配方。"
+    },
+    "PyPI/torch/2.7.1/PYSEC-2026-2286": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "Chinese-CLIP 固定 checkpoint 与 PixAI 张量加载。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "Chinese-CLIP 只接受内置文件集和 SHA-256，重新哈希暂存字节后才加载，清单替换和替换原件测试通过。SigLIP 和 PixAI 使用 safetensors。",
+      "mitigation": "拒绝自选权重、可写共享临时目录和第三方模型代码。若可控制已核验字节、开放模型导入或摘要变化立即复核。",
+      "until": "2027-01-15",
+      "impact": "恶意权重即使 weights_only 也可能执行代码。残余为可信主机或上游失陷。",
+      "remediation": "仅相关编码器可评估 2.10.0 或同栈 safetensors，两者都会改变身份，需迁移决定。"
+    },
+    "PyPI/transformers/4.57.6/GHSA-29pf-2h5f-8g72": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "Transformers 模型初始化。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "固定 CLIP 配置文件经内置摘要和隔离校验，PixAI read_architecture 只返回 ARCH_KEYS，不传递任意注意力实现或 auto_map。",
+      "mitigation": "维持配置白名单，新增构造参数或通用模型加载时复核。",
+      "until": "2027-01-15",
+      "impact": "恶意配置选择外部实现可能执行代码。",
+      "remediation": "5.3.0，涉及接口和索引身份变更。"
+    },
+    "PyPI/transformers/4.57.6/GHSA-x9r9-c232-4q39": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "load_custom_generate 远程代码下载。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "仅使用本地判别模型。加载器 local_files_only 且模型无生成入口，PixAI 直接构造。路径不接受用户仓库名。",
+      "mitigation": "保持禁止远程生成和模型脚本；新增生成模型前复核。",
+      "until": "2027-01-15",
+      "impact": "恶意远程模块可能写入本地。",
+      "remediation": "公告末受影响 5.8.1，保持离线加载。"
+    },
+    "PyPI/transformers/4.57.6/PYSEC-2026-2289": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "Transformers 模型初始化。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "固定 CLIP 配置文件经内置摘要和隔离校验，PixAI read_architecture 只返回 ARCH_KEYS，不传递任意注意力实现或 auto_map。",
+      "mitigation": "维持配置白名单，新增构造参数或通用模型加载时复核。",
+      "until": "2027-01-15",
+      "impact": "恶意配置选择外部实现可能执行代码。",
+      "remediation": "5.3.0，涉及接口和索引身份变更。"
+    },
+    "PyPI/transformers/4.57.6/PYSEC-2026-4174": {
+      "platform": "Windows x64 官方推理路径，排除独立脚本",
+      "reachability": "load_custom_generate 远程代码下载。仅图片像素、受限文本；模型、程序和配置由可信来源控制。",
+      "reason": "仅使用本地判别模型。加载器 local_files_only 且模型无生成入口，PixAI 直接构造。路径不接受用户仓库名。",
+      "mitigation": "保持禁止远程生成和模型脚本；新增生成模型前复核。",
+      "until": "2027-01-15",
+      "impact": "恶意远程模块可能写入本地。",
+      "remediation": "公告末受影响 5.8.1，保持离线加载。"
+    },
+    "npm/babel-traverse/6.26.0/GHSA-67hx-6x53-jw92": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "Babel 6 编译应用源码。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "实际 preset-env 24 项无 transform-runtime、polyfill provider，useBuiltIns 未启用。构建输入限受审版本，PR 低权限。",
+      "mitigation": "锁定编译配置与来源，新增插件或允许外部模板前复核。",
+      "until": "2027-01-15",
+      "impact": "不可信源码配合求值插件可能在构建时执行代码。",
+      "remediation": "同名无补丁，迁移到 @babel/traverse 7.23.2+ 需要成套 Babel 迁移。"
+    },
+    "npm/browserslist/3.2.8/GHSA-73wf-gq98-2v4g": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "Browserslist 配置解析。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "实际 Babel 构建目标为空，仓库限定构建配置，图库不提供浏览器配置。",
+      "mitigation": "保持 CI 环境和目标配置受控，新增外部配置前复核。",
+      "until": "2027-01-15",
+      "impact": "恶意配置可能崩溃或写入原型。",
+      "remediation": "4.28.7，父依赖 ^3.2.6。"
+    },
+    "npm/browserslist/3.2.8/GHSA-c83g-rgw3-j3cx": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "Browserslist 查询缓存。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "一次性构建进程、固定目标，生产端无长驻查询接口。",
+      "mitigation": "保持一次性构建，开放在线构建前复核。",
+      "until": "2027-01-15",
+      "impact": "大量不同查询增加内存。",
+      "remediation": "4.28.7，需调整父依赖。"
+    },
+    "npm/css-what/3.4.2/GHSA-2xp8-p559-r942": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "CSS 选择器解析与 AST 序列化。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "仅工具链依赖，正式 CSS 输入限仓库样式；浏览器包图无该解析器。",
+      "mitigation": "限制样式来源和构建超时，接入用户 CSS 前复核。",
+      "until": "2027-01-15",
+      "impact": "深层选择器可能导致解析或序列化栈溢出。",
+      "remediation": "8.1.0，父依赖 ^3.2.1。"
+    },
+    "npm/css-what/3.4.2/GHSA-4x64-245j-54h4": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "CSS 选择器分隔符重写。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "构建不拼接用户提供的 CSS 选择器，产物由正式重建校验。",
+      "mitigation": "模板和样式需审查，引入动态选择器编译前复核。",
+      "until": "2027-01-15",
+      "impact": "不可信选择器可能改变 CSS 结构。",
+      "remediation": "8.1.0，需更换上游解析链。"
+    },
+    "npm/css-what/3.4.2/GHSA-9j36-46c5-8qff": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "CSS 选择器解析与 AST 序列化。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "仅工具链依赖，正式 CSS 输入限仓库样式；浏览器包图无该解析器。",
+      "mitigation": "限制样式来源和构建超时，接入用户 CSS 前复核。",
+      "until": "2027-01-15",
+      "impact": "深层选择器可能导致解析或序列化栈溢出。",
+      "remediation": "8.1.0，父依赖 ^3.2.1。"
+    },
+    "npm/decode-uri-component/0.2.2/GHSA-qr28-fpjm-wq7f": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "构建 source-map URI 解码。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "source-map-resolve 读取仓库内构建资源，正式客户端无对应依赖。",
+      "mitigation": "只允许受控资源，新增远程 source map 前复核。",
+      "until": "2027-01-15",
+      "impact": "畸形编码可造成高 CPU 占用。",
+      "remediation": "分别 0.5.1、0.5.0，超出 ^0.2.0。"
+    },
+    "npm/decode-uri-component/0.2.2/GHSA-vcc3-ghjq-m6fr": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "构建 source-map URI 解码。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "source-map-resolve 读取仓库内构建资源，正式客户端无对应依赖。",
+      "mitigation": "只允许受控资源，新增远程 source map 前复核。",
+      "until": "2027-01-15",
+      "impact": "畸形编码可造成高 CPU 占用。",
+      "remediation": "分别 0.5.1、0.5.0，超出 ^0.2.0。"
+    },
+    "npm/elliptic/6.6.1/GHSA-848j-6mx2-7j84": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "Browserify 的 elliptic 签名实现。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "实际两包图不含 elliptic，发布校验由 SHA-256 完成，构建进程不持有签名密钥。",
+      "mitigation": "禁止在该链签名，启用客户端密码学前复核。",
+      "until": "2027-01-15",
+      "impact": "签名实现可能产生错误结果。",
+      "remediation": "6.6.1 为受影响上界，需替换上游链。"
+    },
+    "npm/glob/7.1.7/GHSA-c6wh-w8c3-cv3g": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "glob 绝对忽略规则。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "构建使用固定相对模式，发布导出采用逐文件白名单，不依赖绝对 ignore 排除敏感文件。",
+      "mitigation": "保持显式文件清单，新增绝对 ignore 前复核。",
+      "until": "2027-01-15",
+      "impact": "某些路径的排除规则可能失效。",
+      "remediation": "14.0.6，超出当前 7.x 约束。"
+    },
+    "npm/html-minifier/3.5.18/GHSA-9wmg-23wv-h297": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "HTML 模板压缩。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "仅处理固定 index.htm 和仓库 tpl，用户 HTML、图库或外部 URL 不进入构建。",
+      "mitigation": "保留只读构建、超时及模板审查。在线压缩前复核。",
+      "until": "2027-01-15",
+      "impact": "特制模板可造成正则拒绝服务。",
+      "remediation": "前者 5.0.1，后者仅列上界 4.0.0，超出 3.x。"
+    },
+    "npm/html-minifier/3.5.18/GHSA-pfq8-rq6v-vf5m": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "HTML 模板压缩。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "仅处理固定 index.htm 和仓库 tpl，用户 HTML、图库或外部 URL 不进入构建。",
+      "mitigation": "保留只读构建、超时及模板审查。在线压缩前复核。",
+      "until": "2027-01-15",
+      "impact": "特制模板可造成正则拒绝服务。",
+      "remediation": "前者 5.0.1，后者仅列上界 4.0.0，超出 3.x。"
+    },
+    "npm/json5/0.5.1/GHSA-9c47-m6qq-7p4h": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "Babel JSON5 配置。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "构建读取固定 .babelrc，生产客户端只接收普通 JSON，不开放 JSON5 配置上传。",
+      "mitigation": "固定配置及依赖来源，引入外部配置前复核。",
+      "until": "2027-01-15",
+      "impact": "恶意对象可能污染原型。",
+      "remediation": "1.0.2，父依赖 ^0.5.1。"
+    },
+    "npm/nth-check/1.0.2/GHSA-rp65-9cf3-cjxr": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "nth-check 选择器。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "构建依赖解析限定仓库样式，无终端用户选择器输入。",
+      "mitigation": "保持离线预编译，新增样式导入前复核。",
+      "until": "2027-01-15",
+      "impact": "病态选择器引起正则耗时。",
+      "remediation": "2.0.1，需调整依赖 ^1.0.2。"
+    },
+    "npm/phin/2.9.3/GHSA-x565-32qp-m3vf": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "Jimp / load-bmfont 的 phin 请求。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "图标仅用本地文件，编译使用只读作业，未向下载器提供授权头或重定向目标。",
+      "mitigation": "禁止向图标下载器传递凭据；接入远程素材前复核。",
+      "until": "2027-01-15",
+      "impact": "重定向可能泄露敏感请求头。",
+      "remediation": "3.7.1，父依赖 ^2.9.1。"
+    },
+    "npm/xml2js/0.4.23/GHSA-776f-qx25-q3cc": {
+      "platform": "受审源码的 Windows x64 构建，PR 只读隔离",
+      "reachability": "位图字体解析 xml2js。PR 可改构建材料，终端用户图库不进入编译。",
+      "reason": "正式脚本复制固定字体和生成本地图标，无自选 BMFont XML 解析入口。",
+      "mitigation": "限制字体清单，接入外部 XML 前复核。",
+      "until": "2027-01-15",
+      "impact": "恶意 XML 可能污染原型。",
+      "remediation": "0.5.0，父依赖 ^0.4.5。"
+    }
+  },
+  "reviewed_files": {
+    "apps/client/.babelrc": "3b16907ff69dda2ebc69c065642e73b5d12aeba207730246b9d87fcd124dae46",
+    "apps/client/build.js": "bc71cf77cf23024db2e56108ae0bab62435a2f4fb7f6bde146001c8ab26888e7",
+    "apps/client/build.ps1": "fb8d1b7ce908473b13ef79274e4da60e63fdc894ad9a302c12538148f4dd961f",
+    "apps/client/package.json": "4afccb37e673141b5fa639964542c5ae202c6bd76854c5edb55b9bee2bf26895",
+    "apps/client/package-lock.json": "4f968eac52ba8c2eae7f508c129911c310f7e1a9d154fde693f89d3804c82451",
+    "scripts/public_delivery/public-ci.yml": "bd6c17cfbdb13dfbc9298ed6ade055eb25e404dc852f4a94838966d9e7ece7af",
+    "scripts/public_delivery/release.yml": "6d31a9e20faae69b677d026a5806c0f67bb94666f42843e6a5c8f9f64d2ea850",
+    "pvi_core/vision/adapters/transformers_encoder.py": "b469b15c4c4bc7689b9d28e71193b411c7c83265e2d861aa3c0352f41360bb9f",
+    "pvi_core/vision/adapters/pixai_architecture.py": "627c6a697e358d19a4da63a92fd411cedb691212e8f8a7dcfbe77778a8f73075",
+    "pvi_core/vision/adapters/pixai_tagger.py": "ab2bb0f71d6678b13217c086db08ac9b07c53ad753691c602d2ea488597bd37c",
+    "pvi_core/vision/pixai_contract.py": "f1e010a9918a69177f0815cecbdb41b7934d544fb2d30aa28338b3dd03a24766",
+    "pvi_core/vision/tagging.py": "0e64dae5218125185842f1f66814b9060d95cab8dc482817a5673052fe6ed9a3",
+    "configs/pixai-windows.json": "dd4c653b69480e6698de49185bf0f18e89ddf3f074c505d368a06ede6a2aec2c",
+    "configs/pixai-windows.lock": "a80f6c31a8bab2e63c93acdd111902f324250bcacea79fc3a0d0f319b33fc684",
+    "uv.lock": "875bab716be4aac0525302bb50d9c7dcf6cbde554e711488b2486121a12fd049",
+    "prototype/tauri/Cargo.lock": "180f66b9c84c7b3bc274b54ef626393f2825be44acfd73a2e30167e18123637b",
+    "pyproject.toml": "2edca2449928d258c6632e4425fee4560145948f04f7b999d852f5192ef96c89",
+    "scripts/install_pixai.py": "2cadb72bacbcad4488434cbaa1dd2c7f87cace8ad3021d00d118fd52a73bc0da"
+  },
+  "package_counts": {
+    "uv.lock": 105,
+    "apps/client/package-lock.json": 434,
+    "prototype/tauri/Cargo.lock": 455
+  }
+}

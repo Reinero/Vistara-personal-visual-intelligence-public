@@ -180,13 +180,11 @@ class ManualAlbums:
         return album["revision"]
 
     def members(self, tx, identity, visibility, cursor, limit, navigation=None, candidate_ids=None, page_offset=None):
-        history = self.records.history(tx, identity)
-        album = history["album"]
+        album, members = self.records.read_members(tx, identity)
         preview = self.enabled() and album["state"] == "ACTIVE"
         if visibility == "VISIBLE":
             self.available()
             require(album["state"] == "ACTIVE", "ALBUM_ARCHIVED")
-        members = sorted(history["members"].values(), key=lambda m: m["ordinal"])
         statuses = self.qualification(tx, members)
         values = []
         for position, member in enumerate(members, 1):

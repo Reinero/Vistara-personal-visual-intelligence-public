@@ -11,7 +11,7 @@ from pvi_core.kernel.tag_types import require
 from pvi_core.kernel.types import PVIError, now, uid
 from pvi_core.workflows.collection_tag_progress import collection_progress
 from pvi_core.workflows.collection_task_plan import preview
-from pvi_core.workflows.manual_tag_completion import execute_page, review_gaps
+from pvi_core.workflows.manual_tag_completion import _previous_input, execute_page, review_gaps
 from pvi_core.workflows.manual_tag_prediction import (
     GPU_JOB_MAX_IMAGES,
     automatic_projection_chain,
@@ -27,15 +27,61 @@ MAX_PAGE_RETRIES = 4
 HELD = {"AWAITING_REVIEW", "REVIEW_FAILED"}
 
 
+def _delta_assets(c, tx, snapshot, scope, include=()):
+    """Reuse only exact published assignments from a sealed active generation."""
+    owner = c.source_sets
+    projection = snapshot["projection"]["projection_id"]
+    context = snapshot["context"]
+    if not projection or not owner.pub.sealed_members(tx, projection):
+        return None
+    prior = _previous_input(owner, tx, {"projection_id": projection})
+    if not prior or prior["source_set_id"] != context["source_set_id"]:
+        return None
+    assets = dict(tx.connection.exec_driver_sql("""
+        SELECT DISTINCT a.asset_id,a.sha256 FROM asset_files f JOIN assets a USING(asset_id)
+        WHERE f.library_id=? AND f.status='AVAILABLE' AND a.retired_at IS NULL
+    """, (snapshot["library_id"],)).all())
+    if len(assets) != scope or not set(include).issubset(assets):
+        return None
+    targets = set(include)
+    targets.update(c.ingest_tagging.protection.blocked(
+        tx, ({"asset_id": aid, "sha256": sha} for aid, sha in assets.items())
+    ))
+    sources = {s["member"]["source_id"]: s for s in prior["sources"]}
+    for member in context["members"]:
+        source = sources.get(member["source_id"])
+        if (not source or source["member"]["profile_id"] != member["profile_id"]
+                or source["profile"]["fingerprint"] != member["fingerprint"]):
+            return None
+        published = {r["asset_id"]: (r["prediction_id"], r["asset_sha256"], r["checksum"])
+                     for r in source["outputs"] if r["asset_sha256"] == assets.get(r["asset_id"])}
+        ready = tx.connection.exec_driver_sql("""
+            SELECT x.asset_id,x.prediction_id,t.asset_sha256,t.checksum FROM tag_prediction_assignments x
+            JOIN asset_visibility v ON v.asset_id=x.asset_id AND v.hidden=0
+            JOIN tag_prediction_artifacts t ON t.prediction_id=x.prediction_id AND t.asset_id=x.asset_id
+            WHERE x.profile_id=? AND x.state='READY' AND t.fingerprint=?
+              AND NOT EXISTS (SELECT 1 FROM app_state WHERE name='tag-cleanup:'||x.asset_id)
+        """, (member["profile_id"], member["fingerprint"]))
+        unchanged = {aid for aid, pid, sha, digest in ready if published.get(aid) == (pid, sha, digest)}
+        targets.update(assets.keys() - unchanged)
+        # Bound the persistent cursor and fall back to ordinary paging for bulk imports.
+        if len(targets) > 1024 or len(targets) == scope:
+            return None
+    return sorted(targets)
+
+
 def _over_budget(plan):
     return plan.get("reason") == "TIME_BUDGET" or any(
-        pair["reason"] == "VERIFY_BUDGET" for pair in plan.get("pairs", ())
+        pair["reason"] in {"VERIFY_BUDGET", "BYTE_BUDGET"} for pair in plan.get("pairs", ())
     )
 
 
 def _preview_page(c, library_id, cp, snapshot):
     page_size = PAGE_SIZE if cp["phase"] == "PLAN" and not cp.get("prefix_end") else min(PAGE_SIZE, LEGACY_PAGE_SIZE)
-    if cp.get("plan_through"):
+    # A dense page cannot verify more than 16 existing predictions, even with
+    # a longer timeout. Avoid repeatedly rereading those files on large rescans.
+    dense = sum(cp.get("initial_ready_estimate", {}).values()) > (cp.get("scope_assets") or 0)
+    if cp.get("plan_through") or dense:
         page_size = min(page_size, max(1, 16 // len(cp["names"])))
     kwargs = dict(
         sources=list(cp["names"]),
@@ -44,11 +90,13 @@ def _preview_page(c, library_id, cp, snapshot):
         expected=snapshot,
         after=cp["cursor"],
         pending_through=cp.get("prefix_end"),
+        available_only=cp.get("available_only", False),
+        candidate_ids=cp.get("delta_ids"),
     )
     if cp.get("plan_through"):
         kwargs["through"] = cp["plan_through"]
     plan = preview(c, library_id, time_ms=500, **kwargs)
-    if _over_budget(plan):
+    if _over_budget(plan) and not any(r["reason"] == "BYTE_BUDGET" for r in plan.get("pairs", ())):
         # Retry only a read-only page, before any business writes or GPU work.
         plan = preview(c, library_id, time_ms=1000, **kwargs)
     # Read bounded planning pages; submit one same-source GPU job per window.
@@ -68,7 +116,7 @@ def _preview_page(c, library_id, cp, snapshot):
     return plan
 
 
-def accept(c, tx, library_id):
+def accept(c, tx, library_id, *, auto_publish=False):
     c.scoped_ingest.guard_auto_off(tx)
     library = c.assets.library(tx, library_id)
     require(library["enabled"] and not library["retired_at"], "ASSET_NOT_AVAILABLE")
@@ -92,6 +140,8 @@ def accept(c, tx, library_id):
         taxonomy=c.store.revision(tx, "taxonomy"),
         projection=c.tags.sources.pointer(tx)["projection_id"],
     )
+    if auto_publish:
+        payload["auto_publish"] = True
     # Old releases closed an interrupted operation. Only an explicit new scan
     # may continue the latest matching receipt; never reopen it during startup.
     last = tx.connection.exec_driver_sql(
@@ -352,6 +402,7 @@ def detail(c, tx, identity, after="", limit=30):
             summary_state = "PAUSED" if c.jobs.background_paused(tx) and not selective else "RUNNING"
     return dict(
         operation_id=identity,
+        auto_publish=p.get("auto_publish", False),
         name=p["name"],
         library_id=p["library_id"],
         members=p["context"]["members"],
@@ -361,7 +412,7 @@ def detail(c, tx, identity, after="", limit=30):
         ),
         state=job["state"],
         error=job["error"],
-        progress=job["checkpoint"],
+        progress={k: v for k, v in job["checkpoint"].items() if k != "delta_ids"},
         worker_online=c.store.worker_online(),
         background_paused=c.jobs.background_paused(tx),
         paused_execution=permit["stage"] if selective else None,
@@ -419,17 +470,19 @@ def _initial(c, tx, job):
         phase="PLAN",
         cursor="",
         assets=0,
+        available_only=True,
         initial_ready_estimate={
             m["source_id"]: tx.connection.exec_driver_sql(
                 """SELECT count(*) FROM tag_prediction_assignments x WHERE x.profile_id=? AND x.state='READY'
                    AND EXISTS (SELECT 1 FROM asset_files f JOIN assets a USING(asset_id)
-                               WHERE f.library_id=? AND f.asset_id=x.asset_id AND a.retired_at IS NULL)""",
+                               WHERE f.library_id=? AND f.asset_id=x.asset_id AND a.retired_at IS NULL
+                               AND f.status='AVAILABLE')""",
                 (m["profile_id"], p["library_id"]),
             ).scalar_one() for m in p["context"]["members"]
         },
         scope_assets=tx.connection.exec_driver_sql(
             "SELECT count(DISTINCT f.asset_id) FROM asset_files f JOIN assets a USING(asset_id) "
-            "WHERE f.library_id=? AND a.retired_at IS NULL", (p["library_id"],)
+            "WHERE f.library_id=? AND a.retired_at IS NULL AND f.status='AVAILABLE'", (p["library_id"],)
         ).scalar_one(),
         recipes={},
         names=names,
@@ -567,8 +620,10 @@ def run(c, job, stopping):
                     "SELECTION_STALE",
                 )
                 if retries >= MAX_PAGE_RETRIES:
-                    cp.update(phase="PARTIAL", errors=list(dict.fromkeys(cp["errors"] + ["TIME_BUDGET"])))
-                    finish(tx, cp, "PARTIAL", "TIME_BUDGET")
+                    reason = ("BYTE_BUDGET" if any(r["reason"] == "BYTE_BUDGET" for r in plan.get("pairs", ()))
+                              else "TIME_BUDGET")
+                    cp.update(phase="PARTIAL", errors=list(dict.fromkeys(cp["errors"] + [reason])))
+                    finish(tx, cp, "PARTIAL", reason)
                 else:
                     cp["page_retries"] = retries + 1
                     save(tx, cp)
@@ -621,6 +676,9 @@ def run(c, job, stopping):
                         if c.jobs.item_state(tx, child_id, asset["asset_id"]) == "SUCCEEDED":
                             cp.setdefault("page_effects", []).append([sid, asset["asset_id"]])
                 total = Counter(cp["totals"][sid])
+                if child_job["state"] in {"FAILED", "PARTIAL"}:
+                    code = (child_job["error"] or {}).get("code", "TAG_ITEMS_FAILED")
+                    cp["errors"] = list(dict.fromkeys(cp["errors"] + [code]))[:24]
                 total.update(predicted=counts.get("SUCCEEDED", 0), prediction_failed=counts.get("FAILED", 0))
                 cp["totals"][sid] = dict(total)
         cp["waiting_job_ids"] = []
@@ -685,7 +743,10 @@ def run(c, job, stopping):
                 tx.connection.exec_driver_sql("DELETE FROM app_state WHERE name=?", ("tag-stage-request:" + jid,))
                 c.jobs.checkpoint(tx, jid, token, cp)
             snapshot = _versions(c, tx, p, cp)
-            _prioritize_gap(tx, p, cp)
+            first = (cp["phase"] == "PLAN" and p.get("auto_publish") and cp.get("available_only")
+                     and "gap_ordered" not in cp and not cp["assets"] and not cp.get("cursor"))
+            if not first:
+                _prioritize_gap(tx, p, cp)
             if cp.pop("interrupted_page", False):
                 require(cp["phase"] == "PLAN", "SELECTION_STALE")
                 cp["recovered_pages"] = cp.get("recovered_pages", 0) + 1
@@ -706,6 +767,42 @@ def run(c, job, stopping):
             if phase in {"PLAN", "VERIFY", "CONFIRM_COVERAGE"}:
                 c.jobs.checkpoint(tx, jid, token, cp)
         if phase in {"PLAN", "VERIFY", "CONFIRM_COVERAGE"}:
+            recheck = phase != "PLAN" and "delta_ids" in cp and cp.get("delta_epoch") != cp["epoch"]
+            if first or recheck:
+                # Never decode the previous build under the writer lock. Repeat
+                # the membership check after inference and after publication.
+                with c.store.read() as tx:
+                    try:
+                        ids = _delta_assets(c, tx, snapshot, cp["scope_assets"], cp.get("delta_ids", ()))
+                    except (PVIError, ValueError, KeyError, TypeError):
+                        ids = None
+                with c.store.write() as tx:
+                    guard(tx)
+                    latest = _versions(c, tx, p, cp)
+                    if first and latest != snapshot:
+                        save(tx, cp)
+                        return
+                    require(_same_plan_snapshot(p, snapshot, latest), "SELECTION_STALE")
+                    if ids is None:
+                        cp.pop("delta_ids", None)
+                        cp.pop("reused_assets", None)
+                        if first:
+                            _prioritize_gap(tx, p, cp)
+                    else:
+                        reused = cp["scope_assets"] - len(ids)
+                        cp.update(delta_ids=ids, gap_ordered=True, reused_assets=reused)
+                        if first:
+                            cp["assets"] = reused
+                            for total in cp["totals"].values():
+                                total.update(ready=reused, skipped=reused)
+                        if not first or not ids:
+                            cp["delta_epoch"] = cp["epoch"]
+                            cp["verify"] = {sid: {"COVERED": reused} for sid in cp["names"]}
+                        if not ids:
+                            cp.update(phase="COVERED", no_work=True, verification_snapshot=snapshot)
+                            finish(tx, cp, "SUCCEEDED")
+                            return
+                    c.jobs.checkpoint(tx, jid, token, cp)
             plan = read_page(snapshot)
             if plan is None:
                 return
@@ -920,6 +1017,7 @@ def run(c, job, stopping):
             cp.get("approval") if phase == "SUBMIT" else None,
             {},
             on_queue=child,
+            auto_publish=bool(p.get("auto_publish") and not cp.get("stage_id") and phase == "REVIEW"),
             **({"stage": {"operation": jid, "id": cp["stage_id"]}} if cp.get("stage_id") else {}),
         )
         with c.store.write() as tx:
@@ -934,6 +1032,8 @@ def run(c, job, stopping):
                 cp["stage_notice"] = "已保存结果已由当前索引覆盖"
             elif result["state"] == "AWAITING_REVIEW":
                 cp.update(phase="AWAITING_REVIEW", review=result)
+                if result.get("auto_verified"):
+                    cp.update(phase="SUBMIT", approval=result["review"])
                 if cp.get("stage_id"):
                     cp["stage_wait_started_at"] = now()
             elif result["state"] == "PUBLISHING":

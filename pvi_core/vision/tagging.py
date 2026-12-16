@@ -154,6 +154,8 @@ class TaggerRegistry:
             # Location is not part of content identity. Persist paths only for local runtime access.
             identity = content_identity(m)
             fp = checksum(identity)
+            if m["adapter_id"] == "pixai-local-v1" and m["tagger_id"] == "pixai-tagger-v1.0":
+                require(fp in {pixai_compat.SOURCE, pixai_compat.RUNTIME}, "MODEL_MANIFEST_CHANGED")
             with self.store.write() as tx:
                 existing = self.repo.rows(
                     tx, "tagger_manifests", tagger_id=m["tagger_id"], revision=m["revision"]

@@ -427,7 +427,7 @@ function setting(){
         if(kind==="faces"){
             await call("people_scan",null,{library:library.library_id});
         }else{
-            const r=await call("precise_start",library.library_id);
+            const r=await call("precise_start",library.library_id,{auto_publish:true});
             status.textContent="精准补扫已受理。";
             require("./pvi_tag_operation.js").showTagOperation(r.operation_id);
             return;

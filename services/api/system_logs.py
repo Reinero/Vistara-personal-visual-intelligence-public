@@ -29,6 +29,13 @@ from services.api.collection_failures import (
 )
 
 REASONS = {
+    "MANUAL_REPLAN_REQUIRED": "GPU 执行受阻，本批补扫不能中途切换到 CPU。已保存的结果保留，重新补扫可继续处理剩余图片。",
+    "MODEL_GPU_PRESSURE": "显卡余量不足或无法核验。",
+    "MODEL_GPU_UNAVAILABLE": "模型无法使用 GPU。",
+    "PREDICTOR_RESOURCE_EXHAUSTED": "模型运行时资源耗尽。",
+    "TAG_ITEMS_FAILED": "本批部分图片未完成，请查看逐项失败原因。",
+    "ASSET_UNAVAILABLE": "原图不可用或已隐藏。",
+    "BYTE_BUDGET": "本页预测文件超过校验读取上限，未能确认覆盖。",
     "SERVICE_RESTART": "服务重启后重新核对已保存的检测成果。",
     "LEASE_EXPIRED": "人物扫描未及时续租，已保留有效回执。",
     "PEOPLE_MODEL_FAILED": "人物检测或特征提取失败，请检查模型和图片。",
@@ -52,6 +59,7 @@ REASONS = {
     "PENDING_OWNERSHIP_UNKNOWN": "待处理指派缺少可核验的执行归属。",
     "SOURCE_SET_NOT_ACTIVE": "当前未启用标签预测模型，无法为入库图片自动打标。",
     "PEOPLE_RUNTIME_UNAVAILABLE": "本机人脸扫描运行环境不可用。",
+    "PEOPLE_HOST_PACKAGES": "主程序的图片解码或文件锁组件缺失或版本不匹配，请修复安装后重试人物扫描。",
     "SOURCE_PUBLICATION_CAPACITY_EXCEEDED": "标签索引更新所需资源不足，请释放资源后重试。",
     "SUPERSEDED": "建立任务时的索引版本已变化，本次更新已作废。搜索继续使用当前已发布的索引。",
     "SELECTION_STALE": "任务开始后图片或合集有变动。本次结果没有发布，请重新选择范围。",
@@ -341,6 +349,29 @@ def _work_summary(action, state, data, *, source_batches=None, people_total=None
     return {"phase": phase, "progress": progress, "counts": counts, "outcome": outcome}
 
 
+def _prediction_batches(tx, rows):
+    ids = list({r["entity_id"] for r in rows if r["action"] == "workflows.tags.predict"})
+    if not ids:
+        return {}
+    # Drive exact child lookups from the page and the small set of parent operations.
+    links = tx.connection.execute(text("""
+        SELECT page.value AS child, parent.job_id AS operation_id,
+               json_extract(parent.payload_json,'$.name') AS collection,
+               json_extract(parent.checkpoint_json,'$.names') AS names,
+               json_extract(link.details_json,'$.source_id') AS source_id,
+               json_extract(link.details_json,'$.dispatched') AS images,
+               json_extract(link.details_json,'$.run_id') AS run_id,
+               json_extract(run.manifest_json,'$.manual_missing.target.device') AS device
+        FROM json_each(:ids) page CROSS JOIN jobs parent CROSS JOIN job_items link
+        LEFT JOIN tag_prediction_runs run ON run.run_id=json_extract(link.details_json,'$.run_id')
+        WHERE parent.kind='workflows.tags.collection_complete'
+          AND link.job_id=parent.job_id AND link.item_key='child:'||page.value
+    """), {"ids": json.dumps(ids)})
+    return {r.child: dict(operation_id=r.operation_id, collection=r.collection, run_id=r.run_id,
+                          model=_checkpoint(r.names).get(r.source_id), images=r.images, device=r.device)
+            for r in links}
+
+
 def register_system_logs(app, container, mutate):
     def failed_ingest(tx, identity):
         job = container.jobs.get(tx, str(identity))
@@ -628,6 +659,7 @@ def register_system_logs(app, container, mutate):
                 WHERE j.job_id IN (SELECT value FROM json_each(:ids))
             """), {"ids": job_ids, "followup": COLLECTION_FOLLOWUP,
                    "user": container.store.local_user(tx)})}
+            batches = _prediction_batches(tx, rows[:limit])
             items = []
             for r in rows[:limit]:
                 errors = []
@@ -650,6 +682,34 @@ def register_system_logs(app, container, mutate):
                     code = r["error_code"]
                     errors = [{"code": code, "message": REASONS.get(code, "请查看关联任务和错误码。")}]
                 job = jobs.get(r["entity_id"])
+                batch = batches.get(r["entity_id"]) if r["action"] == "workflows.tags.predict" else None
+                if batch:
+                    ingress["prediction_batch"] = batch
+                if job and r["action"] == "workflows.tags.predict" and r["status"] == job.state:
+                    error = _checkpoint(job.error_json)
+                    if error.get("code") == "MANUAL_REPLAN_REQUIRED":
+                        reason = error.get("gpu_reason")
+                        stage = {"LOAD": "加载模型", "INFERENCE": "运行推理"}.get(error.get("gpu_stage"))
+                        if reason in {"MODEL_GPU_UNAVAILABLE", "MODEL_GPU_PRESSURE", "PREDICTOR_RESOURCE_EXHAUSTED"}:
+                            message = REASONS[reason]
+                            budget = error.get("gpu_budget") or {}
+                            if reason == "MODEL_GPU_PRESSURE" and all(
+                                _count(budget.get(k)) is not None for k in ("free_mib", "used_mib", "reserve_mib")
+                            ):
+                                message = (f"显卡余量未通过检查。已用 {budget['used_mib']} MiB，"
+                                           f"空闲 {budget['free_mib']} MiB，需预留 {budget['reserve_mib']} MiB。")
+                            errors.insert(0, {"code": reason, "message": (stage + "时，" if stage else "") + message})
+                        if not any(e["code"] == error["code"] for e in errors):
+                            errors.append({"code": error["code"], "message": REASONS[error["code"]]})
+                        if not reason:
+                            timing = _checkpoint(job.checkpoint_json).get("attempt_timings") or {}
+                            if "input_ms" in timing and "model_loads" not in timing:
+                                errors[-1]["message"] += "已读取输入，未记录模型加载。"
+                            errors[-1]["message"] += "旧记录未保存具体 GPU 错误。"
+                if job and r["action"] == "workflows.tags.collection_complete" and job.state in {"FAILED", "PARTIAL"}:
+                    for code in _checkpoint(job.checkpoint_json).get("errors", []):
+                        if code in REASONS and not any(e["code"] == code for e in errors):
+                            errors.append({"code": code, "message": REASONS[code]})
                 if job and r["action"] == "assets.scope_prepare" and r["error_code"] == "SCOPE_LIMIT_EXCEEDED":
                     message = _checkpoint(job.error_json).get("message")
                     if not message or message == "自动标签输入或状态不符合要求":
@@ -712,6 +772,8 @@ def register_system_logs(app, container, mutate):
                         )
                 cleanup = _checkpoint(r["cleanup"])
                 collection = job.collection if job else cleanup.get("collection")
+                if batch:
+                    collection = batch["collection"] or collection
                 if r["action"] in {"jobs.paused_permit","jobs.paused_claim"}:
                     labels={"tags":"精准补标签","publish":"已确认的发布","prepare_files":"文件清单准备","import_only":"仅入库"}
                     owner=cleanup.get("root",r["entity_id"])

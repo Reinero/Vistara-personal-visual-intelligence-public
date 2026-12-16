@@ -1,10 +1,17 @@
 import hashlib
 import io
 import json
+import os
+import re
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory, gettempdir
 from threading import RLock
 
+import psutil
+
 from pvi_core.kernel.types import PVIError
+from pvi_core.platform.file_safety import directory_guard, has_link
 
 PREPROCESS_VERSION = "exif-rgb-white-alpha-l2-chinese-cls-v2"
 
@@ -33,13 +40,20 @@ APPROVED_FILES = {
 
 
 def approved_manifest(root):
-    manifest = validate_manifest(root)
+    return _check_release(validate_manifest(root))
+
+
+def _check_release(manifest):
     if manifest["files"] != APPROVED_FILES[manifest["kind"]]:
         raise PVIError("MODEL_ARTIFACT_INVALID", "Model inputs differ from the approved release", 503)
     return manifest
 
 
 def validate_manifest(root: Path):
+    return _read_manifest(root, staging=False)
+
+
+def _read_manifest(root, *, staging):
     required = {
         "chinese-clip": {"config.json", "preprocessor_config.json", "vocab.txt", "pytorch_model.bin"},
         "siglip": {
@@ -53,17 +67,23 @@ def validate_manifest(root: Path):
         },
     }
     try:
-        manifest = json.loads((root / "pvi-model.json").read_text(encoding="utf-8"))
+        manifest_path = root / "pvi-model.json"
+        if manifest_path.is_symlink() or manifest_path.stat().st_size > 65536:
+            raise ValueError("Invalid manifest")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         names = required[manifest["kind"]]
         if set(manifest["files"]) != names:
             raise ValueError("Incomplete model manifest")
         # Only the frozen loader inputs may occur beside the manifest. HF download
         # metadata lives in .cache and is never passed as a loader input.
+        if any(p.is_symlink() or (not p.is_file() and p.name != ".cache") for p in root.iterdir()):
+            raise ValueError("Unexpected loader entry")
         if {p.name for p in root.iterdir() if p.is_file()} != names | {"pvi-model.json"}:
             raise ValueError("Untracked loader input")
         for name, digest in manifest["files"].items():
             path = root / name
-            if path.is_symlink() or file_hash(path) != digest:
+            # During loading verified_inputs hashes the actual bytes it writes.
+            if path.is_symlink() or (not staging and file_hash(path) != digest):
                 raise ValueError("Checksum mismatch")
         return manifest
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -78,6 +98,54 @@ def file_hash(path: Path):
     return digest.hexdigest()
 
 
+def _reclaim_staging(parent):
+    """Only reclaim marked model inputs left by terminated processes."""
+    allowed = set().union(*APPROVED_FILES.values())
+    for folder in parent.glob("pvi-encoder-v1-*"):
+        match = re.fullmatch(r"pvi-encoder-v1-([0-9]{1,10})-[a-z0-9_]{8}", folder.name)
+        if not match or has_link(folder):
+            continue
+        try:
+            if psutil.pid_exists(int(match[1])):
+                continue
+            with directory_guard(folder):
+                marker = folder / ".vistara-stage"
+                files = list(folder.iterdir())
+                if any(has_link(p) or not p.is_file() or p.stat().st_nlink != 1
+                       or (p != marker and p.name not in allowed) for p in files):
+                    continue
+                if marker not in files or marker.stat().st_size != 0:
+                    continue
+                for path in files:
+                    if path != marker:
+                        path.unlink()
+                marker.unlink()
+            folder.rmdir()
+        except (OSError, PVIError, OverflowError):
+            continue
+
+
+@contextmanager
+def verified_inputs(root, manifest):
+    """Third-party loaders reopen paths. Expose only bytes hashed during staging."""
+    _reclaim_staging(Path(gettempdir()))
+    with TemporaryDirectory(prefix=f"pvi-encoder-v1-{os.getpid()}-") as folder:
+        target = Path(folder)
+        (target / ".vistara-stage").touch(exist_ok=False)
+        try:
+            for name, expected in APPROVED_FILES[manifest["kind"]].items():
+                digest = hashlib.sha256()
+                with (root / name).open("rb") as source, (target / name).open("xb") as output:
+                    for chunk in iter(lambda: source.read(4 * 1024 * 1024), b""):
+                        digest.update(chunk)
+                        output.write(chunk)
+                if digest.hexdigest() != expected:
+                    raise ValueError("Input changed")
+        except (ValueError, OSError) as exc:
+            raise PVIError("MODEL_ARTIFACT_INVALID", "Cannot stage verified model inputs", 503) from exc
+        yield target
+
+
 class TransformersEncoder:
     """Local-only known model families. Never downloads during application inference."""
 
@@ -90,7 +158,7 @@ class TransformersEncoder:
             raise PVIError("ENCODER_NOT_READY", "Install the vision dependency extra", 503) from exc
 
         root = Path(model_path).resolve()
-        manifest = approved_manifest(root)
+        manifest = _check_release(_read_manifest(root, staging=True))
         kind = manifest.get("kind")
         if kind not in {"chinese-clip", "siglip"}:
             raise PVIError("ENCODER_UNSUPPORTED", "Unsupported encoder family", 503)
@@ -107,20 +175,21 @@ class TransformersEncoder:
             from transformers import SiglipModel, SiglipProcessor
 
             cls, processor_cls = SiglipModel, SiglipProcessor
-        self.processor = processor_cls.from_pretrained(
-            root, local_files_only=True, trust_remote_code=False, use_fast=False
-        )
-        self.model = (
-            cls.from_pretrained(
-                root,
-                local_files_only=True,
-                trust_remote_code=False,
-                weights_only=True,
-                use_safetensors=kind == "siglip",
+        with verified_inputs(root, manifest) as verified:
+            self.processor = processor_cls.from_pretrained(
+                verified, local_files_only=True, trust_remote_code=False, use_fast=False
             )
-            .to(device)
-            .eval()
-        )
+            self.model = (
+                cls.from_pretrained(
+                    verified,
+                    local_files_only=True,
+                    trust_remote_code=False,
+                    weights_only=True,
+                    use_safetensors=kind == "siglip",
+                )
+                .to(device)
+                .eval()
+            )
         identity = {
             "manifest": manifest,
             "preprocess": PREPROCESS_VERSION,

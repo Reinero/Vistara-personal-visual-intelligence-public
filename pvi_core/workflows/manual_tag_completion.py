@@ -248,14 +248,37 @@ def review_tags(c, library_id, sources, *, recipes=None, approval=None, limit=8,
     return review_gaps(c, library_id, sources, plan, gaps, recipes, approval, result)
 
 
-def _stage_scope(owner, tx, frozen, guard, stage):
+def _previous_input(owner, tx, guard):
     # Compare prediction identities with the exact input of the active generation.
     prior_id = tx.connection.exec_driver_sql(
         "SELECT build_id FROM tag_source_builds WHERE projection_id=? AND state!='RETIRED'",
         (guard["projection_id"],),
     ).scalar()
     require(prior_id or not guard["projection_id"], "STAGE_BASELINE_UNAVAILABLE")
-    prior = owner.pub.frozen_input(tx, owner.pub.build(tx, prior_id)) if prior_id else {"sources": []}
+    return owner.pub.frozen_input(tx, owner.pub.build(tx, prior_id)) if prior_id else None
+
+
+def _only_verified_additions(owner, tx, frozen, guard, wanted):
+    """A whole-index rebuild must not silently publish unrelated results."""
+    try:
+        prior = _previous_input(owner, tx, guard)
+    except PVIError:
+        return False
+    if not prior or any(prior.get(k) != frozen.get(k) for k in (
+        "source_set_id", "definition", "concepts", "corrections",
+    )):
+        return False
+
+    def outputs(snapshot):
+        return {(row["asset_id"], source["member"]["source_id"]): row["prediction_id"]
+                for source in snapshot["sources"] for row in source["outputs"]}
+
+    before, after = outputs(prior), outputs(frozen)
+    return before.items() <= after.items() and after.keys() - before.keys() == wanted
+
+
+def _stage_scope(owner, tx, frozen, guard, stage):
+    prior = _previous_input(owner, tx, guard) or {"sources": []}
 
     def outputs(snapshot):
         return {
@@ -280,7 +303,7 @@ def _stage_scope(owner, tx, frozen, guard, stage):
         if before.get(key, {}).get("prediction_id") != after.get(key, {}).get("prediction_id")
     }
     affected = {aid for _, aid in changed}
-    if prior_id:
+    if guard["projection_id"]:
         old_events = {checksum(e): e["asset_id"] for e in prior.get("corrections", [])}
         new_events = {checksum(e): e["asset_id"] for e in frozen["corrections"]}
         affected.update(old_events[k] for k in old_events.keys() - new_events.keys())
@@ -289,7 +312,7 @@ def _stage_scope(owner, tx, frozen, guard, stage):
             "concepts"
         ):
             affected.update(aid for _, aid in before.keys() | after.keys())
-    if prior_id:
+    if guard["projection_id"]:
 
         def states(snapshot):
             return {
@@ -352,7 +375,8 @@ def _stage_scope(owner, tx, frozen, guard, stage):
     return gaps, summary
 
 
-def review_gaps(c, library_id, sources, plan, gaps, recipes, approval, result, *, on_queue=None, stage=None):
+def review_gaps(c, library_id, sources, plan, gaps, recipes, approval, result, *, on_queue=None, stage=None,
+                auto_publish=False):
     """Confirm only server-verified gaps from one consistent coverage sweep."""
     owner = c.source_sets
     guard = _guard(plan, library_id, sources[0] if stage else gaps[0]["source_id"])
@@ -462,6 +486,8 @@ def review_gaps(c, library_id, sources, plan, gaps, recipes, approval, result, *
         busy = _building(c, tx, token)
         if busy:
             return result | busy
+        if auto_publish and not stage and approval is None:
+            result["auto_verified"] = _only_verified_additions(owner, tx, frozen, guard, wanted)
     result.update(
         library_id=library_id,
         source_set_id=frozen["source_set_id"],

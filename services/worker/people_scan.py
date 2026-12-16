@@ -5,6 +5,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sysconfig
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -78,6 +79,7 @@ def people_command(interpreter, folder, phase):
     venv = python.parent.parent
     config = venv / "pyvenv.cfg"
     environment = os.environ.copy()
+    site = ""
     if python.parent.name.lower() == "scripts" and config.is_file():
         paths = dict(
             (name.strip().lower(), value.strip())
@@ -89,15 +91,11 @@ def people_command(interpreter, folder, phase):
         if not python.is_absolute() or not python.is_file():
             raise PVIError("PEOPLE_RUNTIME_UNAVAILABLE", "人物扫描解释器的基础运行环境不可用。", 503)
         site = str(venv / "Lib" / "site-packages")
-        previous = environment.get("PYTHONPATH")
-        environment["PYTHONPATH"] = os.pathsep.join([site, previous]) if previous else site
-    # Do not start native inference until the real interpreter belongs to the job.
-    bootstrap = (
-        "import sys;\n"
-        "if sys.stdin.buffer.read(1) == b'1':\n"
-        " import runpy; sys.argv = sys.argv[1:]; runpy.run_module(sys.argv[0], run_name='__main__')"
-    )
-    return [str(python), "-c", bootstrap, "pvi_core.people.infer", str(folder), phase], environment
+    entry = Path(__file__).resolve().with_name("people_entry.py")
+    return [
+        str(python), "-I", "-S", str(entry), sysconfig.get_path("purelib"), site,
+        str(entry.parents[2]), "pvi_core.people.infer", str(folder), phase,
+    ], environment
 
 
 def latest_progress(folder, previous):
