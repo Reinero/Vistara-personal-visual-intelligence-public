@@ -392,8 +392,17 @@ def preview(
                         except PVIError:
                             continue
                         verified.add(identity)
-                    manifest = c.ingest_tagging.vision.manifest(tx, fp) if verified else None
+                    fixed = not recipe and any(
+                        r["state"] == "READY" and r["assigned"] == r["prediction_id"]
+                        and r["prediction_id"] and r["execution_recipe_id"] is None
+                        for r in candidates
+                    )
+                    manifest = c.ingest_tagging.vision.manifest(tx, fp) if verified or fixed else None
                     if manifest:
+                        if fixed and manifest.get("adapter_id") == "onnx-tagger-v1":
+                            # Fixed WD results predate execution recipes. Only
+                            # verify the bound READY result for this profile.
+                            verified.add(None)
                         if manifest["output_dimension"] != len(manifest["label_data"]):
                             return incomplete("MODEL_MANIFEST_INVALID")
                         manifest = {k: manifest[k] for k in ("preprocess", "labels", "output_dimension")}
