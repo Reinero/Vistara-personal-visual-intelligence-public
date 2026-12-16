@@ -1045,3 +1045,43 @@ dialog::backdrop {
     padding: 20px 4px 5px;
   }
 }
+.brand-group,
+.language-switch {
+  display: flex;
+  align-items: center;
+}
+
+.brand-group {
+  gap: clamp(10px, 1.4vw, 20px);
+}
+
+.language-switch {
+  gap: 7px;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.language-switch a {
+  padding: 6px 1px;
+}
+
+.language-switch [aria-current="page"] {
+  color: #f5f5fa;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+@media (max-width: 400px) {
+  .bar > .links {
+    gap: 6px;
+  }
+  .language-switch {
+    gap: 4px;
+  }
+}
+
+html[lang="en"] .hero .actions {
+  flex-wrap: wrap;
+}

@@ -213,3 +213,55 @@ test("Pages cold direct routes and refresh", async ({ page }) => {
     await expect(page.locator(selector)).toBeVisible();
   }
 });
+
+test("language links preserve route and demo state", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.goto("./?lang=en#overview");
+  await expect(page.getByRole("link", { name: "Try the demo" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("./#demo");
+  await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+  const switcher = page.locator(".language-switch");
+  const english = switcher.getByRole("link", { name: "ENGLISH" });
+  const chinese = switcher.getByRole("link", { name: "中文" });
+  await page.getByRole("button", { name: "Silver Echo", exact: true }).click();
+  await page.getByRole("button", { name: "加入收藏" }).click();
+  await page.keyboard.press("Escape");
+  await english.click();
+  await expect(page).toHaveURL(/\?lang=en#demo$/);
+  await expect(page.locator("html")).toHaveAttribute("lang", "en");
+  await expect(english).toHaveAttribute("aria-current", "page");
+  await expect(page.locator(".saved")).toHaveCount(1);
+  await page
+    .getByRole("searchbox", { name: "Search library" })
+    .or(page.getByRole("textbox", { name: "Search library" }))
+    .fill("white hair");
+  await expect(page.locator(".gallery button")).toHaveCount(4);
+  await chinese.click();
+  await expect(page).toHaveURL(/\/#[d]emo$/);
+  await expect(page.locator(".saved")).toHaveCount(1);
+  await page.goBack();
+  await expect(english).toHaveAttribute("aria-current", "page");
+  await page
+    .getByRole("navigation")
+    .getByRole("link", { name: "Engineering" })
+    .click();
+  await page.reload();
+  await expect(page).toHaveURL(/\?lang=en#engineering$/);
+  await expect(page.getByText("1.69× throughput")).toBeVisible();
+  await page.getByRole("button", { name: "Batch time" }).click();
+  await expect(page.getByText("About 22% less time")).toBeVisible();
+  await page.getByRole("button", { name: /Dual-model tagging jobs/ }).click();
+  await expect(
+    page.getByText("Level C · Engineering Case Study"),
+  ).toBeVisible();
+  await expect(page.locator(".track")).toHaveCount(0);
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth - innerWidth,
+    ),
+  ).toBeLessThanOrEqual(0);
+});

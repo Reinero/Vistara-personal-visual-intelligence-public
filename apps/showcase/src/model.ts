@@ -1,3 +1,5 @@
+import { tagLabel } from "./language";
+
 export type Asset = {
   id: string;
   title: string;
@@ -12,7 +14,7 @@ export function search(items: Asset[], tags: string[], query: string) {
   return items.filter(
     (i) =>
       tags.every((t) => i.tags.includes(t)) &&
-      [i.title, i.zh, ...i.tags]
+      [i.title, i.zh, ...i.tags, ...i.tags.map(tagLabel)]
         .join(" ")
         .toLowerCase()
         .includes(query.trim().toLowerCase()),
