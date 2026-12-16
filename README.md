@@ -1,3 +1,5 @@
+<p align="center"><strong>中文</strong> · <a href="./README.en.md" lang="en">ENGLISH</a></p>
+
 <p align="center">
   <img src="prototype/tauri/icons/readme-app-icon.png" width="72" alt="Vistara-pvi 应用图标">
 </p>
