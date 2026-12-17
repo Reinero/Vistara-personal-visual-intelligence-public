@@ -36,6 +36,18 @@ class CatalogItem:
     details: dict | None = None
 
 
+def failure_details(path, root, failed_stamp, exc, assets):
+    details = {"path": path.relative_to(root).as_posix(), "size_bytes": failed_stamp[0]}
+    if exc.code == "FILE_TOO_LARGE":
+        details.update(assets.ingest_source_budget(), **exc.details)
+    elif exc.code in {"PIXEL_LIMIT_EXCEEDED", "IMAGE_DECODE_FAILED"}:
+        details.update({k: v for k, v in exc.details.items() if k in {
+            "width", "height", "source_pixels", "limit_pixels", "limiting_settings",
+            "reason", "expected_bytes", "available_bytes",
+        }})
+    return details
+
+
 def record_thumbnail(counts, reference, written=False):
     if not reference:
         return {}
@@ -178,11 +190,7 @@ class LibraryWorkflows:
             if exc.code == "LEASE_LOST":
                 raise
             failed_stamp = stamp if stamp is not None else file_stamp(path)
-            details = {"path": path.relative_to(root).as_posix(), "size_bytes": failed_stamp[0]}
-            if exc.code == "FILE_TOO_LARGE":
-                details.update(self.assets.ingest_source_budget(), **exc.details)
-            elif exc.code == "PIXEL_LIMIT_EXCEEDED":
-                details.update(exc.details)
+            details = failure_details(path, root, failed_stamp, exc, self.assets)
             return CatalogItem(path, key, previous, "FAILED", size_stamp=failed_stamp, code=exc.code, details=details)
 
     def commit_catalog_batch(self, job, items, counts, stopping, root, *, catalog_mode):
@@ -282,6 +290,15 @@ class LibraryWorkflows:
             with self.store.read() as tx:
                 state = self.jobs.guard(tx, identity, token)
                 old_state = self.jobs.item_state(tx, identity, key)
+                # A resumed legacy scan replaces the existing receipt. Its
+                # thumbnail must also be counted once, even on a cache hit.
+                if old_state == "SUCCEEDED":
+                    prior = tx.connection.exec_driver_sql(
+                        "SELECT json_extract(details_json,'$.thumbnail') FROM job_items "
+                        "WHERE job_id=? AND item_key=?", (identity, key)
+                    ).scalar()
+                    if prior in ("thumb_digikam", "thumb_cached", "thumb_generated") and counts[prior]:
+                        counts[prior] -= 1
             if state["cancel_requested"]:
                 with self.store.write() as tx:
                     self.jobs.finish(tx, identity, token, "CANCELLED")
@@ -343,7 +360,8 @@ class LibraryWorkflows:
                     self.jobs.guard(tx, identity, token)
                     self.assets.failed_file(tx, job["library_id"], path, exc.code, token,
                                             stamp=failed_stamp)
-                    self.jobs.item(tx, identity, token, key, "FAILED", exc.code)
+                    self.jobs.item(tx, identity, token, key, "FAILED", exc.code,
+                                   details=failure_details(path, root, failed_stamp, exc, self.assets))
                     self.jobs.checkpoint(tx, identity, token, counts)
         return True
 

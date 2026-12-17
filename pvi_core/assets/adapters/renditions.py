@@ -316,7 +316,8 @@ class RenditionFiles:
         require(False, "RENDITION_CACHE_FULL", "预览文件正被读取，请稍后重试", 409)
 
     def generate(self, raw, sha, name, guard=lambda: None, *, frozen=None, on_preview=None):
-        from pvi_core.assets.raster import raster_source, source_digest
+        from pvi_core.assets.display_source import display_source
+        from pvi_core.assets.raster import source_digest
         require(source_digest(raw) == sha, "ASSET_CONTENT_CHANGED")
         current = recipe(name)
         spec = frozen or current
@@ -329,7 +330,7 @@ class RenditionFiles:
                 return self.read(sha, name, frozen=spec)[1]
             except (OSError, ValueError, PVIError):
                 pass
-        with raster_source(raw, self.limits.max_pixels, current["edge"]) as (image, _, __):
+        with display_source(raw, self.limits.max_pixels, current["edge"]) as (image, _, __):
             return self.generate_image(image, sha, name, guard, frozen=spec, on_preview=on_preview)
 
     def generate_image(self, source, sha, name, guard=lambda: None, *, frozen=None, on_preview=None):

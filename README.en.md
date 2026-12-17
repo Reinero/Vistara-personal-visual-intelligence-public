@@ -31,6 +31,18 @@
 
 New libraries created by the installer store data under **library-data** in the installation directory. Existing libraries keep their configuration. The Start menu maintenance tool supports rollback and uninstallation. This README and the Showcase have English editions. The installed client currently uses Chinese menu labels.
 
+## v0.3.5 Stable candidate · Import and recovery
+
+The download above still points to v0.3.4. The candidate imports and fits some single-scan baseline JPEGs above 400 and up to 600 megapixels. New failure records distinguish truncated PNGs, PNG checksum errors and truncated JPEGs. Earlier records are preserved.
+
+### FAQ
+
+**Is ImageMagick required?** Ordinary JPEG and PNG files work without it. For oversized images, install ImageMagick 7 for Windows x64 from the [official download page](https://imagemagick.org/download/). Run `magick -version` from the account that launches Vistara, check for JPEG and PNG support, exit Vistara from the tray and reopen it. Setup does not bundle or download this tool or change PATH for it. Use trusted installation directories only.
+
+**How do I retry?** In Logs, open the latest import failure group and select the group-only retry action. A missing decoder appears under format issues. Older records may initially show a size limit. The button requires a completed scan, recorded paths and a current operation. Restore damaged files from a trusted copy before retrying. The optional recovery utility can save intact rows of supported PNG files separately outside the library. Review them manually and keep the original.
+
+**Can I use original size or AI?** Import and fit previews do not guarantee original-size viewing, WD or PixAI tags, or face detection. These operations retain their own limits. If necessary, save a smaller separate copy. Progressive, complex or damaged JPEGs are outside this extension.
+
 ## Release status and upgrades
 
 The installer above is **v0.3.4 Stable**. Check [GitHub Releases](https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases) for published installers and checksums.
