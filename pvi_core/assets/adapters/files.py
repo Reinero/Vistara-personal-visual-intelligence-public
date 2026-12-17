@@ -10,13 +10,14 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from pvi_core.assets.ingest_diagnostics import diagnose
 from pvi_core.assets.jpeg_preview import LARGE_JPEG_MAX_SOURCE_PIXELS
 from pvi_core.assets.public import ImageInfo
+from pvi_core.assets.display_source import display_source
 from pvi_core.assets.raster import (
     INLINE_SOURCE_BYTES,
     MODEL_PIXELS,
     DiskRaster,
-    raster_source,
     source_digest,
     source_size,
 )
@@ -253,7 +254,7 @@ class LocalImageFiles:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", Image.DecompressionBombWarning)
-                with raster_source(data, limits.max_pixels, edge) as (image, fmt, original_size):
+                with display_source(data, limits.max_pixels, edge) as (image, fmt, original_size):
                     display = ImageOps.exif_transpose(image)
                     display.load()
                     w, h = original_size or display.size
@@ -341,7 +342,9 @@ class LocalImageFiles:
                             pass
                     return ImageInfo(digest, fmt, w, h, f"{bits:016x}", info.st_size, info.st_mtime_ns, ref,
                                      thumbnail_written)
-        except PVIError:
+        except PVIError as exc:
+            if exc.code in {"IMAGE_DECODE_FAILED", "PIXEL_LIMIT_EXCEEDED"}:
+                exc.details = diagnose(data, exc.code, exc) | exc.details
             raise
         except (
             UnidentifiedImageError,
@@ -352,7 +355,8 @@ class LocalImageFiles:
         ) as exc:
             if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
                 raise PVIError("DISK_FULL", "Thumbnail storage is full", 507) from exc
-            raise PVIError("IMAGE_DECODE_FAILED", "Image could not be safely decoded", 422) from exc
+            raise PVIError("IMAGE_DECODE_FAILED", "Image could not be safely decoded", 422,
+                           **diagnose(data, "IMAGE_DECODE_FAILED", exc)) from exc
 
     def content(self, path, root, sha256):
         data, _ = self.snapshot(path, root)

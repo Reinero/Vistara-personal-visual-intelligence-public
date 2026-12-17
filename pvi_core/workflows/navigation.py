@@ -10,13 +10,13 @@ from threading import BoundedSemaphore, Lock
 from PIL import Image, ImageOps
 
 from pvi_core.assets.query_types import BrowseFilters, uses_people_order
+from pvi_core.assets.display_source import display_source as raster_source
 from pvi_core.assets.raster import (
     BROWSER_ORIGINAL_FORMATS,
     MIME,
     animated_webp,
     preview_guard,
     psd_display_composite,
-    raster_source,
 )
 from pvi_core.collections.mixed_rule import base_only
 from pvi_core.kernel.browse_timing import measure
@@ -585,7 +585,8 @@ class BrowseNavigation:
             binding = self.assets.navigation_file(tx, item, value["sha256"])
         if variant == "original":
             require(
-                item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES, "MEDIA_RESOURCE_LIMIT"
+                item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES, "MEDIA_RESOURCE_LIMIT",
+                "原图尺寸超过查看预算，请使用适屏预览。", 409,
             )
         small_detail_source = (variant == "detail" and item["format"] in {"GIF", "WEBP"}
                                and item["width"] * item["height"] * 4 <= ORIGINAL_SUPPORTED_BYTES

@@ -9,6 +9,7 @@ from uuid import UUID
 from fastapi import Query, Request
 from sqlalchemy import text
 
+from pvi_core.assets.ingest_diagnostics import failure_message
 from pvi_core.assets.raster import EXTENSIONS
 from pvi_core.jobs import paused_permit
 from pvi_core.jobs.adapters.repository import QUEUE_PRIORITY
@@ -42,6 +43,7 @@ REASONS = {
     "PEOPLE_PROCESS_EXITED": "人物计算进程提前退出，请检查运行环境和资源。",
     "PEOPLE_CLUSTER_FAILED": "人物聚类失败，已保留检测成果和上一版分组。",
     "PEOPLE_CAPACITY_EXCEEDED": "人物扫描已到达资源上限，已保留检测成果。",
+    "RASTER_DECODER_UNAVAILABLE": "找不到 ImageMagick 7。请从官网安装 Windows x64 版，确认 magick -version 可用，完全退出并重新打开客户端，再仅重试本组。",
     "PIXEL_LIMIT_EXCEEDED": "图片像素超过本项目的入库上限，请检查图像尺寸或项目限额。",
     "IMAGE_DECODE_FAILED": "入库器未能完整解码图片。查看器可能容忍截断或编码异常；可从可靠来源恢复文件后重试。",
     "ASSET_FILE_MISSING": "找不到原文件，请确认磁盘已连接且路径有效。",
@@ -402,8 +404,16 @@ def register_system_logs(app, container, mutate):
             job = failed_ingest(tx, identity)
             root = container.assets.library(tx, job["library_id"])["root"]
             page = list_failures(container, tx, job, root, group, after, limit)
+            checkpoint = job.get("checkpoint") or {}
+            if (job["payload"].get("scan_path_keys") and "total" in checkpoint
+                    and checkpoint.get("processed") == checkpoint["total"]):
+                page["retry_operation"] = tx.connection.exec_driver_sql(
+                    "SELECT operation_id FROM collection_lifecycle WHERE library_id=? "
+                    "AND json_extract(result_json,'$.job_id')=? LIMIT 1",
+                    (job["library_id"], str(identity)),
+                ).scalar()
             for item in page["items"]:
-                item["message"] = REASONS.get(item["code"], "请查看错误码。")
+                item["message"] = failure_message(item, REASONS.get(item["code"], "请查看错误码。"))
             return page
 
     @app.get("/api/system/logs/jobs/{identity}/failure-file")

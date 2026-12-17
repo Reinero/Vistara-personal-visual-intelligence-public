@@ -405,13 +405,29 @@ function systemLogs() {
         const dialog = element("dialog", "", {"aria-label": "入库失败文件"});
         const entries = element("ul");
         const message = element("p", "", {role: "status"});
-        let after = "";
+        let after = "", operation;
+        const retry = button("仅重试本组失败文件", async () => {
+            if (!operation || retry.disabled) return;
+            retry.disabled = true;
+            message.textContent = "正在提交本组重试…";
+            try {
+                const receipt = await call("collection_retry", operation, {job_id: row.id, failure_group: group});
+                message.textContent = "已提交本组重试，原始回执保留。新任务 " + receipt.job_id;
+                window.dispatchEvent(new Event("pvi-collection-scan"));
+            } catch (error) {
+                message.textContent = error.message;
+                retry.disabled = false;
+            }
+        });
+        retry.hidden = true;
         const more = button("加载更多", loadPage);
         async function loadPage() {
             more.disabled = true;
             message.textContent = "正在读取失败文件…";
             try {
                 const page = await call("log_ingest_failures", row.id, {}, {group, after, limit: 50});
+                operation = page.retry_operation;
+                retry.hidden = !operation;
                 for (const file of page.items) {
                     const entry = element("li");
                     const reason = row.errors.find(error => error.code === file.code);
@@ -430,7 +446,7 @@ function systemLogs() {
             }
         }
         dialog.append(element("h3", label), element("p", row.collection || row.title),
-            button("关闭", () => dialog.close()), entries, message, more);
+            button("关闭", () => dialog.close()), retry, entries, message, more);
         panel.append(dialog);
         dialog.addEventListener("close", () => dialog.remove(), {once: true});
         dialog.showModal();
