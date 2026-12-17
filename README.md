@@ -9,8 +9,8 @@
 <p align="center">面向个人插画收藏的本地图库。按目录、标签和人物找图，在本机用 WD SwinV2 和 PixAI 预测标签，按动漫人脸聚类整理角色插画。</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.3.4/PVI-0.3.4-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.3.4" title="v0.3.4 Stable · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Stable-v0.3.4-8250DF" alt="v0.3.4 Stable · 版本说明、源码与 SHA-256"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.3.5/PVI-0.3.5-windows-x64-setup.exe" title="下载 Windows 11 x64 安装包"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows_11_x64-0078D4" alt="下载 Windows 11 x64 安装包"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.3.5" title="v0.3.5 Stable · 版本说明、源码与 SHA-256"><img src="https://img.shields.io/badge/Stable-v0.3.5-8250DF" alt="v0.3.5 Stable · 版本说明、源码与 SHA-256"></a>
   <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml" title="Public CI · main"><img src="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml/badge.svg?branch=main" alt="Public CI · main"></a>
   <a href="LICENSE" title="许可证 GPL-3.0-only"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0--only-0969DA" alt="许可证 GPL-3.0-only"></a>
 </p>
@@ -35,9 +35,9 @@
 
 在 **人物 → 扩充人物组** 选择已保存组，按整组或指定参考检索相似人脸。可以用高级筛选缩小范围，在人脸和原图之间切换，比较多个参考距离，再跨页选择并确认归组。召回范围有限，相似度供人工判断。人物组命名支持输入部分文字查找已有组。原图片导入入口位于 **扫描人脸 → 导入并扫描图片**。
 
-## v0.3.5 Stable 候选 · 入库与恢复
+## v0.3.5 Stable · 入库与恢复
 
-上方下载仍指向已发布的 v0.3.4。候选版支持部分超过 4 亿、最多 6 亿像素的单扫描基线 JPEG 入库和适屏浏览，保留原件身份。新日志能区分 PNG 数据截断、校验错误和 JPEG 截断，历史回执保持原样。
+可从 v0.3.4 直接升级。v0.3.5 支持部分超过 4 亿、最多 6 亿像素的单扫描基线 JPEG 入库和适屏浏览，保留原件身份。新日志能区分 PNG 数据截断、校验错误和 JPEG 截断，历史回执保持原样。
 
 ### 常见问题
 

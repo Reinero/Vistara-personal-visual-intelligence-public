@@ -7,8 +7,8 @@
 <p align="center">A local-first Windows library for personal illustration collections. Find images by folder, tag, or character. WD SwinV2 and optional PixAI predict tags on your device, and face detection helps group illustrations of the same character.</p>
 
 <p align="center">
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.3.4/PVI-0.3.4-windows-x64-setup.exe"><img src="https://img.shields.io/badge/Download-Windows_11_x64-0078D4" alt="Download the Windows 11 x64 installer"></a>
-  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.3.4"><img src="https://img.shields.io/badge/Stable-v0.3.4-8250DF" alt="v0.3.4 release notes, source, and SHA-256"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/download/v0.3.5/PVI-0.3.5-windows-x64-setup.exe"><img src="https://img.shields.io/badge/Download-Windows_11_x64-0078D4" alt="Download the Windows 11 x64 installer"></a>
+  <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases/tag/v0.3.5"><img src="https://img.shields.io/badge/Stable-v0.3.5-8250DF" alt="v0.3.5 release notes, source, and SHA-256"></a>
   <a href="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml"><img src="https://github.com/Reinero/Vistara-personal-visual-intelligence-public/actions/workflows/public-verify.yml/badge.svg?branch=main" alt="Public CI on main"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--only-0969DA" alt="GPL-3.0-only license"></a>
 </p>
@@ -31,9 +31,9 @@
 
 New libraries created by the installer store data under **library-data** in the installation directory. Existing libraries keep their configuration. The Start menu maintenance tool supports rollback and uninstallation. This README and the Showcase have English editions. The installed client currently uses Chinese menu labels.
 
-## v0.3.5 Stable candidate · Import and recovery
+## v0.3.5 Stable · Import and recovery
 
-The download above still points to v0.3.4. The candidate imports and fits some single-scan baseline JPEGs above 400 and up to 600 megapixels. New failure records distinguish truncated PNGs, PNG checksum errors and truncated JPEGs. Earlier records are preserved.
+You can upgrade directly from v0.3.4. This release imports and fits some single-scan baseline JPEGs above 400 and up to 600 megapixels. New failure records distinguish truncated PNGs, PNG checksum errors and truncated JPEGs. Earlier records are preserved.
 
 ### FAQ
 
@@ -45,13 +45,13 @@ The download above still points to v0.3.4. The candidate imports and fits some s
 
 ## Release status and upgrades
 
-The installer above is **v0.3.4 Stable**. Check [GitHub Releases](https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases) for published installers and checksums.
+The installer above is **v0.3.5 Stable**. Check [GitHub Releases](https://github.com/Reinero/Vistara-personal-visual-intelligence-public/releases) for published installers and checksums.
 
 Version 0.3.4 improves collection backfills and result reuse, adds local timestamps and model, device, and batch details to logs, and strengthens local model weight verification and temporary-file cleanup.
 
 This release also fixes the Windows icon on first launch, improves navigation and filtered browsing, and reuses verified previews for large images and PSD files. The first advanced search after launch and cold disk reads can still take several seconds. You can upgrade directly from v0.3.2.
 
-For upgrade and rollback instructions, including the migration from library format 0046 to 0047, see the [Chinese README](./README.md). v0.3.2 and v0.3.4 use library format 0047.
+For upgrade and rollback instructions, including the migration from library format 0046 to 0047, see the [Chinese README](./README.md). v0.3.2, v0.3.4 and v0.3.5 use library format 0047.
 
 ## Core workflows
 

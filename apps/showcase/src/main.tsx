@@ -137,7 +137,7 @@ function Showcase({
             </a>
             <a
               className="btn compact"
-              href={repo + "/releases/download/v0.3.4/PVI-0.3.4-windows-x64-setup.exe"}
+              href={repo + "/releases/download/v0.3.5/PVI-0.3.5-windows-x64-setup.exe"}
               target="_blank"
               rel="noreferrer"
             >
@@ -269,8 +269,8 @@ function Showcase({
             : t("产品展览", "Product Showcase")}{" "}
           {t("/ 仅浏览器交互", "/ Browser-only demo")}
         </span>
-        <a href={repo + "/releases/tag/v0.3.4"}>
-          v0.3.4 Stable · Windows 11 x64 <ArrowUpRight />
+        <a href={repo + "/releases/tag/v0.3.5"}>
+          v0.3.5 Stable · Windows 11 x64 <ArrowUpRight />
         </a>
       </footer>
     </>
